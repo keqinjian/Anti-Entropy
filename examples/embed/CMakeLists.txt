@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.24)
+project(EmbedAntiEntropy LANGUAGES CXX)
+find_package(AntiEntropy CONFIG REQUIRED)
+add_executable(embed main.cpp)
+target_link_libraries(embed PRIVATE AntiEntropy::core)

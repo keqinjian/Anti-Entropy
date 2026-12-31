@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="referrer" content="no-referrer">
+  <title>逆熵 Studio · 本机推理工作台</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Cpath fill='%23e2ff21' d='M0 0h48v48H0z'/%3E%3Cpath d='M3 39 20 9h8L11 39Zm13 0 4-7h13l-3-5h-7l4-7h7l11 19Z'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="studio.css">
+  <link rel="stylesheet" href="press.css">
+  <link rel="stylesheet" href="stack.css">
+  <link rel="stylesheet" href="overview.css">
+  <link rel="stylesheet" href="bunny.css">
+  <link rel="stylesheet" href="replay.css">
+  <link rel="stylesheet" href="chronograph.css">
+  <link rel="stylesheet" href="telemetry.css">
+  <link rel="stylesheet" href="relief.css">
+  <link rel="stylesheet" href="flight.css">
+  <link rel="stylesheet" href="scope.css">
+  <link rel="stylesheet" href="reader.css">
+  <link rel="stylesheet" href="loading.css">
+  <script defer src="evidence.js"></script>
+  <script defer src="release-evidence.js"></script>
+  <script defer src="ui.js"></script>
+  <script defer src="hardware.js"></script>
+  <script defer src="stack.js"></script>
+  <script defer src="models.js"></script>
+  <script defer src="download.js"></script>
+  <script defer src="cuts.js"></script>
+  <script defer src="prefill.js"></script>
+  <script defer src="inference.js"></script>
+  <script defer src="storage.js"></script>
+  <script defer src="chronograph.js"></script>
+  <script defer src="replay.js"></script>
+  <script defer src="deploy.js"></script>
+  <script defer src="presets.js"></script>
+  <script defer src="telemetry.js"></script>
+  <script defer src="samples.js"></script>
+  <script defer src="relief.js"></script>
+  <script defer src="flight.js"></script>
+  <script defer src="scope.js"></script>
+  <script defer src="reader.js"></script>
+  <script defer src="runtime.js"></script>
+  <script defer src="bunny.js"></script>
+  <script defer src="orbit.js"></script>
+  <script defer src="overview.js"></script>
+  <script defer src="loading.js"></script>
+  <script defer src="studio.js"></script>
+</head>
+<body>
+<svg class="icons" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <symbol id="brand" viewBox="0 0 44 40"><path fill="currentColor" d="M1 36 19 4h6l5 9h-8L9 36zM15 36l4-7h12l-3-5H17l4-7h11l10 19Z"/></symbol>
+  <symbol id="i-home" viewBox="0 0 24 24"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></symbol>
+  <symbol id="i-deploy" viewBox="0 0 24 24"><path d="m12 2 10 5-10 5L2 7Zm-10 10 10 5 10-5M2 17l10 5 10-5"/></symbol>
+  <symbol id="i-runtime" viewBox="0 0 24 24"><path d="M1 13h5l4-10 4 18 4-11 2 3h3"/></symbol>
+  <symbol id="i-bunny" viewBox="0 0 24 24"><path d="M6 11 4 4q0-3 3-2l5 7 5-7q3-1 3 2l-2 7 3 5-5 5H8l-5-5zM8 14v2m8-2v2"/></symbol>
+  <symbol id="i-replay" viewBox="0 0 24 24"><path d="M3 3v6h6M3 9a9.4 9.4 0 1 1 .2 6M12 6v6l4 2"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M3 3v6h6M21 21v-6h-6M3 9a9.5 9.5 0 0 1 18-1M21 15a9.5 9.5 0 0 1-18 1"/></symbol>
+  <symbol id="i-help" viewBox="0 0 24 24"><path d="M2.5 12a9.5 9.5 0 1 0 19 0 9.5 9.5 0 1 0-19 0M9 9a3 3 0 1 1 4 2.8q-1 .4-1 2.2m0 2.5v.2"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+  <symbol id="i-read-wide" viewBox="0 0 24 24"><path d="M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6M8 10h8m-8 4h6"/></symbol>
+  <symbol id="i-read-up" viewBox="0 0 24 24"><path d="M5 4h14M12 21V9m-6 6 6-6 6 6"/></symbol>
+  <symbol id="i-read-down" viewBox="0 0 24 24"><path d="M5 20h14M12 3v12m-6-6 6 6 6-6"/></symbol>
+  <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V3m-5 5 5-5 5 5M3 15v6h18v-6"/></symbol>
+  <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M3 12h18m-7-7 7 7-7 7"/></symbol>
+  <symbol id="i-chip" viewBox="0 0 24 24"><path d="M5 5h14v14H5zM9 9h6v6H9zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m3 12 6 6L21 6"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><path d="m12 3 10 18H2Zm0 6v5m0 3v.4"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M6 3v18l14-9Z"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 24 24"><path d="M5 5h14v14H5z"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><path d="M8 8h13v13H8zM3 16V3h13"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24"><path d="M2 10 22 2l-8 20-3-9ZM11 13 22 2"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path d="m5 9 7 7 7-7"/></symbol>
+
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1"/></symbol>
+  <symbol id="i-palette" viewBox="0 0 24 24"><path d="M12 2a10 10 0 1 0 0 20c2 0 2.5-1.8 1.4-3.2S13 15 15 15h3c2.5 0 4-1.7 4-4C22 6 17.5 2 12 2Z"/><circle cx="6.5" cy="12" r="1"/><circle cx="10" cy="7" r="1"/><circle cx="16" cy="8.5" r="1"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M10 3a9 9 0 1 0 11 11A8 8 0 0 1 10 3Z"/></symbol>
+  <symbol id="i-library" viewBox="0 0 24 24"><path d="M3 4h5v16H3zm5 0h5v16H8zm6 1 4-1 4 15-4 1zM3 8h10"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 19V5h7l2 3h9v11zM3 19l3-8h15"/></symbol>
+  <symbol id="i-file" viewBox="0 0 24 24"><path d="M5 3h9l5 5v13H5zm9 0v5h5m-10 4h6m-6 4h4"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></symbol>
+  <symbol id="i-gpu" viewBox="0 0 24 24"><path d="M2 5h20v13H2zm4 13v2h9v-2m-9-9v5m3-5v5"/><circle cx="16" cy="11.5" r="3"/></symbol>
+  <symbol id="i-link" viewBox="0 0 24 24"><path d="m8 12 4 4m-3-7 5 5m0-10 6 6M17 7l4-4M8 8l-3 3a5 5 0 1 0 7 7l3-3M7 17l-5 5"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24"><path d="M3 7h7m5 0h6M3 17h11m5 0h2M10 4h5v6h-5zM14 14h5v6h-5z"/></symbol>
+</svg>
+<svg id="hardware-symbols" class="icons" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"></svg>
+<a class="skip" href="#main">跳到主要内容</a>
+<header class="rail">
+  <a class="wordmark" href="#overview" aria-label="逆熵 Studio 总览">
+    <svg width="40" height="38" aria-hidden="true"><use href="#brand"/></svg>
+    <span>逆熵 Studio<small>ANTI-ENTROPY</small></span>
+  </a>
+  <nav aria-label="工作区">
+    <a href="#overview" aria-label="总览"><svg class="icon" aria-hidden="true"><use href="#i-home"/></svg>总览</a>
+    <a href="#deploy" aria-label="部署"><svg class="icon" aria-hidden="true"><use href="#i-deploy"/></svg>部署<span>模型</span></a>
+    <a href="#runtime" aria-label="运行与请求"><svg class="icon" aria-hidden="true"><use href="#i-runtime"/></svg>运行<span>与请求</span></a>
+    <a href="#bunny" aria-label="自动调优"><svg class="icon" aria-hidden="true"><use href="#i-bunny"/></svg>自动调优</a>
+    <a href="#replay" aria-label="实测回放"><svg class="icon" aria-hidden="true"><use href="#i-replay"/></svg><span>实测</span>回放</a>
+  </nav>
+  <div class="rail-foot">
+    <button id="connection" class="status" aria-haspopup="dialog"><i class="led"></i><span id="link-state">正在连接</span></button>
+    <div class="tools">
+      <button id="refresh" class="square" title="刷新状态" aria-label="刷新状态"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg></button>
+      <button id="palette" hidden class="square" title="工作台配色" aria-label="工作台配色" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#i-palette"/></svg></button>
+      <button id="theme" hidden class="square" title="切换主题" aria-label="切换主题"></button>
+      <button id="help" class="square" title="使用帮助与快捷键" aria-label="使用帮助与快捷键" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#i-help"/></svg></button>
+    </div>
+  </div>
+</header>
+<main class="frame" id="main" tabindex="-1">
+  <noscript>请在浏览器中启用 JavaScript，才能读取本机数据或会话报告。</noscript>
+  <div id="task-bar" role="status"></div>
+  <div id="download-bar"></div>
+  <div id="notice" role="alert"></div>
+  <div id="offline" hidden></div>
+  <div id="overview" hidden></div>
+  <div id="deploy" hidden></div>
+  <div id="runtime" hidden></div>
+  <div id="bunny" hidden></div>
+  <div id="replay" hidden></div>
+</main>
+<dialog id="xray" aria-labelledby="xray-title"></dialog>
+<dialog id="load-dialog" aria-labelledby="load-title">
+  <button id="load-hide" aria-label="收起装载视图" title="收起 · Esc" autofocus>收起　×</button>
+  <div id="load-body"></div>
+  <label id="load-rail" hidden>装载回放<input type="range" id="load-seek" min="0" step=".1"><output id="load-end" for="load-seek"></output></label>
+</dialog>
+<dialog id="modal" aria-labelledby="dialog-title">
+  <div class="row"><h2 id="dialog-title"></h2>
+    <button class="square" aria-label="关闭" id="dialog-close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+  </div>
+  <div id="dialog-body"></div>
+  <div class="actions" id="dialog-actions"></div>
+</dialog>
+</body>
+</html>

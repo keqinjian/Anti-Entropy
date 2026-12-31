@@ -1,0 +1,81 @@
+"""Exercise both pinned sources offline with a six-byte shard."""
+import hashlib
+from io import BytesIO
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
+
+from tools import studio_weights as weights
+
+
+class MirrorTest(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.root = Path(root.name)
+        self.file = weights.target(root.name) / weights.SHARDS[0][0]
+        self.digest = hashlib.sha256(b"abcdef").hexdigest()
+        shards = patch.object(weights, "SHARDS", ((self.file.name, 6, self.digest),))
+        shards.start()
+        self.addCleanup(shards.stop)
+
+    def download(self, data, headers=None, **options):
+        response = BytesIO(data)
+        response.status = 206 if headers else 200
+        response.headers = headers or {}
+        job = weights.Download(self.root)
+        with patch.object(weights, "urlopen", return_value=response) as http:
+            job.control(dict(mode="start", parent=str(self.root), **options))
+            job.worker.join(3)
+            self.assertFalse(job.worker.is_alive())
+        return job.snapshot(), http.call_args.args[0]
+
+    def test_resume_on_modelscope_after_huggingface_interruption(self):
+        state, first = self.download(b"abc")
+        self.assertEqual(state["status"], "error")
+        self.assertEqual(state["source"], "huggingface")
+        self.assertEqual(state["sources"]["modelscope"], "ModelScope")
+        self.assertEqual(first.full_url, f"https://huggingface.co/{weights.REPO}/resolve/"
+                                         f"{weights.REVISION}/UD-Q6_K_XL/{self.file.name}")
+        headers = {"Content-Range": "bytes 3-5/6", "X-Linked-ETag": self.digest}
+        state, second = self.download(b"def", headers, source="modelscope")
+        self.assertEqual(second.get_header("Range"), "bytes=3-")
+        url = urlsplit(second.full_url)
+        self.assertEqual((url.scheme, url.netloc, url.path),
+                         ("https", "modelscope.cn", f"/api/v1/models/{weights.REPO}/repo"))
+        self.assertEqual(parse_qs(url.query), {
+            "Revision": ["0cf55b45d14d0748b18b60b317acef3f8acf6091"],
+            "FilePath": [f"UD-Q6_K_XL/{self.file.name}"],
+        })
+        self.assertEqual(state["status"], "ready")
+        self.assertEqual(self.file.read_bytes(), b"abcdef")
+        restored = weights.Download(self.root).snapshot()
+        self.assertEqual((restored["status"], restored["source"]), ("ready", "modelscope"))
+
+    def test_wrong_revision_preserves_partial_and_body_is_always_hashed(self):
+        self.file.parent.mkdir()
+        partial = weights.partial(self.file)
+        partial.write_bytes(b"abc")
+        headers = {"Content-Range": "bytes 3-5/6", "X-Linked-ETag": "0" * 64}
+        state, _ = self.download(b"def", headers, source="modelscope")
+        self.assertIn("SHA-256", state["error"])
+        self.assertEqual(partial.read_bytes(), b"abc")
+        headers["X-Linked-ETag"] = self.digest
+        state, _ = self.download(b"xyz", headers, source="modelscope")
+        self.assertIn("SHA-256", state["error"])
+        self.assertFalse(self.file.exists())
+
+    def test_old_receipt_and_unknown_source(self):
+        self.file.parent.mkdir()
+        self.file.write_bytes(b"abcdef")
+        receipt = dict(parent=str(self.root), revision=weights.REVISION,
+                       stamps=weights.Download.stamps(self.file.parent))
+        weights.Download(self.root).record.write_text(json.dumps(receipt), encoding="utf-8")
+        job = weights.Download(self.root)
+        self.assertEqual(job.snapshot()["status"], "ready")
+        with self.assertRaisesRegex(ValueError, "来源"):
+            job.control(dict(mode="start", parent=str(self.root), source="https://example.org"))
+        self.assertIsNone(job.worker)

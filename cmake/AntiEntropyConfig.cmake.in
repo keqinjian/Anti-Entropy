@@ -1,0 +1,12 @@
+@PACKAGE_INIT@
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+if(NOT WIN32)
+  find_dependency(ICU COMPONENTS uc)
+endif()
+set(AntiEntropy_CUDA_FOUND @AE_CUDA@)
+if(AntiEntropy_CUDA_FOUND)
+  find_dependency(CUDAToolkit)
+endif()
+include("${CMAKE_CURRENT_LIST_DIR}/AntiEntropyTargets.cmake")
+check_required_components(AntiEntropy)

@@ -1,0 +1,169 @@
+--- a/src/flash/kernels.cuh
++++ b/src/flash/kernels.cuh
+@@ -96,5 +96,5 @@
+                const float* qnorm,const float* knorm,int pos,int rows,const int* cursor=nullptr,
+                float* scratch=nullptr,bool share_keys=false,bool wide=false,
+-               bool half_history=false,const float* fresh_k=nullptr,const float* fresh_v=nullptr);
++               bool half_history=false,const float* fresh_k=nullptr,const float* fresh_v=nullptr,int audit_layer=-1);
+ // The RT draft uses all previous cells. Long histories reduce one
+ // numerically stable softmax partial per head and 2,048 positions.
+--- a/src/flash/kernels.cu
++++ b/src/flash/kernels.cu
+@@ -9,5 +9,42 @@
+ #include "codec/matvec.detail.cuh"
+
++#include <cstdio>
++#include <cstdlib>
+ namespace ae::flash::gpu {
++struct Audit { unsigned mode,k,v,prefix,suffix,protect; };
++__device__ __constant__ Audit policy;
++void load_policy(){
++    const auto path=std::getenv("AE_KV_AUDIT");
++    auto file=path ? std::fopen(path,"r") : nullptr;
++    if (!file) throw std::runtime_error("audit file missing");
++    Audit a{};
++    const int fields=std::fscanf(file,"%u%u%u%u%u%u",&a.mode,&a.k,&a.v,&a.prefix,&a.suffix,&a.protect);
++    std::fclose(file);
++    if (fields!=3 && fields!=6) throw std::runtime_error("invalid KV audit mask");
++    int n=0,old;
++    cuda::check(cudaGetDevice(&old));
++    cuda::check(cudaGetDeviceCount(&n));
++    for(int d=0;d<n;++d){
++        cuda::check(cudaSetDevice(d));
++        cuda::check(cudaMemcpyToSymbol(policy,&a,sizeof(a)));
++    }
++    cuda::check(cudaSetDevice(old));
++}
++__global__ void audit_rows(float* k,float* v,int start,const int* cursor,int layer) {
++    const int t=(cursor?*cursor:start)+blockIdx.y;
++    const unsigned mask=blockIdx.x?policy.v:policy.k;
++    if(!policy.mode || ((mask>>layer)&1u)==0 || t<policy.prefix || (policy.suffix && t>=policy.suffix)) return;
++    const int h=blockIdx.z;
++    if (policy.protect && ((policy.protect>>(2*layer+h))&1u)) return;
++    auto p=(blockIdx.x?v:k)+t*512+h*256+threadIdx.x;
++    float x=*p;
++    if(policy.mode==1) *p=__half2float(__float2half_rn(x));
++    if(policy.mode==2) {
++        float peak=fabsf(x);
++        for(int i=16;i;i>>=1) peak=fmaxf(peak,__shfl_xor_sync(0xffffffffu,peak,i));
++        const float s=peak*(1.f/127.f);
++        *p=float(__float2int_rn(x*(s>0 ? 1.f/s : 0.f)))*s;
++    }
++}
+ namespace {
+
+@@ -1943,8 +1980,9 @@
+ void attention(cudaStream_t s,float* q,float* keys,float* values,const int* selected,float* output,
+                const float* qnorm,const float* knorm,int pos,int n,const int* cursor,float* scratch,
+-               bool share_keys,bool wide,bool half_history,const float* fresh_k,const float* fresh_v) {
++               bool share_keys,bool wide,bool half_history,const float* fresh_k,const float* fresh_v,int audit_layer) {
+     rotate<true><<<dim3(qheads/2,n),dim3(16,2),0,s>>>(q,qnorm,pos,cursor);
+     const auto run=[&](auto* key,auto* value,const float* raw_k,const float* raw_v) {
+         rotate<false><<<dim3(kvheads/2,n),dim3(16,2),0,s>>>(key,knorm,pos,cursor,raw_k,raw_v,value);
++        if (audit_layer>=0 && !half_history) audit_rows<<<dim3(2,n,2),256,0,s>>>(keys,values,pos,cursor,audit_layer);
+         if (scratch && n<=3) {
+             if (share_keys || n<3)
+--- a/src/flash/device.cpp
++++ b/src/flash/device.cpp
+@@ -22,4 +22,7 @@
+
+ #include <charconv>
++#include <fstream>
++#include <numeric>
++#include <cstdlib>
+ #include <chrono>
+ #include <cmath>
+@@ -1327,5 +1330,5 @@
+                            s->qnorm[l],s->knorm[l],pos,n,cursor,
+                            pair || (n==1 && parallel_decode) ? work.output : nullptr,packed_verify && triple,wide_attention,
+-                           half_history,k,v);
++                           half_history,k,v,l);
+             timing.mark(stream,DecodeTiming::attention);
+         } else {
+@@ -1522,4 +1525,44 @@
+         else gpu::project(stream,&s->tables,b.router,work.mixed,work.output,n,0,pair,
+                           triple && packed_experts ? work.input : nullptr);
++        // Single-window diagnostic only. Record reference router logits
++        // and allow a later request to hold all prefill gates fixed.
++        if (n==1232) if (const auto dir=std::getenv("AE_KV_ROUTES")) {
++            unsigned freeze=0;
++            std::ifstream(std::string(dir)+"/control")>>freeze;
++            static std::vector<float> reference[layers];
++            auto& base=reference[layer];
++            std::vector<float> current(n*experts);
++            const auto bytes=current.size()*sizeof(float);
++            check(cudaMemcpyAsync(current.data(),work.output,bytes,cudaMemcpyDeviceToHost,stream));
++            stream.wait();
++            if (base.empty()) base=current;
++            unsigned changed=0;
++            const auto winners=[](const float* row) {
++                std::array<int,experts> ids;
++                std::iota(ids.begin(),ids.end(),0);
++                std::partial_sort(ids.begin(),ids.begin()+active,ids.end(),[&](int a,int b) {
++                    return row[a]!=row[b] ? row[a]>row[b] : a<b;
++                });
++                std::sort(ids.begin(),ids.begin()+active);
++                std::array<int,active> top;
++                std::copy_n(ids.begin(),active,top.begin());
++                return top;
++            };
++            const bool early=layer<freeze%100;
++            // 1xx replaces the rows with changed top-10 sets. 2xx
++            // replaces the complementary rows, holding those sets fixed.
++            const unsigned subset=freeze/100;
++            for (int i=0;i<n*experts;i+=experts) {
++                const bool swap=winners(current.data()+i)!=winners(base.data()+i);
++                changed+=swap;
++                if (early && (subset==0 || subset==(swap ? 1u : 2u)))
++                    std::copy_n(base.data()+i,experts,current.data()+i);
++            }
++            std::ofstream(std::string(dir)+"/layer"+std::to_string(layer))<<changed;
++            if (early) {
++                check(cudaMemcpyAsync(work.output,current.data(),bytes,cudaMemcpyHostToDevice,stream));
++                stream.wait();
++            }
++        }
+         if (direct) {
+             const bool paired=overlap && phased && (n==2 || triple) && compatible && maps.gate.code==maps.up.code;
+--- a/src/flash/runtime.cpp
++++ b/src/flash/runtime.cpp
+@@ -7,6 +7,10 @@
+ #include <cmath>
+ #include <cstring>
++#include <cstdlib>
++#include <fstream>
++#include <numeric>
+
+ namespace ae::flash {
++namespace gpu { void load_policy(); }
+ bool matches(const Model& model) {
+     if (model.parts.empty()) return false;
+@@ -346,12 +350,27 @@
+ }
+
+-qwen::Completion Runtime::run(const qwen::Request& request,const qwen::Callbacks& cb,Profile* profile,
++qwen::Completion Runtime::run(const qwen::Request& request,const qwen::Callbacks& hooks,Profile* profile,
+                               bool trace_pairs,const Duet* dispatch) {
+     const auto started=Clock::now();
+     auto& state=*impl_;
++    auto cb=hooks;
++    std::ofstream trace;
++    if (const auto path=std::getenv("AE_KV_SCORES")) {
++        trace.open(path);
++        trace_pairs=true;
++        cb.on_sample=[&](std::span<const float> logits,int token) {
++            std::vector<int> ids(logits.size());
++            std::iota(ids.begin(),ids.end(),0);
++            std::partial_sort(ids.begin(),ids.begin()+8,ids.end(),[&](int a,int b){return logits[a]>logits[b];});
++            trace<<token;
++            for (int i=0;i<8;++i) trace<<' '<<ids[i]<<' '<<logits[ids[i]]-logits[ids[0]];
++            trace<<std::endl;
++        };
++    }
+     state.configure(request,cb);
+     const auto& layout=state.layout;
+     if (profile) *profile={};
+     if (request.plan_only) return {};
++    gpu::load_policy();
+     const bool greedy_request=!request.sampling.temperature || request.sampling.top_k==1;
+     const bool paired=layout.mtp && (!cb.on_sample || trace_pairs);

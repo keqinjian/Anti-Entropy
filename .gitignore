@@ -1,0 +1,22 @@
+# Local builds, models, calibration and private traces
+/build*/
+/bin/
+/out/
+/.local/
+/.ae/
+/models/
+/profiles/
+/runs/
+*.safetensors
+*.gguf
+*.aepack
+*.ncu-rep
+*.nsys-rep
+*.dmp
+.env
+.venv/
+__pycache__/
+*.pyc
+.vs/
+.idea/
+.DS_Store

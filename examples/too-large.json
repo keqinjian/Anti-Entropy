@@ -1,0 +1,13 @@
+{
+  "protocol": "ae.tune/0.1-draft",
+  "snapshot": "fixture-a",
+  "base_revision": 7,
+  "objective": "interactive",
+  "trial_seconds": 45,
+  "candidates": [
+    {
+      "format": "bf16-index",
+      "borrow_mib": 1536
+    }
+  ]
+}

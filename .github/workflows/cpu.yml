@@ -1,0 +1,64 @@
+name: CPU build and tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cpu:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            python: python3
+          - os: windows-latest
+            python: python
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Python regression tests
+        run: ${{ matrix.python }} -m unittest discover -s tests
+
+      - name: Install ICU development files if needed
+        if: runner.os == 'Linux'
+        run: |
+          if ! pkg-config --exists icu-uc; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends libicu-dev
+          fi
+
+      - name: Configure CPU build
+        run: >-
+          cmake -S . -B out/ci -DCMAKE_BUILD_TYPE=Release
+          -DBUILD_TESTING=ON -DAE_CUDA=OFF -DAE_SERVER=OFF
+      - name: Build CLI and tests
+        run: cmake --build out/ci --config Release --parallel 3
+      - name: Native regression tests
+        run: ctest --test-dir out/ci -C Release --no-tests=error --output-on-failure
+
+      - name: Install CLI and SDK
+        run: cmake --install out/ci --config Release --prefix "${{ github.workspace }}/out/sdk"
+      - name: Check installed CLI
+        run: ./out/sdk/bin/ae --version
+      - name: Configure installed SDK example
+        run: >-
+          cmake -S out/sdk/share/doc/AntiEntropy/examples/embed -B out/consumer
+          -DCMAKE_BUILD_TYPE=Release "-DCMAKE_PREFIX_PATH=${{ github.workspace }}/out/sdk"
+      - name: Build SDK example
+        run: cmake --build out/consumer --config Release --parallel 3

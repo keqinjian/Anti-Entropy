@@ -1,0 +1,268 @@
+"""Offline Studio diagnostics. Only allowlisted values enter the shareable report."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import struct
+import subprocess
+import sys
+
+try:
+    if __package__:
+        from . import local_service
+    else:
+        import local_service
+except ImportError:
+    local_service = None
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SCHEMA = "anti-entropy.doctor.v1"
+TIMEOUT = 10
+GPU_MODEL = re.compile(
+    r"(?:NVIDIA )?(?:GeForce |Tesla |Quadro )?"
+    r"(?:RTX (?:PRO )?A?\d{3,4}(?: Ti)?(?: SUPER)?(?: Laptop GPU| Ada Generation)?|"
+    r"GTX \d{3,4}(?: Ti)?|[ABHLTV]\d{1,3}(?:-PCIE|-SXM[2345])?(?:-\d{1,3}GB)?)",
+    re.ASCII | re.IGNORECASE)
+
+
+def check(name, status, message, **details):
+    return dict(name=name, status=status, message=message, **details)
+
+
+def find_engine():
+    name = "ae.exe" if os.name == "nt" else "ae"
+    folders = [ROOT / "bin", ROOT / "out/studio", ROOT / "out/cuda"]
+    if ROOT.parent.name == "doc" and ROOT.parent.parent.name == "share":
+        folders.insert(0, ROOT.parents[2] / "bin")
+    return next((folder / name for folder in folders if (folder / name).is_file()), folders[0] / name)
+
+
+def environment():
+    env = local_service.benchmark_environment()
+    env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+    if os.name == "nt":
+        bins = []
+        if env.get("CUDACXX"):
+            bins.append(Path(env["CUDACXX"]).parent)
+        if env.get("CUDA_PATH"):
+            bins.append(Path(env["CUDA_PATH"]) / "bin")
+        paths = [str(p) for folder in dict.fromkeys(bins) for p in (folder, folder / "x64")]
+        env["PATH"] = os.pathsep.join([*paths, env.get("PATH", "")])
+    return env
+
+
+def libraries(engine, env):
+    """Look up files only. Do not load third-party libraries into Python."""
+    folders = [engine.parent]
+    system = env.get("SYSTEMROOT") or env.get("SystemRoot")
+    if system:
+        folders.append(Path(system) / "System32")
+    folders.extend(Path(p) for p in env.get("PATH", "").split(os.pathsep)
+                   if p and not p.startswith(("\\\\", "//")))
+
+    def locate(name):
+        return next((folder for folder in folders if (folder / name).is_file()), None)
+
+    def pair(major):
+        first, second = (locate(f"{name}64_{major}.dll") for name in ("cublas", "cublasLt"))
+        if not first or not second:
+            return "incomplete" if first or second else "missing"
+        return "present" if first == second else "mixed"
+
+    vc = ("VCRUNTIME140.dll", "VCRUNTIME140_1.dll", "MSVCP140.dll", "MSVCP140_ATOMIC_WAIT.dll")
+    cuda12, cuda13 = pair(12), pair(13)
+    details = dict(cublas12=cuda12, cublas13=cuda13, missing_msvc=[dll for dll in vc if not locate(dll)])
+    if cuda12 == "mixed":
+        return check("libraries", "warning", "两份 cuBLAS 12 来自不同目录。请在 bin 中使用同一套运行库。", **details)
+    if "present" not in (cuda12, cuda13):
+        return check("libraries", "warning", "未找到成套 cuBLAS。Windows 预览包可用 Install.cmd -InstallCuBLAS 补齐。", **details)
+    return check("libraries", "ok", "已找到成套 cuBLAS。静态链接的引擎无需额外的 MSVC 运行库。", **details)
+
+
+def native(engine, command, env):
+    # Check again between commands. A host pause can arrive during --version.
+    if any((folder / ".local/PAUSE-CUDA").exists() for folder in (ROOT, *engine.parents[:3])):
+        raise RuntimeError("paused")
+    local_service.check_benchmark_host()
+    return subprocess.run([str(engine), command], env=env, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
+                          timeout=TIMEOUT).stdout
+
+
+def number(value):
+    if type(value) is not int or not 0 <= value < 2**63:
+        raise ValueError
+    return value
+
+
+def windows_memory():
+    """Keep RAM totals available when the executable is missing or cannot load."""
+    import ctypes
+
+    class MemoryStatus(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_uint32), ("load", ctypes.c_uint32),
+                    ("total", ctypes.c_uint64), ("available", ctypes.c_uint64),
+                    ("other", ctypes.c_uint64 * 5)]
+
+    state = MemoryStatus(ctypes.sizeof(MemoryStatus))
+    if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(state)):
+        return dict(ram_mib=state.total >> 20, available_mib=state.available >> 20)
+    return {}
+
+
+def inventory(raw):
+    host = json.loads(raw)
+    cards = []
+    for row in host["devices"]:
+        card = dict(gpu=number(row["gpu"]), sm=number(row["sm"]),
+                    vram_mib=number(row["vram_bytes"]) >> 20, free_mib=None)
+        if row.get("free_bytes") is not None:
+            card["free_mib"] = number(row["free_bytes"]) >> 20
+        if isinstance(row.get("name"), str) and GPU_MODEL.fullmatch(row["name"]):
+            card["model"] = row["name"]
+        cards.append(card)
+    details = dict(physical_cores=number(host["physical_cores"]), ram_mib=number(host["ram_bytes"]) >> 20,
+                   available_mib=number(host["available_bytes"]) >> 20, devices=cards)
+    if not cards:
+        if host.get("cuda") == "cpu_build":
+            return check("devices", "blocked", "当前为 CPU 构建。请使用启用 CUDA 的 Windows 预览包。", **details)
+        return check("devices", "blocked", "未发现可用显卡。请检查 NVIDIA 驱动与 CUDA_VISIBLE_DEVICES 设置。", **details)
+    try:
+        if __package__:
+            from .studio_recommend import qwen4_readiness
+        else:
+            from studio_recommend import qwen4_readiness
+    except ImportError:
+        return check("devices", "warning", "未找到本机推荐模块，请完整解压工具目录。", **details)
+    advice = qwen4_readiness(host, host["devices"])
+    return check("devices", advice["status"], advice["message"], **details)
+
+
+def engine_checks(engine):
+    if local_service is None:
+        yield check("engine", "blocked", "缺少主机检查模块。请完整解压工具目录，已跳过原生命令。")
+        return
+    engine = engine.absolute()
+    env = environment()
+    if os.name == "nt":
+        yield libraries(engine, env)
+    if not engine.is_file():
+        yield check("engine", "blocked", "未找到引擎。请完整解压 Windows 包，或用 Install.cmd -Doctor -Exe 指定程序。")
+        return
+    stage = "engine"
+    try:
+        version = native(engine, "--version", env).decode("utf-8").split()
+        if (len(version) < 2 or version[0] != "Anti-Entropy"
+                or not re.fullmatch(r"\d{1,4}\.\d{1,4}\.\d{1,4}", version[1])):
+            raise ValueError
+        features = [feature for feature in ("cuda", "cublas", "server") if "+" + feature in version]
+        fields = dict(version=version[1], features=features)
+        if "server" not in features or "cuda" not in features:
+            yield check(stage, "blocked", "工作台需要带 +cuda 和 +server 的引擎。请用源码启动脚本重新构建。", **fields)
+        elif "cublas" not in features:
+            yield check(stage, "warning", "已启动引擎，部分预填选项需要带 +cublas 的构建。", **fields)
+        else:
+            yield check(stage, "ok", "引擎可启动，包含工作台所需功能。", **fields)
+        stage = "devices"
+        yield inventory(native(engine, "devices", env))
+    except RuntimeError:
+        yield check(stage, "blocked", "已暂停原生命令。请检查 PAUSE-CUDA 标记及进程是否至少可用两个逻辑 CPU。")
+    except subprocess.TimeoutExpired:
+        yield check(stage, "blocked", "本机查询超时，未继续探测。请先确认主机和驱动状态。")
+    except (OSError, subprocess.CalledProcessError):
+        message = ("引擎无法启动。请核对 x64 引擎、配套 cuBLAS 和 Microsoft Visual C++ x64 运行库。"
+                   if stage == "engine" else "设备读取失败。请核对 NVIDIA 驱动、CUDA 版本和可见设备。")
+        yield check(stage, "blocked", message)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        yield check(stage, "blocked", "无法识别引擎返回的版本或设备清单。请使用与此工作台配套的引擎。")
+
+
+def weights_check(path, *, require_qwen4=False):
+    try:
+        if __package__:
+            from . import gguf_qwen4
+            from .gguf_files import gguf_files
+            from .studio_weights import SHARDS
+        else:
+            import gguf_qwen4
+            from gguf_files import gguf_files
+            from studio_weights import SHARDS
+    except ImportError:
+        return check("weights", "blocked", "缺少权重检查模块。请完整解压工具目录后再试。")
+    known = {name.lower(): size for name, size, _ in SHARDS}
+    try:
+        if not path.is_file() and not path.is_dir():
+            return check("weights", "blocked", "未找到权重。请指定本机 GGUF 文件或分片目录。")
+        files = gguf_files(path)
+        if not files or files[0].suffix.lower() != ".gguf":
+            return check("weights", "blocked", "没有完整 GGUF 文件。若仍有 .part 文件，请在原目录继续下载。")
+        if path.is_dir() and set(files) != set(gguf_files(files[0])):
+            return check("weights", "blocked", "目录混有多组权重，请直接指定目标模型的一片 GGUF。")
+        parts = [(file, file.stat().st_size) for file in files]
+        for file, length in parts:
+            if length != known.get(file.name.lower(), length):
+                return check("weights", "blocked", "预览版 Qwen4 分片大小不符。请保留已有文件并检查下载进度与版本。")
+        required = require_qwen4 or any(file.name.lower() in known for file in files)
+        details = dict(shards=len(files), total_mib=sum(length for _, length in parts) >> 20)
+        if gguf_qwen4.matches(parts, required=required):
+            count = len(gguf_qwen4.TENSORS)
+            message = f"Qwen4 35B A3B UD-Q6_K_XL 元数据和 {count} 个张量布局通过检查。未计算完整哈希。"
+            return check("weights", "ok", message, model_id="qwen4-35b-a3b", quantization="UD-Q6_K_XL",
+                         nextn=True, tensors=count, **details)
+        return check("weights", "ok", "文件头和分片编号检查通过。请在手动预览中确认模型兼容性。", **details)
+    except gguf_qwen4.Incompatible as error:
+        return check("weights", "blocked", str(error))
+    except (struct.error, OverflowError, UnicodeError):
+        return check("weights", "blocked", "GGUF 文件头或元数据不完整，或版本不受支持。请检查下载是否完成。")
+    except ValueError:
+        return check("weights", "blocked", "分片缺失或编号异常。请补齐同一版本的全部分片，再指定其中一片。")
+    except OSError:
+        return check("weights", "blocked", "无法读取权重。请检查文件位置和读取权限。")
+
+
+def diagnose(ae=None, weights=None):
+    bits = struct.calcsize("P") * 8
+    platform = {"win32": "Windows", "linux": "Linux", "darwin": "macOS"}.get(sys.platform, "other")
+    checks = [
+        check("python", "ok" if sys.version_info >= (3, 10) else "blocked", "工作台需要 Python 3.10 或更新版本。",
+              version=".".join(map(str, sys.version_info[:3]))),
+        check("platform", "ok" if platform == "Windows" and bits == 64 else "warning",
+              "预览包在 Windows x64 上验证。", system=platform, python_bits=bits),
+    ]
+    try:
+        checks.extend(engine_checks(ae or find_engine()))
+    except OSError:
+        checks.append(check("engine", "blocked", "无法检查引擎或运行库。请确认文件位置和读取权限。"))
+    if os.name == "nt" and not any("ram_mib" in row for row in checks):
+        checks[1].update(windows_memory())
+    if weights is not None:
+        checks.append(weights_check(weights))
+    status = max((row["status"] for row in checks), key=("ok", "warning", "blocked").index)
+    return dict(schema=SCHEMA, status=status, checks=checks)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--ae", type=Path, help="local Anti-Entropy executable")
+    parser.add_argument("--weights", type=Path, help="check a GGUF file or shard directory")
+    parser.add_argument("--report", type=Path, help="write a new UTF-8 JSON file")
+    args = parser.parse_args(argv)
+    report = diagnose(args.ae, args.weights)
+    text = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
+    print(text, end="")
+    if args.report:
+        try:
+            args.report.parent.mkdir(parents=True, exist_ok=True)
+            with args.report.open("x", encoding="utf-8", newline="\n") as stream:
+                stream.write(text)
+        except OSError:
+            print("无法保存报告。请指定可写目录中的新文件名，已有文件不会覆盖。", file=sys.stderr)
+            return 2
+    return 1 if report["status"] == "blocked" else 0
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    raise SystemExit(main())

@@ -1,0 +1,224 @@
+"""Read GGUF directories only. Match the Qwen4 preview before native admission."""
+import math
+import mmap
+import struct
+
+
+class Incompatible(ValueError):
+    """Only fixed, public messages are safe to include in a Doctor report."""
+
+
+F32, F16, Q8_0, Q6_K, BF16 = 0, 1, 8, 14, 30
+BLOCKS = {F32: (1, 4), F16: (1, 2), Q8_0: (32, 34), Q6_K: (256, 210), BF16: (1, 2)}
+VOCAB, PLE_ROWS = 248320, 160003584
+SCALARS = {i: struct.Struct("<" + fmt) for i, fmt in enumerate("BbHhIifBxxQqd") if fmt != "x"}
+U64 = SCALARS[10]
+HEADER_LIMIT = 32 << 20  # The preview's largest directory, including BPE strings, is 10.5 MiB.
+
+
+def tensor_layout():
+    """Mirror qwen_weights.cpp and qwen_mtp.cpp in on-disk GGML dimension order."""
+    layout = {
+        "token_embd.weight": (Q8_0, 2048, VOCAB),
+        "output.weight": (Q8_0, 2048, VOCAB),
+        "per_layer_token_embd.weight": (Q8_0, 128, PLE_ROWS),
+        "blk.1.ple_conv1d.weight": (F16, 4, 8192),
+        "blk.1.ple_key.weight": (BF16, 2048, 8192),
+        "blk.1.ple_value.weight": (BF16, 2048, 2048),
+        "blk.40.nextn.eh_proj.weight": (Q8_0, 4096, 2048),
+        "blk.40.nextn.hnorm.weight": (F32, 8192),
+        "blk.40.nextn.enorm.weight": (F32, 2048),
+    }
+    for name in ("conv", "key", "query"):
+        layout[f"blk.1.ple_norm_{name}.weight"] = (F32, 8192)
+    for head in ("output_hc_", "blk.40.nextn.hc_head_"):
+        layout[head + "norm.weight"] = (F32, 8192)
+        layout[head + "down.weight"] = (Q8_0, 8192, 256)
+        layout[head + "up.weight"] = (Q8_0, 256, 8192)
+    for layer in range(41):
+        p = f"blk.{layer}."
+        for connection in ("hc_attn_", "hc_ffn_"):
+            layout[p + connection + "norm.weight"] = (F32, 8192)
+            layout[p + connection + "down_inject.weight"] = (Q8_0, 8192, 260)
+            layout[p + connection + "up.weight"] = (Q8_0, 256, 8192)
+        layout[p + "ffn_gate_inp.weight"] = (F32, 2048, 256)
+        layout[p + "ffn_gate_inp_shexp.weight"] = (F32, 2048)
+        for op, x, y in (("gate", 2048, 512), ("up", 2048, 512), ("down", 512, 2048)):
+            layout[p + f"ffn_{op}_exps.weight"] = (Q8_0 if layer == 40 else Q6_K, x, y, 256)
+            layout[p + f"ffn_{op}_shexp.weight"] = (Q8_0, x, y)
+        if layer % 4 == 3 or layer == 40:
+            layout[p + "attn_q.weight"] = (Q8_0, 2048, 8192)
+            layout[p + "attn_output.weight"] = (Q8_0, 4096, 2048)
+            layout[p + "attn_v.weight"] = (Q8_0, 2048, 512)
+            layout[p + "attn_k.weight"] = (Q8_0, 2048, 512)
+            for op, width in (("q", 512), ("k", 128)):
+                layout[p + f"attn_{op}_norm.weight"] = (F32, 256)
+                layout[p + f"indexer.{op}_norm.weight"] = (F32, 128)
+                layout[p + f"indexer.{op}_proj.weight"] = (BF16, 2048, width)
+        else:
+            layout[p + "attn_qkv_gate.weight"] = (Q8_0, 2048, 12288)
+            layout[p + "ssm_beta_alpha.weight"] = (Q8_0, 2048, 64)
+            layout[p + "ssm_conv1d.weight"] = (F32, 4, 8192)
+            layout[p + "ssm_a"] = (F32, 32)
+            layout[p + "ssm_dt.bias"] = (F32, 32)
+            layout[p + "ssm_norm.weight"] = (F32, 128)
+            layout[p + "ssm_out.weight"] = (Q8_0, 4096, 2048)
+    return layout
+
+
+TENSORS = tensor_layout()
+
+
+class Directory:
+    def __init__(self, data):
+        self.data = data
+        self.pos = 24
+
+    def read(self, kind):
+        fmt = SCALARS.get(kind)
+        if not fmt:
+            raise struct.error
+        value, = fmt.unpack_from(self.data, self.pos)
+        self.pos += fmt.size
+        return value
+
+    def string(self):
+        size = self.read(10)
+        start = self.pos
+        self.pos += size
+        if self.pos > len(self.data):
+            raise struct.error
+        # Skip long descriptions and chat templates without decoding them.
+        return self.data[start:self.pos].decode() if size <= 1024 else None
+
+    def array(self):
+        kind, count = self.read(4), self.read(10)
+        if kind == 8:
+            # Skip the vocabulary and merges in memory, without a seek per token.
+            pos = self.pos
+            for _ in range(count):
+                pos += 8 + U64.unpack_from(self.data, pos)[0]
+            self.pos = pos
+        elif kind in SCALARS:
+            if count <= 64:
+                return tuple(self.read(kind) for _ in range(count))
+            self.pos += count * SCALARS[kind].size
+        else:
+            raise struct.error
+        if self.pos > len(self.data):
+            raise struct.error
+        # Keep array descriptors distinct from two-element numeric arrays.
+        return dict(kind=kind, count=count)
+
+    def metadata(self, count, *, identify=False):
+        if count > 4096:
+            raise struct.error
+        meta = {}
+        for _ in range(count):
+            key, kind = self.string(), self.read(4)
+            if key is None or key in meta:
+                raise struct.error
+            meta[key] = self.array() if kind == 9 else self.string() if kind == 8 else self.read(kind)
+            if identify:
+                if key == "general.architecture" and meta[key] != "qwen4exp":
+                    return None
+                # Flash Next shares the architecture name. Match flash::matches before scanning BPE.
+                if meta.get("qwen4exp.expert_count") == 512 and meta.get("qwen4exp.embedding_length") == 2560:
+                    return None
+        if identify and "general.architecture" not in meta and "qwen4exp.block_count" not in meta:
+            return None
+        return meta
+
+    def tensors(self, count, alignment, length, remaining):
+        if type(alignment) is not int or alignment <= 0 or alignment & (alignment - 1):
+            raise struct.error
+        ranges = []
+        for _ in range(count):
+            name, rank = self.string(), self.read(4)
+            if not 1 <= rank <= 4 or name not in remaining:
+                raise Incompatible("Qwen4 张量重复或名称、维数不符。请检查分片是否来自同一套 UD-Q6_K_XL。")
+            dims = tuple(self.read(10) for _ in range(rank))
+            kind, offset = self.read(4), self.read(10)
+            if remaining.pop(name) != (kind, *dims):
+                if name.startswith("blk.40."):
+                    raise Incompatible("Qwen4 NextN 草稿头布局不符。请使用包含 Q8_0 草稿专家的 UD-Q6_K_XL。")
+                if name.endswith("_exps.weight"):
+                    raise Incompatible("Qwen4 主干专家布局不符。40 层均需 256 个 Q6_K 专家。")
+                if name.endswith("token_embd.weight"):
+                    raise Incompatible("Qwen4 词嵌入或 PLE 表布局不符。请使用带 Q8_0 嵌入表的 UD-Q6_K_XL。")
+                raise Incompatible("Qwen4 张量类型或形状不符。请使用 35B A3B 的 UD-Q6_K_XL。")
+            block, size = BLOCKS[kind]
+            ranges.append((offset, offset + math.prod(dims) // block * size))
+        base = (self.pos + alignment - 1) & -alignment
+        previous = 0
+        for start, end in sorted(ranges):
+            if start % alignment or start < previous or end > length - base:
+                raise Incompatible("GGUF 张量偏移异常、区间重叠或数据被截断。请检查下载是否完整。")
+            previous = end
+
+
+def check_metadata(meta):
+    expected = {
+        "block_count": 41, "embedding_length": 2048, "expert_count": 256, "expert_used_count": 8,
+        "expert_feed_forward_length": 512, "expert_shared_feed_forward_length": 512,
+        "attention.head_count": 16, "attention.head_count_kv": 2,
+        "attention.key_length": 256, "attention.value_length": 256,
+        "hyper_connection.count": 4, "hyper_connection.low_rank": 256,
+        "nextn_predict_layers": 1, "full_attention_interval": 4, "attention.indexer.top_k": 2048,
+        "attention.recurrent_layers": (1, 1, 1, 0) * 10 + (0,),
+        "rope.dimension_count": 64, "rope.freq_base": 1e7, "ple.layers": (1,), "ple.ngram_size": 3,
+    }
+    eps = meta.get("qwen4exp.attention.layer_norm_rms_epsilon")
+    if (meta.get("general.architecture") != "qwen4exp"
+            or any(meta.get("qwen4exp." + key) != value for key, value in expected.items())
+            or not isinstance(eps, float) or not math.isclose(eps, 1e-6, rel_tol=1e-7)):
+        raise Incompatible("模型架构或层参数不符。请选择 Qwen4 35B A3B（40 层主干和 1 层 NextN）。")
+    if meta.get("general.file_type") != 18:
+        raise Incompatible("Qwen4 量化类型不符。请使用 UD-Q6_K_XL 的完整 GGUF。")
+    if (meta.get("tokenizer.ggml.pre") != "qwen4"
+            or meta.get("tokenizer.ggml.tokens") != dict(kind=8, count=VOCAB)
+            or meta.get("tokenizer.ggml.token_type") != dict(kind=5, count=VOCAB)
+            or meta.get("tokenizer.ggml.merges") != dict(kind=8, count=247587)):
+        raise Incompatible("Qwen4 分词器元数据或词表长度不符。请检查权重版本。")
+    for key, count in (("layer_multipliers", 3), ("head_offsets", 16), ("head_vocab_sizes", 16)):
+        values = meta.get("qwen4exp.ple." + key)
+        if not isinstance(values, tuple) or len(values) != count or any(type(v) is not int or v < 0 for v in values):
+            raise Incompatible("Qwen4 的 PLE 索引参数不完整。请检查权重版本。")
+    offsets, sizes = meta["qwen4exp.ple.head_offsets"], meta["qwen4exp.ple.head_vocab_sizes"]
+    if (meta.get("qwen4exp.ple.eos_token_id") != 248044 or offsets[0] != 0
+            or any(not size or start + size > limit for start, size, limit
+                   in zip(offsets, sizes, offsets[1:] + (PLE_ROWS,)))):
+        raise Incompatible("Qwen4 的 PLE 索引与嵌入表不匹配。请使用同一版本的完整权重。")
+
+
+def matches(parts, *, required=False):
+    """Check every GGUF header. Inspect Qwen4 internals only for the preview model."""
+    remaining = None
+    for index, (path, length) in enumerate(parts):
+        if length < 24:
+            raise struct.error
+        with path.open("rb") as stream, mmap.mmap(stream.fileno(), min(length, HEADER_LIMIT),
+                                                 access=mmap.ACCESS_READ) as data:
+            magic, version, count, entries = struct.unpack_from("<4sIQQ", data)
+            if (magic != b"GGUF" or version not in (2, 3) or not (count or entries)
+                    or length < 24 + 24 * count + 13 * entries):
+                raise struct.error
+            if index and remaining is None:
+                continue
+            directory = Directory(data)
+            meta = directory.metadata(entries, identify=index == 0)
+            if index == 0:
+                if meta is None:
+                    if required:
+                        raise Incompatible("请选择 Qwen4 35B A3B UD-Q6_K_XL。其他模型请使用手动预览。")
+                    continue
+                check_metadata(meta)
+                remaining = TENSORS.copy()
+            if len(parts) > 1 or any(key.startswith("split.") for key in meta):
+                if (meta.get("split.no") != index or meta.get("split.count") != len(parts)
+                        or meta.get("split.tensors.count") != len(TENSORS)):
+                    raise Incompatible("GGUF 内部分片编号或张量总数不符。请补齐同一套 Qwen4 权重。")
+            directory.tensors(count, meta.get("general.alignment", 32), length, remaining)
+    if remaining:
+        raise Incompatible("Qwen4 缺少必需张量。请检查 40 层主干、NextN 草稿头和 PLE 嵌入表是否齐全。")
+    return remaining is not None

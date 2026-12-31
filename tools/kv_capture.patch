@@ -1,0 +1,48 @@
+--- /dev/null
++++ b/src/capture.hpp
+@@ -0,0 +1,27 @@
++#pragma once
++#include <cuda_runtime.h>
++#include <cstdio>
++#include <string>
++#include <cstdlib>
++#include <vector>
++#include <stdexcept>
++inline void capture_history(int layer,int pos,int n,const float* k,const float* v,const float* q,int heads,cudaStream_t stream) {
++    if (pos<0 || n<=1 || !getenv("BA_PATH")) return;
++    const int target=3072;
++    if (pos>=target || pos+n<target) return;
++    const auto prefix=std::string(getenv("BA_PATH"));
++    if (cudaStreamSynchronize(stream)!=cudaSuccess) throw std::runtime_error("capture sync");
++    std::vector<float> data(target*512);
++    auto write=[&](std::string file, size_t off, size_t n){
++        auto out=std::fopen(file.c_str(),"rb+");
++        if(!out) out=std::fopen(file.c_str(),"wb");
++        if (!out || std::fseek(out,long(off*sizeof(float)),SEEK_SET) || std::fwrite(data.data(),4,n,out)!=n) throw std::runtime_error("capture write");
++        std::fclose(out);
++    };
++    for(int z=0;z<2;++z){
++        if(cudaMemcpy(data.data(),z?v:k,data.size()*4,cudaMemcpyDeviceToHost)!=cudaSuccess)throw std::runtime_error("KV copy");
++        write(prefix+".f32",(2*layer+z)*data.size(),data.size());
++    }
++    if(cudaMemcpy2D(data.data(),256*4,q+(target-1-pos)*heads*512,512*4,256*4,heads,cudaMemcpyDeviceToHost)!=cudaSuccess) throw std::runtime_error("Q copy");
++    write(prefix+".q",layer*heads*256,heads*256);
++}
+--- a/src/flash/device.cpp
++++ b/src/flash/device.cpp
+@@ -1 +1,2 @@
++#include "capture.hpp"
+ #include "device.hpp"
+@@ -1328,2 +1329,3 @@
+             timing.mark(stream,DecodeTiming::attention);
++            if (!cursor) capture_history(l,pos,n,keys,values,work.qkvz,24,stream);
+         } else {
+--- a/src/execution/qwen_stage.hpp
++++ b/src/execution/qwen_stage.hpp
+@@ -1 +1,2 @@
++#include "capture.hpp"
+ #pragma once
+@@ -431,2 +432,3 @@
+                     i>=first_sparse_mma_);
++                if (n>1) { auto view=state_.kv(layer); capture_history(i/4,start,n,view.keys,view.values,w.q,16,s); }
+             }

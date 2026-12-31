@@ -1,0 +1,29 @@
+#pragma once
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace ae {
+inline constexpr uint64_t MiB = 1ull << 20;
+struct Device {
+    int ordinal, sm;
+    std::string name, pci;
+    uint64_t total, free;
+    int sms=0;
+};
+struct Host {
+    unsigned cores;
+    uint64_t total_ram, free_ram;
+    std::vector<Device> devices;
+    std::string gpu_status;
+};
+
+// An empty device list means CPU only. Probe memory only on authorized devices.
+Host probe(const std::vector<int>& gpus, bool inventory = false);
+// Call before the first CUDA operation in entry points that bypass probe().
+void require_cuda_host();
+void require_budget(const char* resource, uint64_t needed, uint64_t available);
+// A CUDA build defaults to a driver-safe mask. CPU-only paths can opt out.
+void limit_cores(unsigned count);
+void limit_cores(unsigned count, bool use_cuda);
+}

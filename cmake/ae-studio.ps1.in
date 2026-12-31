@@ -1,0 +1,39 @@
+# Launch the installed Studio with a process-local CUDA search path.
+[CmdletBinding(PositionalBinding = $false)]
+param(
+    [string] $Python,
+    [switch] $Open,
+    [Parameter(ValueFromRemainingArguments)] [string[]] $Forward
+)
+
+$ErrorActionPreference = 'Stop'
+if (-not $Python) {
+    $Python = Get-Command python.exe -All -CommandType Application -ErrorAction SilentlyContinue |
+        Where-Object { $_.Source -notmatch '\\Microsoft\\WindowsApps\\' } |
+        Select-Object -First 1 -ExpandProperty Source
+    if (-not $Python) { throw 'Python 3.10+ required. Use -Python <python.exe>.' }
+}
+
+$docs = '@CMAKE_INSTALL_DOCDIR@'
+if (-not [System.IO.Path]::IsPathRooted($docs)) {
+    $docs = Join-Path (Split-Path -Parent $PSScriptRoot) $docs
+}
+$script = Join-Path $docs 'tools/studio_server.py'
+if (-not (Test-Path -LiteralPath $script)) { throw 'Run ae-studio.ps1 from the installed bin directory.' }
+
+$toolkit = '@CUDAToolkit_BIN_DIR@'
+if ($env:CUDA_PATH -and (Test-Path -LiteralPath (Join-Path $env:CUDA_PATH 'bin'))) {
+    $toolkit = Join-Path $env:CUDA_PATH 'bin'
+}
+$options = @('--ae', (Join-Path $PSScriptRoot 'ae.exe'))
+if ($Open) { $options += '--open' }
+$oldPath = $env:PATH
+try {
+    $env:PATH = "$PSScriptRoot;$toolkit;$oldPath"
+    # A launch must not change the installation fingerprint used for rollback.
+    & $Python -B $script @options @Forward
+    $result = $LASTEXITCODE
+} finally {
+    $env:PATH = $oldPath
+}
+exit $result

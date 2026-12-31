@@ -1,0 +1,136 @@
+"""Offline GGUF directories. No native engine, tokenizer implementation or weight data."""
+import json
+from math import prod
+from pathlib import Path
+from struct import pack
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from tools import doctor, gguf_qwen4 as gguf
+
+
+def string(value):
+    return pack("<Q", len(value)) + value.encode()
+
+
+def entry(key, value):
+    if isinstance(value, bytes):
+        payload = value
+    elif isinstance(value, str):
+        payload = pack("<I", 8) + string(value)
+    elif isinstance(value, tuple):
+        payload = pack("<IIQ", 9, 4, len(value)) + pack(f"<{len(value)}I", *value)
+    elif isinstance(value, float):
+        payload = pack("<If", 6, value)
+    else:
+        payload = pack("<II", 4, value)
+    return string(key) + payload
+
+
+def directory(meta, tensors=()):
+    return (pack("<4sIQQ", b"GGUF", 3, len(tensors), len(meta))
+            + b"".join(entry(k, v) for k, v in meta.items()) + b"".join(tensors))
+
+
+def tensor(name, kind, dims, offset=0):
+    return string(name) + pack(f"<I{len(dims)}QIQ", len(dims), *dims, kind, offset)
+
+
+def qwen_metadata():
+    fields = {
+        "block_count": 41, "embedding_length": 2048, "expert_count": 256, "expert_used_count": 8,
+        "expert_feed_forward_length": 512, "expert_shared_feed_forward_length": 512,
+        "attention.head_count": 16, "attention.head_count_kv": 2,
+        "attention.key_length": 256, "attention.value_length": 256,
+        "hyper_connection.count": 4, "hyper_connection.low_rank": 256,
+        "nextn_predict_layers": 1, "full_attention_interval": 4, "attention.indexer.top_k": 2048,
+        "attention.recurrent_layers": (1, 1, 1, 0) * 10 + (0,),
+        "rope.dimension_count": 64, "rope.freq_base": 1e7, "attention.layer_norm_rms_epsilon": 1e-6,
+        "ple.layers": (1,), "ple.ngram_size": 3, "ple.eos_token_id": 248044,
+        "ple.layer_multipliers": (1, 2, 3), "ple.head_offsets": tuple(range(16)),
+        "ple.head_vocab_sizes": (1,) * 16,
+    }
+    return {
+        "general.architecture": "qwen4exp", "general.file_type": 18, "general.name": "PRIVATE",
+        **{"qwen4exp." + name: value for name, value in fields.items()},
+        "tokenizer.ggml.pre": "qwen4",
+        "tokenizer.ggml.tokens": pack("<IIQ", 9, 8, 248320) + bytes(8 * 248320),
+        "tokenizer.ggml.token_type": pack("<IIQ", 9, 5, 248320) + bytes(4 * 248320),
+        "tokenizer.ggml.merges": pack("<IIQ", 9, 8, 247587) + bytes(8 * 247587),
+    }
+
+
+class QwenDirectoryTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.model = Path(temp.name) / "PRIVATE.gguf"
+
+    def blocked(self, data, reason):
+        self.model.write_bytes(data)
+        result = doctor.weights_check(self.model)
+        self.assertEqual(result["status"], "blocked")
+        self.assertIn(reason, result["message"])
+        self.assertNotIn("PRIVATE", json.dumps(result))
+
+    def test_complete_shards_and_one_byte_truncation(self):
+        first, second = self.model, self.model.with_name("PRIVATE2.gguf")
+        split = {"split.count": 2, "split.tensors.count": 912}
+        rows, size = [], 0
+        for name, (kind, *dims) in gguf.TENSORS.items():
+            if name == "per_layer_token_embd.weight":
+                continue
+            rows.append(tensor(name, kind, dims, size))
+            block, stride = gguf.BLOCKS[kind]
+            size += prod(dims) // block * stride
+        table = tensor("per_layer_token_embd.weight", 8, (128, 160003584))
+        self.assertEqual((len(rows), size + 136 * 160003584), (911, 52200480256))
+        head = directory(qwen_metadata() | split | {"split.no": 0}, rows)
+        tail = directory(split | {"split.no": 1}, [table])
+        first.write_bytes(head)
+        second.write_bytes(tail.ljust(len(head), b"\0"))
+        length = ((len(head) + 31) & -32) + size
+        # Simulate the payload sizes while mapping only the small test fixtures.
+        with patch.object(gguf, "HEADER_LIMIT", len(head)):
+            self.assertTrue(gguf.matches([(first, length), (second, 21760487616)]))
+            with self.assertRaisesRegex(gguf.Incompatible, "截断"):
+                gguf.matches([(first, length), (second, 21760487615)])
+
+    def test_quantization_shape_duplicates_and_ranges(self):
+        meta = qwen_metadata()
+        row = tensor("token_embd.weight", 8, (2048, 248320))
+        for rows, reason in [
+            ([tensor("blk.39.ffn_up_exps.weight", 8, (2048, 512, 256))], "Q6_K"),
+            ([tensor("blk.40.ffn_down_exps.weight", 14, (512, 2048, 256))], "NextN"),
+            ([tensor("per_layer_token_embd.weight", 8, (128, 1))], "PLE"),
+            ([tensor("PRIVATE", 8, (2048, 512))], "名称"),
+            ([row, row], "重复"),
+            ([tensor("blk.0.ssm_a", 0, (32,)), tensor("blk.0.ssm_dt.bias", 0, (32,))], "区间"),
+        ]:
+            with self.subTest(reason=reason):
+                self.blocked(directory(meta, rows) + bytes(256), reason)
+
+    def test_metadata_and_internal_split_number(self):
+        meta = qwen_metadata()
+        for updates, reason in [
+            ({"qwen4exp.block_count": 40}, "架构"),
+            ({"general.file_type": 15}, "量化"),
+            ({"tokenizer.ggml.tokens": (8, 248320)}, "分词器"),
+            ({"qwen4exp.ple.head_offsets": (160003584,) * 16}, "PLE"),
+            ({"split.count": 2, "split.no": 1, "split.tensors.count": 912}, "分片"),
+            ({}, "缺少"),
+        ]:
+            with self.subTest(reason=reason):
+                self.blocked(directory(meta | updates), reason)
+        self.blocked(directory({"PRIVATE": pack("<IIQQ", 9, 8, 1, 2**64 - 1)}), "元数据")
+
+    def test_other_models_keep_their_own_admission(self):
+        flash = {"general.architecture": "qwen4exp", "qwen4exp.expert_count": 512,
+                 "qwen4exp.embedding_length": 2560}
+        for meta in (flash, {"general.architecture": "qwen35"}):
+            self.model.write_bytes(directory(meta))
+            result = doctor.weights_check(self.model)
+            self.assertEqual(result["status"], "ok")
+            self.assertNotIn("model_id", result)
+            self.assertEqual(doctor.weights_check(self.model, require_qwen4=True)["status"], "blocked")

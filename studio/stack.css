@@ -1,0 +1,159 @@
+/* The projection has a 736 × 500 drafting area. Type and leader lines
+   share this coordinate space until the compact phone layout. */
+.press-sheet { --signal: #e2ff21; --carbon: #141615; position: relative; background: var(--carbon); color: #f6f7f1; container-type: inline-size }
+.press-stage {
+    position: relative; isolation: isolate; overflow: hidden; aspect-ratio: 736/500;
+    background: radial-gradient(ellipse at 65% 46%,#303534 1%,#181b1a 52%,#101211 100%);
+}
+.press-graphic { display: block; width: 100%; font: 11px var(--mono); letter-spacing: .09em }
+.press-part { transition: transform .46s cubic-bezier(.28,.73,.3,1), opacity .2s }
+.press-sheet.arriving .press-part { animation: unfold-stack .62s cubic-bezier(.23,.71,.28,1) both }
+@keyframes unfold-stack {
+    from { transform: translateY(var(--shift)); opacity: .45 }
+    to { transform: translateY(0); opacity: 1 }
+}
+.press-sheet.scanning .press-stage::after {
+    content: ""; position: absolute; width: 56%; left: 32%; top: 11%;
+    height: 2px; pointer-events: none; background: var(--signal); box-shadow: 0 0 12px var(--signal);
+    animation: plane-scan 1.6s ease-in-out infinite alternate;
+}
+@keyframes plane-scan { to { top: 87% } }
+.press-slot[data-board]:not([data-board=""]) { cursor: pointer }
+.press-sheet:has(.press-slot.board-active) .press-slot:not(.board-active) { opacity: .34 }
+.press-sheet:not(.packed) .press-slot.board-active { transform: translateY(-5px) }
+.press-links button.board-active { color: var(--wire); background: #ffffff15 }
+
+.press-lines,.press-graphic text { transition: opacity .18s }
+.packed .press-part { transform: translateY(var(--shift)) }
+.packed :is(.press-lines,.press-graphic text) { opacity: 0 }
+.press-caption,.press-links,.press-vram { position: absolute; left: 4.25% }
+.press-caption { top: 6.5%; width: 38% }
+.press-id {
+    display: flex; align-items: center; color: #d3d6cd; gap: 9px;
+    letter-spacing: .1em; font: 600 clamp(10px,1.65cqw,13px)/1.5 var(--mono);
+}
+.press-id i {
+    width: 23px; height: 13px; display: inline-block;
+    background: repeating-linear-gradient(115deg,var(--signal) 0 3px,transparent 3px 6px);
+}
+.press-id span { color: var(--signal); font: 600 max(11px,1.55cqw)/1.5 var(--body); letter-spacing: .03em }
+.press-caption strong {
+    display: block; font: 900 7.25cqw/1 var(--display); letter-spacing: -.046em; margin: 2.2cqw 0 .6cqw;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.press-caption strong.compact { font-size: 4.5cqw }
+.press-kind { color: #c8d0c3; font: 600 max(13px,2.3cqw)/1.5 var(--mono); letter-spacing: .07em }
+.press-kind span { font-size: .87em }
+.press-links { top: 39%; width: 22%; display: grid; gap: 1.05cqw }
+.press-links button,.press-resources button,.press-toggle {
+    border: 0; box-shadow: none; background: transparent; min-height: 0;
+    padding: 0; font-weight: 400; color: inherit;
+}
+.press-sheet button:enabled:hover { color: var(--signal); border-color: var(--signal); background: #e2ff2110 }
+.press-sheet button:focus-visible { outline-color: var(--signal) }
+.press-links button {
+    min-width: 0; display: block; text-align: left; position: relative; padding: 0 0 0 1.25cqw;
+    border-left: 2px solid var(--wire); line-height: 1.2; width: 100%;
+}
+.press-links button span {
+    display: flex; justify-content: space-between; gap: 5px; align-items: center; font: 700 max(10px,1.6cqw)/1.25 var(--mono);
+    color: var(--wire);
+}
+.press-links b { font-weight: 500; letter-spacing: .02em }
+.press-links strong {
+    margin-top: 1px; display: block; font-size: max(11px,1.92cqw); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.press-links:has(> :nth-child(4)) { top: 35%; gap: .9cqw }
+.press-links:has(> :nth-child(4)) strong { font-size: max(10px,1.65cqw) }
+.press-vram { bottom: 5.25%; font: 600 max(15px,2.5cqw)/1 var(--mono); letter-spacing: -.04em }
+.press-vram small { font: 500 max(12px,1.9cqw)/1.4 var(--body); color: #f7f8ef; letter-spacing: .03em }
+.press-vram small span { color: #aeb4a9; font: 600 .9em var(--mono); letter-spacing: .12em; margin-left: 4px }
+.press-vram b {
+    color: var(--signal); font: 700 10.75cqw/.98 var(--display); display: inline-block;
+    margin-top: .82cqw; margin-left: -.035em; letter-spacing: -.045em;
+}
+.press-toggle {
+    position: absolute; top: 1.6cqw; right: 2.1cqw; padding: 5px 9px;
+    background: #171a18; color: #e2e7dc; border: 1px solid #74776e; font-size: 12px; min-height: 29px;
+}
+.press-toggle .icon { width: 16px; height: 16px }
+.press-cross { padding: 12px 3.5cqw 10px; background: #0d1110; border-top: 1px solid #494d48; font-size: 12px }
+.press-cross-key { display: flex; gap: 4px 12px; flex-wrap: wrap; align-items: center }
+.press-cross-key span { color: #bdc2bc }
+.press-cross-key em { margin-left: auto; font: 12px var(--mono); color: #88eeff }
+.press-cross-body { display: grid; grid-template-columns: auto 1fr auto; gap: 12px; align-items: center; margin-top: 6px }
+.press-cross-body span { font: 12px/18px var(--mono) }
+.press-cross-body div { position: relative; display: grid; gap: 8px }
+.press-cross-body i {
+    height: 10px; background: linear-gradient(90deg, var(--front) calc(100% * var(--n) / var(--cols)), var(--rear) 0);
+    mask: linear-gradient(90deg, #000 calc(100% - 2px), transparent 0) left / calc(100% / var(--cols)) 100%;
+}
+.press-cross-body div::after {
+    content: ""; position: absolute; inset: -3px auto; left: calc(100% * var(--index) / var(--cols));
+    width: calc(100% / var(--cols) - 1px); background: #88eeff; outline: 1px solid #080d0b;
+    pointer-events: none;
+}
+.press-cross-body div:focus-within { outline: 1px solid #88eeff; outline-offset: 4px }
+.press-cross-body input { position: absolute; inset: -6px 0; width: 100%; height: 40px; margin: 0; opacity: 0; cursor: ew-resize }
+@container (max-width: 480px) {
+    .press-cross-key em { flex-basis: 100% }
+    .press-cross-body { gap: 8px }
+}
+.press-resources { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); border-top: 1px solid #4c504a; background: #1b1e1b }
+.press-resources button {
+    position: relative; flex-direction: column; justify-content: start; align-items: start;
+    min-width: 0; padding: 2.45cqw 1.7cqw 2.3cqw 3.5cqw; gap: 5px;
+}
+.press-resources button + button { border-left: 1px solid #484d46 }
+.press-resources button::after {
+    content: ""; position: absolute; top: 2.75cqw; right: 2cqw; width: 5px; height: 5px;
+    border-top: 1px solid #a5ad9c; border-right: 1px solid #a5ad9c;
+}
+.press-resources button:hover::after { border-color: currentColor }
+.press-resources span,.press-resources small { font-size: max(12px,1.72cqw); color: #bfc4ba; white-space: nowrap }
+.press-resources strong {
+    max-width: 100%; white-space: nowrap; font: 700 max(19px,4cqw)/1 var(--display);
+    letter-spacing: -.015em; overflow: hidden; text-overflow: ellipsis;
+}
+.press-resources button:focus-visible { outline-offset: -4px }
+@container (max-width: 600px) {
+    .press-graphic text:first-of-type { display: none }
+    .press-links:has(> :nth-child(4)) { gap: .6cqw; top: 33% }
+}
+@media (max-width:950px) {
+    .press-sheet { grid-row: 1 }
+    .press-resources button { padding-block: 14px }
+}
+@media (max-width:780px) {
+    .press-toggle { gap: 4px; padding: 4px 7px }
+}
+@media (max-width:540px) {
+    .press-stage { aspect-ratio: auto; display: flex; flex-wrap: wrap; padding: 0 0 12px }
+    .press-caption { top: 5cqw; width: 35% }
+    .press-id { gap: 6px; letter-spacing: 0 }
+    .press-id i { width: 14px; height: 9px }
+    .press-kind { font-size: 11px; letter-spacing: 0 }
+    .press-kind span { display: block }
+    .press-links { position: static; width: 100%; margin: 0 4.25%; grid-template-columns: repeat(2,1fr); gap: 8px }
+    .press-links button { padding-left: 8px }
+    .press-links :is(strong,button span), .press-links:has(> :nth-child(4)) strong { font-size: 12px }
+    .press-vram { top: 48cqw; bottom: auto }
+    .press-vram b { font-size: 10.5cqw }
+    .press-vram small { font-size: 11px }
+    .press-vram small span { display: none }
+    .press-lines,.press-graphic text { display: none }
+    .press-resources span,.press-resources small { font-size: 11px }
+    .press-resources button::after,.press-toggle span { display: none }
+    .press-resources button { padding: 11px 2px 11px 3cqw }
+    .press-toggle { min-height: 27px; padding: 4px }
+}
+@media (max-width:370px) {
+    .press-links { grid-template-columns: 1fr }
+    .press-resources span { font-size: 10px }
+}
+@media (prefers-reduced-motion: reduce) {
+    .press-part, .press-lines, .press-graphic text { transition: none }
+    .press-sheet.arriving .press-part { animation: none }
+    .press-sheet.scanning .press-stage::after { display: none }
+    .press-sheet:not(.packed) .press-slot.board-active { transform: none }
+}

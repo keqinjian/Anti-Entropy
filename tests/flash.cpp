@@ -1,0 +1,348 @@
+#include "flash/layers.hpp"
+#include "flash/matrix.hpp"
+#include "flash/panel_plan.hpp"
+#include "flash/slots.hpp"
+#include "codec/expert_admission.hpp"
+#include "planner/expert_quote.hpp"
+#include "planner/stage_cost.hpp"
+
+#include <iostream>
+#include <map>
+
+// A short guest cancels after two layers of a split 3,148-token prompt.
+// The returning owner has no marks left. Layer 3 must see just 3,072 rows.
+using ae::flash::detail::PrefillTiles;
+static_assert(ae::kv_extent(ae::KvStorage::prefix16,2048)==2048*512);
+static_assert(ae::kv_extent(ae::KvStorage::prefix16,2049)==2048*512+256);
+constexpr PrefillTiles resume{0,3148,8192,3072};
+static_assert(resume.count()==2 && resume.rows(0)==3072 && resume.rows(resume.start(1))==76);
+constexpr ae::flash::detail::PrefixMark cuts[]={{33536}};
+constexpr PrefillTiles branch{8192,33614,8192,0,cuts};
+static_assert(branch.count()==5 && branch.start(3)==32768 && branch.rows(32768)==768);
+static_assert(branch.start(4)==33536 && branch.rows(33536)==78);
+constexpr auto stagger=[] {
+    PrefillTiles grid(0,33614,4096,0,cuts);
+    grid.prime_rear();
+    return grid;
+}();
+static_assert(stagger.count()==11 && stagger.rows(0)==1536 && stagger.rows(1536)==2560);
+static_assert(stagger.start(2)==4096 && stagger.start(10)==33536 && stagger.rows(33536)==78);
+constexpr PrefillTiles full{0,16384,8192,8192};
+static_assert(full.count()==2 && full.rows(0)==8192 && full.start(1)==8192);
+// A warm prompt-end mark retires with the last row, without a second tile.
+constexpr ae::flash::detail::PrefixMark turn[]={{12371}};
+constexpr PrefillTiles follow{12288,12371,4096,0,turn};
+static_assert(follow.count()==1 && follow.rows(follow.begin)==83);
+
+// Two 36-byte planes, ten-byte stripes split into six and four. After
+// the second KV row there is room for one extra partial rotation.
+constexpr ae::flash::detail::TailSpace tails{2,9,4,2,[](unsigned i){return i ? 4 : 6;}};
+static_assert(tails.available(1)==6 && tails.offset(5,1)==6 && tails.offset(5,0)==42);
+static_assert(tails.available(2)==5 && tails.offset(4,0)==10 && tails.offset(4,1)==48);
+static_assert(tails.available(3)==4 && tails.available(7)==1 && tails.available(9)==0);
+static_assert(ae::flash::detail::group_limit(10,8)==10);
+static_assert(ae::flash::detail::group_limit(81920,8)==10688);
+
+using ae::planner::Waves;
+constexpr auto fits=[](unsigned cut) { return cut>=25 && cut<=36; };
+constexpr auto dual=ae::planner::replica_cuts(48,{1,1},{2,1.5},fits);
+static_assert(dual.cold==32 && dual.hot==36);
+static_assert(!ae::planner::replica_cuts(48,{1,2},{2,1},fits).cold);
+static_assert(!ae::planner::replica_cuts(48,{1,1},{4,2},fits).cold);
+static_assert(Waves::for_goal(ae::Goal::decode,true).weight()==0);
+static_assert(Waves::for_goal(ae::Goal::balanced,true).weight()==2);
+static_assert(Waves::for_goal(ae::Goal::prefill,true).stage(2,1).serial_us==0);
+static_assert(Waves::for_goal(ae::Goal::prefill,false).stage(2,1).serial_us==2);
+
+static bool check_iq_policy() {
+    using namespace ae;
+    Host host{};
+    host.devices={{4,80},{2,89},{1,70}};
+    Limits limits;
+    if (flash::iq_devices(host,limits)) return false;
+    limits.gpus={2,4};
+    if (!flash::iq_devices(host,limits)) return false;
+    limits.gpus={2,1};
+    if (!flash::iq_devices(host,limits)) return false;
+    limits.gpus={1};
+    if (flash::iq_devices(host,limits)) return false;
+    limits.gpus={2,0};
+    if (flash::iq_devices(host,limits)) return false;
+
+    qwen::Plan p{};
+    p.window=512;
+    if (flash::iq_placement(p)) return false;
+    p.flash_packed_experts=true;
+    if (!flash::iq_placement(p)) return false;
+    p.window=511;
+    if (flash::iq_placement(p) || p.matmul!=MatmulMode::strict ||
+        flash::Profile{}.matmul!=MatmulMode::strict) return false;
+    // Only --matmul boost resolves this name. It is not a manual recipe.
+    try { parse_matmul(matmul_name(MatmulMode::flash_iq)); }
+    catch (const std::invalid_argument&) { return true; }
+    return false;
+}
+
+static bool check_panel_plan() {
+    using namespace ae;
+    using flash::detail::retained_panels;
+    Container part{};
+    part.tensors={
+        {"blk.0.attn_qkv.weight",{2560,10240},"Q6_K",0,21504000},
+        {"blk.0.hc_attn_down.weight",{10240,320},"BF16",0,13107200},
+        {"blk.0.ssm_out.weight",{6144,2560},"Q8_0",0,16711680},
+        {"blk.3.indexer.k_proj.weight",{2560,128},"BF16",0,655360},
+        {"blk.4.ssm_out.weight",{6144,2560},"Q8_0",0,16711680}
+    };
+    qwen::Plan p{};
+    p.window=512;
+    p.context=4096;
+    p.codec_policy=CodecPolicy::phase;
+    p.flash_prefill_split=4;
+    p.mtp=2;
+    p.flash_packed_experts=true;
+    StageInfo front{0,0,5,0,512,true},tail{1,5,48,0,512,true};
+    front.iq_prefill=true;
+    // Layer four is mirrored for decode. Only the rear GPU needs its
+    // prefill projection, in the representation used by that stage.
+    auto views=retained_panels(part,p,front,256*MiB);
+    if (views.size()!=2 || !views[0].q8_digits || views[1].layer!=3) return false;
+    const auto award=views[0].bytes()+views[1].bytes();
+    if (retained_panels(part,p,front,award).size()!=2 ||
+        retained_panels(part,p,front,award-1).size()!=1) return false;
+    views=retained_panels(part,p,tail,256*MiB);
+    if (views.size()!=1 || views[0].layer!=4 || views[0].q8_digits) return false;
+    p.context=2048;
+    p.mtp=1;
+    views=retained_panels(part,p,front,256*MiB);
+    if (views.size()!=1 || views[0].q8_digits || views[0].bytes()!=60*MiB) return false;
+    front.iq_prefill=false;
+    return retained_panels(part,p,front,256*MiB).size()==3;
+}
+
+static bool check_costs() {
+    using namespace ae::planner;
+    auto cost=[](unsigned i,unsigned a,unsigned b)->std::optional<StageCost> {
+        if (i==0 && b<=2) return b==1 ? StageCost{9,1} : StageCost{5,3};
+        if (i==1 && b==3) return StageCost{1,1};
+        if (i==2 && a==3) return StageCost{4,4};
+        return {};
+    };
+    // First cut at 1 wins until the third device becomes the bottleneck.
+    return partition(3,2,3,cost).ends==std::vector<unsigned>{1,3} &&
+           partition(4,3,3,cost).ends==std::vector<unsigned>{2,3,4} &&
+           partition(3,2,0,cost).us==6 && partition(4,2,3,cost).ends.empty();
+}
+
+// Tiny slot bank forces multiple passes. Repeated picks must still run
+// once each and a hot expert at the end of the input must survive.
+static bool check_slots(ae::CodecPolicy mode) {
+    using namespace ae::flash;
+    detail::ExpertSlots cache(2,mode);
+    detail::Worklist list(16);
+    std::array<unsigned,4> resident{};
+    bool overlap=false;
+    auto run=[&](std::span<const Pick> picks,unsigned expected) {
+        unsigned reads=0,seen=0,busy=0;
+        bool valid=true;
+        cache.schedule(list,picks,1,[&](auto jobs,auto misses,bool retire) {
+            valid&=misses.size()<=1;
+            for (auto m:misses) {
+                valid&=!(busy&(1u<<m.slot));
+                overlap|=busy!=0 && !reads;
+                resident[m.slot]=m.id;
+                ++reads;
+            }
+            for (auto j:jobs) {
+                valid&=!(seen&(1u<<j.pick));
+                valid&=resident[j.slot]==picks[j.pick].expert;
+                seen|=1u<<j.pick;
+                busy|=1u<<j.slot;
+            }
+            if (retire) busy=0;
+        });
+        return valid && reads==expected && seen==(1u<<picks.size())-1;
+    };
+    const Pick seed[]={{10,1},{20,1}};
+    const Pick work[]={{30,1},{40,1},{30,1},{50,1},{60,1},{20,1},{10,1}};
+    if (!run(seed,2) || !run(work,4)) return false;
+    cache.resize(3);
+    const Pick extra[]={{70,1}};
+    if (!run(extra,1) || !run(extra,0)) return false;
+    cache.resize(2);
+    if (!run(extra,1)) return false;
+
+    // The hot hit (70) and hot miss (80) must both survive a 7-expert
+    // window, even though the four-slot bank turns over mid-request.
+    cache.resize(4);
+    const Pick burst[]={{70,1},{70,1},{70,1},{80,1},{80,1},{80,1},
+                        {101,1},{102,1},{103,1},{104,1},{105,1}};
+    const Pick hot[]={{70,1},{80,1}};
+    if (!run(burst,6) || !run(hot,0)) return false;
+
+    // Fill every slot, then recycle two under the retained hot hits.
+    const Pick full[]={{70,1},{80,1},{20,1},{30,1}};
+    const Pick next[]={{70,1},{80,1},{70,1},{80,1},{20,1},{30,1},
+                       {40,1},{50,1},{60,1},{90,1}};
+    if (!run(full,2)) return false;
+    overlap=false;
+    if (!run(next,4) || !overlap || !run(hot,0)) return false;
+    if (mode==ae::CodecPolicy::baseline) return true;
+
+    // Four hot hits, one cold miss. The two-stripe reserve should only
+    // displace the least requested hit, regardless of physical slot order.
+    cache.resize(0);
+    cache.resize(4);
+    const Pick prime[]={{1,1},{2,1},{3,1},{4,1}};
+    const Pick five[]={{1,1},{1,1},{2,1},{2,1},{3,1},{3,1},{4,1},{4,1},{4,1},{5,1}};
+    if (!run(prime,4) || !run(five,1)) return false;
+    return cache.lookup(1)<0 && cache.lookup(4)>=0 && cache.lookup(5)>=0;
+}
+
+// Two CPU picks, six hits and two uploads fill an eight-slot device bank.
+// Fail the first transfer of a split pass, then retry as one stripe.
+static bool check_decode_retry(ae::CodecPolicy mode) {
+    using namespace ae::flash;
+    detail::ExpertSlots slots(active-2,mode);
+    detail::Worklist work(active);
+    std::array<Pick,active> row;
+    std::array<bool,experts> bypass{};
+    for (unsigned i=0;i<active;++i) row[i]={i,1};
+    bypass[active-2]=bypass[active-1]=true;
+    std::array<unsigned,active-2> device{};
+    auto upload=[&](auto misses) { for (auto m:misses) device[m.slot]=m.id; };
+    slots.schedule(work,row,active,[&](auto,auto misses,bool){upload(misses);},bypass.data());
+    row[0].expert=active;
+    row[1].expert=active+1;
+    struct ShortRead {};
+    try {
+        slots.schedule(work,row,1,[](auto,auto misses,bool) {
+            if (!misses.empty()) throw ShortRead{};
+        },bypass.data());
+        return false;
+    } catch (ShortRead) {}
+    if (slots.lookup(active)>=0 || slots.lookup(active+1)>=0) return false;
+
+    unsigned calls=0,reads=0;
+    bool valid=true;
+    std::array<unsigned,active> seen{};
+    slots.schedule(work,row,2,[&](auto jobs,auto misses,bool) {
+        ++calls;
+        reads+=unsigned(misses.size());
+        upload(misses);
+        for (auto j:jobs) {
+            valid&=device[j.slot]==row[j.pick].expert;
+            ++seen[j.pick];
+        }
+    },bypass.data());
+    for (unsigned i=0;i<active;++i) if (seen[i]!=unsigned(!bypass[row[i].expert])) return false;
+    const bool joined=mode==ae::CodecPolicy::phase && ae::planner::ExpertRates::automatic();
+    return valid && calls==(joined ? 1u : 2u) && reads==2;
+}
+
+static bool check_host_split() {
+    using namespace ae::flash;
+    using namespace ae::planner;
+    // One 1 MB expert and a 10 KB activation per visit. Three misses
+    // can cover a 200 us job on the slow link, none on the fast link.
+    constexpr ExpertShape shape{4,1'000'000,10'000,6'000,true};
+    ExpertQuote slow(shape,{5}),fast(shape,{25});
+    slow.begin(0,2);
+    if (slow.take(1)) return false;
+    slow.observe(false);
+    slow.begin(3,2);
+    fast.begin(3,2);
+    if (!slow.take(2) || slow.take(1) || fast.take(2) ||
+        slow.cost().bytes!=12'000 || slow.cost().transfer!=2'020'000) return false;
+    detail::ExpertSlots slots(6,ae::CodecPolicy::phase);
+    const Pick picks[]={{1,1},{2,1},{3,1},{1,1},{4,1},{5,1},{6,1},{7,1},
+                        {8,1},{9,1},{10,1},{11,1},{12,1},{13,1},{13,1}};
+    std::array<unsigned,experts> cold{};
+    for (auto p:picks) ++cold[p.expert];
+    std::array<bool,experts> bypass{};
+    ExpertQuote balance(shape);
+    balance.calibrate(5);
+    if (balance.enabled()!=ExpertRates::automatic()) return false;
+    balance.calibrate(0);
+    if (balance.enabled()) return false;
+    // With equal pair costs spend the three available rows on ordinary
+    // RAM first. Expert 1 can use DMA without any staging copy.
+    const auto n=ae::codec::assign_host(cold,balance,3,8,
+        [](unsigned id){return std::pair{id==1 || id==4 || id==13,id==1};},
+        [&](unsigned id,bool,unsigned,unsigned){bypass[id]=true;});
+    if (n!=3 || !bypass[4] || bypass[1] || !bypass[13]) return false;
+    detail::Worklist list{unsigned(std::size(picks))};
+    std::array<unsigned,std::size(picks)> gpu{};
+    slots.schedule(list,picks,slots.stripe_width(16),[&](auto jobs,auto,bool) {
+        for (auto j:jobs) ++gpu[j.pick];
+    },bypass.data());
+    for (unsigned i=0;i<gpu.size();++i)
+        if (gpu[i]!=unsigned(!bypass[picks[i].expert])) return false;
+    return slots.lookup(13)<0 && slots.lookup(4)<0;
+}
+
+int main() {
+    if (!check_iq_policy()) {
+        std::cerr<<"Flash IQ precision policy mismatch\n";
+        return 1;
+    }
+    if (!check_panel_plan()) {
+        std::cerr<<"Flash retained panel plan mismatch\n";
+        return 1;
+    }
+    if (!check_costs()) {
+        std::cerr<<"pipeline cost partition mismatch\n";
+        return 1;
+    }
+    if (!check_slots(ae::CodecPolicy::baseline) || !check_slots(ae::CodecPolicy::joint) ||
+        !check_decode_retry(ae::CodecPolicy::observe) || !check_decode_retry(ae::CodecPolicy::phase) ||
+        !check_host_split()) {
+        std::cerr<<"Flash expert slot schedule mismatch\n";
+        return 1;
+    }
+    using namespace ae::flash::quant;
+    // FNV-1a over the little-endian float rows produced by llama.cpp b12977
+    // ggml_get_type_traits(type)->to_float for these deterministic blocks.
+    const std::map<std::string_view,std::uint32_t> expected{
+        {"IQ2_S",0x80697abd}, {"IQ3_S",0xddd84288}, {"IQ3_XXS",0xd9ed9456},
+        {"IQ4_XS",0x460e5c0b}, {"IQ4_NL",0x1246dad8}, {"Q2_0",0xef556c38},
+        {"Q4_K",0x6f5f32b0}, {"Q5_K",0xea9eb7f8}, {"Q6_K",0x90dbd119}, {"Q8_0",0x001d3989}
+    };
+    for (const Codec& c: codecs) {
+        Byte block[4*210];
+        for (unsigned i=0; i<c.bytes; ++i) block[i]=Byte(i*109+i*i*12+29);
+        const int d=c.name=="Q6_K" ? 208 : 0;
+        block[d]=0; block[d+1]=0x38;
+        if (c.name=="Q4_K" || c.name=="Q5_K") { block[2]=0; block[3]=0x34; }
+        if (c.name=="Q2_0") { block[18]=0; block[19]=0xb4; }
+        float decoded[4*256];
+        c.decode(block,decoded);
+        std::uint32_t hash=2166136261u;
+        for (unsigned i=0; i<c.width; ++i) {
+            const auto bits=std::bit_cast<std::uint32_t>(decoded[i]);
+            for (unsigned shift=0; shift<32; shift+=8)
+                hash=(hash^Byte(bits>>shift))*16777619u;
+        }
+        // Four blocks let a pair exercise both wide Gate/Up and short Down
+        // decoders with the same eight-block input buffer.
+        for (unsigned i=1;i<4;++i) {
+            std::copy_n(block,c.bytes,block+i*c.bytes);
+            std::copy_n(decoded,c.width,decoded+i*c.width);
+        }
+        float x[8*256],y[8];
+        for (unsigned i=0;i<8*c.width;++i) x[i]=float(int((i*i+3*i+5)%101)-50)/32;
+        for (unsigned rows:{1,2,3,4,7,8}) {
+            const auto cols=rows==2 ? 4*c.width : c.width;
+            ae::flash::detail::Projection{c,cols,1,block}.rows(0,1,rows,x,y);
+            for (unsigned i=0;i<rows;++i)
+                if (y[i]!=ae::flash::detail::dot(decoded,x+i*cols,cols)) {
+                    std::cerr<<c.name<<" differs after dispatch\n";
+                    return 1;
+                }
+        }
+        if (hash!=expected.at(c.name)) {
+            std::cerr<<c.name<<" differs from the reference\n";
+            return 1;
+        }
+    }
+}

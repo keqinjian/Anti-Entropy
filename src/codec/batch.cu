@@ -1,0 +1,666 @@
+#include "batch.cuh"
+#include "gated.cuh"
+#include "q6x4.detail.cuh"
+#include "backends/warp.cuh"
+#include <cstdint>
+#include <type_traits>
+#include "matvec.detail.cuh"
+
+namespace ae::cuda {
+namespace {
+using namespace detail;
+
+constexpr int warps = 4;
+
+__device__ __forceinline__ float warp_sum(float x) {
+    #pragma unroll
+    for (int s = 16; s; s /= 2) x += __shfl_down_sync(0xffffffff, x, s);
+    return x;
+}
+
+// Keep the original 32-lane FP32 dots while fetching several columns ahead.
+template<int N>
+__device__ __forceinline__ void score_rows(const float* w, const float* x, float* y) {
+    const int lane = threadIdx.x;
+    float scores[N] = {};
+    #pragma unroll 32
+    for (int col = lane; col < 2048; col += 32) {
+        const float weight = w[col];
+        #pragma unroll
+        for (int j = 0; j < N; ++j) scores[j] = fmaf(weight, x[j * 2048 + col], scores[j]);
+    }
+    #pragma unroll
+    for (int j = 0; j < N; ++j) {
+        const float score = warp_sum(scores[j]);
+        if (!lane) y[j * 256] = score;
+    }
+}
+
+template<int N, bool shared = false>
+__global__ void router_scores(const float* __restrict__ w, const float* __restrict__ x,
+                              float* __restrict__ y, int n) {
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    if constexpr (shared) {
+        if (row >= n) return;
+        x += row * 2048;
+    } else w += row * 2048;
+    score_rows<N>(w, x, y + row);
+}
+
+// One CTA per expert, one warp per token. The extra CTA writes the
+// shared score separately so top-8 still sees exactly 256 columns.
+__global__ void joint_scores(const float* __restrict__ router, const float* __restrict__ gate,
+                             const float* __restrict__ x, float* __restrict__ scores,
+                             float* __restrict__ shared_score) {
+    const int row = blockIdx.x, token = threadIdx.y;
+    const bool shared = row == 256;
+    score_rows<1>(shared ? gate : router + row * 2048, x + token * 2048,
+                  shared ? shared_score + token : scores + token * 256 + row);
+}
+
+// A CTA reads one expert. Two tokens per warp keep the 32-lane FP32 dot
+// order and provide enough warps to overlap the 2048-column loads.
+__global__ __launch_bounds__(256, 2)
+void verify_scores(const float* __restrict__ w, const float* __restrict__ x,
+                   float* __restrict__ y) {
+    const int lane = threadIdx.x, row = blockIdx.x, first = threadIdx.y * 2;
+    w += row * 2048;
+    x += first * 2048;
+    float scores[2] = {};
+    #pragma unroll 16
+    for (int col = lane; col < 2048; col += 32) {
+        const float weight = w[col];
+        scores[0] = fmaf(weight, x[col], scores[0]);
+        scores[1] = fmaf(weight, x[2048 + col], scores[1]);
+    }
+    const float score = transpose_sum(scores, lane);
+    if (lane < 2) y[(first + lane) * 256 + row] = score;
+}
+
+// Two to four tokens fit all top-8 IDs in one warp. Only the first route
+// to an expert computes its dots, in the original token/rank order.
+template<int K>
+__global__ void direct_window(const q6x4::Tile* a, const q6x4::Tile* b, const float* x,
+                              float* y, const Routes* top) {
+    constexpr int rows = 2048 * 512 / K, pitch = K / 256;
+    const int lane = threadIdx.x, first = blockIdx.y, row = blockIdx.x * 4 + threadIdx.y;
+    const int id = lane < gridDim.y ? top[lane / 8].ids[lane % 8] : -1;
+    const int expert = __shfl_sync(0xffffffffu, id, first);
+    unsigned mask = __ballot_sync(0xffffffffu, id == expert);
+    if (__ffs(mask) - 1 != first) return;
+
+    // The top-8 IDs are distinct within a token.
+    const int n = __popc(mask);
+    int order[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        order[i] = __ffs(mask) - 1;
+        mask &= mask - 1;
+    }
+    const int bank = (expert * (rows / 4) + row) * pitch;
+    y += 4 * row;
+    if (n == 1) q6x4::dot<K, 1, K == 2048>(a, b, x, y, bank, order, 1);
+    else if (n == 2) q6x4::dot<K, 2, K == 2048>(a, b, x, y, bank, order, 2);
+    else if (n == 3) q6x4::dot<K, 3, K == 2048>(a, b, x, y, bank, order, 3);
+    else q6x4::dot<K, 4, K == 2048>(a, b, x, y, bank, order, 4);
+}
+
+// Load all 64 blocks before touching the destination. Each CTA owns one
+// independent tile of the weight arena, so the conversion needs no scratch.
+__global__ void pack_tile(Q8* src) {
+    const int lane = threadIdx.x, j = threadIdx.y;
+    src += blockIdx.x * 64;
+    Q8x4* dst = reinterpret_cast<Q8x4*>(src);
+    const auto* group = src + j * 4;
+    const char4 code = make_char4(group[0].q[lane], group[1].q[lane],
+                                  group[2].q[lane], group[3].q[lane]);
+    const __half scale = group[lane & 3].d;
+    __syncthreads();
+    dst->code[j][lane] = code;
+    if (lane < 4) dst->scale[j * 4 + lane] = scale;
+}
+
+template<int pitch>
+__global__ void promote_panel(void* bank, const void* panel,
+                              const __grid_constant__ Q6Promotions batch) {
+    const auto step = batch.moves[blockIdx.y];
+    const size_t src = size_t(step.id) * gridDim.x + blockIdx.x;
+    const size_t dst = size_t(step.slot) * gridDim.x + blockIdx.x;
+    q6x4::restore<pitch>(static_cast<const q6x4::Tile*>(panel)[src],
+                         static_cast<Q6*>(bank) + dst * 32);
+}
+
+template<int pitch>
+__global__ void gather_panel(void* dst, const void* bank,
+                             const __grid_constant__ Q6PanelSlots slots) {
+    const size_t id = blockIdx.y, tile = id * gridDim.x + blockIdx.x;
+    const int slot = slots.index[id];
+    const size_t from = slot < 0 ? tile : size_t(slot) * gridDim.x + blockIdx.x;
+    const auto* src = static_cast<const Q6*>(slot >= 0 ? bank : dst) + from * 32;
+    q6x4::interleave_tile<pitch>(src, static_cast<q6x4::Tile*>(dst)[tile]);
+}
+
+template<int N, int M>
+__global__ void packed_q8(const Q8x4* w, const float* x, float* y, int cols, int rows, int n) {
+    const int lane = threadIdx.x;
+    const int row = (blockIdx.x * blockDim.y + threadIdx.y) * M;
+    if (row >= rows) return;
+    const int first = blockIdx.y * N, tiles = cols / 2048;
+    float sums[N * M] = {};
+    int base[N];
+    #pragma unroll
+    for (int i = 0; i < N; ++i) base[i] = (first + i < n ? first + i : 0) * cols + lane;
+    constexpr int depth = M == 1 ? 4 : 8 / N;
+    #pragma unroll depth
+    for (int k = 0; k < cols; k += 128) {
+        char4 code[M];
+        uint2 scale[M];
+        #pragma unroll
+        for (int j = 0; j < M; ++j) {
+            const Q8x4& q = w[(row + j) * tiles + k / 2048];
+            const int group = k / 128 % 16;
+            code[j] = q.code[group][lane];
+            scale[j] = reinterpret_cast<const uint2*>(q.scale)[group];
+        }
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            float v[N];
+            #pragma unroll
+            for (int i = 0; i < N; ++i) v[i] = x[base[i] + k + 32 * p];
+            #pragma unroll
+            for (int j = 0; j < M; ++j) {
+                const unsigned bits = (p < 2 ? scale[j].x : scale[j].y) >> ((p & 1) * 16);
+                const float d = __half2float(__ushort_as_half(bits));
+                const float weight = d * reinterpret_cast<const i8*>(&code[j])[p];
+                #pragma unroll
+                for (int i = 0; i < N; ++i)
+                    sums[i * M + j] = fmaf(weight, v[i], sums[i * M + j]);
+            }
+        }
+    }
+    const float result = transpose_sum(sums, lane);
+    const int token = first + lane / M;
+    if (lane < N * M && token < n) y[token * rows + row + lane % M] = result;
+}
+
+template<int N, int M>
+void launch_packed(const Q8x4* w, const float* x, float* y, int cols, int rows, int n, cudaStream_t stream) {
+    const dim3 grid((rows + M * warps - 1) / (M * warps), (n + N - 1) / N);
+    packed_q8<N, M><<<grid, dim3(32, warps), 0, stream>>>(w, x, y, cols, rows, n);
+}
+
+// One weight pass for a full verification batch. Eight warps share a
+// 16 x 256 input stripe, each warp computing two adjacent output rows.
+// Stage raw Q8 in aligned 272-byte strips. Q8x4 already supports direct
+// word loads, so its codes can be read while the input stripe is in flight.
+template<class T>
+__global__ __launch_bounds__(256, 2)
+void verify16(const T* weights, const float* x, float* y, int rows) {
+    constexpr int cols = 2048, stripe = 256, width = 16;
+    constexpr bool raw = std::is_same_v<T, Q8>;
+    __shared__ __align__(16) float input[2][width][stripe];
+    [[maybe_unused]] __shared__ __align__(16) Q8 blocks[2][width][stripe / 32];
+    const int lane = threadIdx.x, pair = 2 * threadIdx.y;
+    const int token = pair + lane / 16, first = width * blockIdx.x;
+    auto queue = [&](int k) {
+        if constexpr (raw) {
+            const auto* src = reinterpret_cast<const uint4*>(
+                weights + (first + token) * (cols / 32) + k * (stripe / 32));
+            auto* dst = reinterpret_cast<uint4*>(blocks[k & 1][token]);
+            const int j = lane % 16;
+            q6x4::copy16(dst + j, src + j);
+            if (!j) q6x4::copy16<16>(dst, src);
+        }
+        // One half warp per token, four 16-byte transfers per lane.
+        q6x4::stage<8>(reinterpret_cast<float2*>(input[k & 1][token]),
+                        reinterpret_cast<const float4*>(x + token * cols + k * stripe));
+    };
+    queue(0);
+    float sums[2 * width] = {};
+    #pragma unroll 1
+    for (int k = 0; k < cols / stripe; ++k) {
+        float w[2][stripe / 32];
+        if constexpr (!raw) {
+            #pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const Q8x4& tile = weights[first + pair + r];
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const int group = 2 * k + j;
+                    const auto code = tile.code[group][lane];
+                    const auto scales = reinterpret_cast<const uint2*>(tile.scale)[group];
+                    #pragma unroll
+                    for (int p = 0; p < 4; ++p) {
+                        const unsigned bits = (p < 2 ? scales.x : scales.y) >> ((p & 1) * 16);
+                        w[r][4 * j + p] = __half2float(__ushort_as_half(bits)) *
+                                          reinterpret_cast<const i8*>(&code)[p];
+                    }
+                }
+            }
+        }
+        q6x4::wait_tile();
+        if (k + 1 < cols / stripe) queue(k + 1);
+        #pragma unroll
+        for (int p = 0; p < stripe / 32; ++p) {
+            if constexpr (raw) {
+                #pragma unroll
+                for (int r = 0; r < 2; ++r)
+                    w[r][p] = value(blocks[k & 1][pair + r], 32 * p + lane);
+            }
+            #pragma unroll
+            for (int i = 0; i < width; ++i) {
+                const float v = input[k & 1][i][32 * p + lane];
+                sums[2 * i]     = fmaf(w[0][p], v, sums[2 * i]);
+                sums[2 * i + 1] = fmaf(w[1][p], v, sums[2 * i + 1]);
+            }
+        }
+    }
+    y[(lane / 2) * rows + first + pair + lane % 2] = transpose_sum(sums, lane);
+}
+
+// A warp reuses each weight for N tokens and each activation for M output
+// channels. Keeping K in matvec order gives the same FP32 reduction tree.
+template<int M, int N, bool exchange = false, class T>
+__device__ __forceinline__ void tile(const T* w, const float* x, float* y,
+                                     int cols, int rows, int pitch, int valid,
+                                     const int* order, int divisor) {
+    const int lane = threadIdx.x;
+    int base[N];
+    float sums[M * N] = {};
+    #pragma unroll
+    for (int i = 0; i < N; ++i) {
+        int j = i < valid ? i : 0;
+        base[i] = (order ? order[j] / divisor : j) * cols + lane;
+    }
+    constexpr int span = std::is_same_v<T, Q6> ? 256 : 32;
+    // Only the single-channel fallback can have an incomplete last warp.
+    const int limit = cols - (M == 1 && !exchange ? lane : 0);
+    auto step = [&](int k) {
+        #pragma unroll
+        for (int p = 0; p < span / 32; ++p) {
+            float xv[N];
+            #pragma unroll
+            for (int i = 0; i < N; ++i) xv[i] = x[base[i] + k + 32 * p];
+            #pragma unroll
+            for (int r = 0; r < M; ++r) {
+                float v;
+                if constexpr (std::is_same_v<T, Q6>) v = q6(w[r * pitch + k / 256], p, lane);
+                else v = value(w + r * pitch, k + lane);
+                #pragma unroll
+                for (int i = 0; i < N; ++i) sums[i * M + r] = fmaf(v, xv[i], sums[i * M + r]);
+            }
+        }
+    };
+    if constexpr (exchange && std::is_same_v<T, Q8>) {
+        // Keep multiple independent loads outstanding. Skinny projections
+        // have fewer output accumulators, leaving room for a deeper pipeline.
+        constexpr int depth = M == 1 ? 16 : 4;
+        #pragma unroll depth
+        for (int k = 0; k < limit; k += span) step(k);
+    } else {
+        for (int k = 0; k < limit; k += span) step(k);
+    }
+    if constexpr (exchange) {
+        const float sum = transpose_sum(sums, lane);
+        const int i = lane / M;
+        if (i < N && i < valid) y[(order ? order[i] : i) * rows + lane % M] = sum;
+    } else {
+        #pragma unroll
+        for (int r = 0; r < M; ++r) {
+            #pragma unroll
+            for (int i = 0; i < N; ++i) {
+                float sum = warp_sum(sums[i * M + r]);
+                if (!lane && i < valid) y[(order ? order[i] : i) * rows + r] = sum;
+            }
+        }
+    }
+}
+
+// Tile across tokens as well as output channels. Qwen4's 8192 -> 260
+// projection otherwise launches just 17 blocks for a verification batch.
+template<int M, int N>
+__global__ __launch_bounds__(warps * 32, 4)
+void q8_rows(const Q8* w, const float* x, float* y, int cols, int rows, int n) {
+    const int row = (blockIdx.x * blockDim.y + threadIdx.y) * M;
+    if (row >= rows) return;
+    const int first = blockIdx.y * N;
+    const int pitch = cols / 32;
+    tile<M, N, true>(w + row * pitch, x + first * cols, y + first * rows + row,
+                     cols, rows, pitch, n - first, nullptr, 1);
+}
+
+template<int M, int N>
+void launch_q8(const Q8* w, const float* x, float* y, int cols, int rows, int n, cudaStream_t stream) {
+    constexpr int group = M == 1 ? 2 : warps;
+    const dim3 grid((rows + M * group - 1) / (M * group), (n + N - 1) / N);
+    q8_rows<M, N><<<grid, dim3(32, group), 0, stream>>>(w, x, y, cols, rows, n);
+}
+
+// In short verification windows, tiling eight tokens wastes most of the
+// register file. Use the actual count and two channels per warp.
+template<int N, class T>
+__global__ void small_dense(const T* w, const float* x, float* y,
+                            int cols, int rows, int pitch) {
+    const int row = 2 * (blockIdx.x * warps + threadIdx.y);
+    if (row < rows)
+        tile<2, N>(w + row * pitch, x, y + row, cols, rows, pitch, N, nullptr, 1);
+}
+
+// All vocabulary rows use the same few hidden vectors. Reuse them across
+// a larger block and spend the available memory bandwidth on Q8 weights.
+template<int N>
+__global__ void vocabulary(const Q8* w, const float* x, float* y, int rows) {
+    constexpr int cols = 2048, pitch = cols / 32;
+    __shared__ float cache[N * cols];
+    for (int i = threadIdx.y * 32 + threadIdx.x; i < N * cols; i += blockDim.y * 32)
+        cache[i] = x[i];
+    __syncthreads();
+    const int row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= rows) return;
+    w += row * pitch;
+    const int lane = threadIdx.x & 31;
+    float sums[N] = {};
+    #pragma unroll 4
+    for (int b = 0; b < pitch; ++b) {
+        float weight = value(w, b * 32 + lane);
+        #pragma unroll
+        for (int j = 0; j < N; ++j)
+            sums[j] = fmaf(weight, cache[j * cols + b * 32 + lane], sums[j]);
+    }
+    #pragma unroll
+    for (int j = 0; j < N; ++j) {
+        float sum = warp_sum(sums[j]);
+        if (!lane) y[j * rows + row] = sum;
+    }
+}
+
+template<int N, class T>
+void launch_small(const T* w, const float* x, float* y, int cols, int rows, cudaStream_t stream) {
+    if constexpr (std::is_same_v<T, Q8>) {
+        if (cols == 2048 && rows >= 65536) {
+            vocabulary<N><<<(rows + 15) / 16, dim3(32, 16), 0, stream>>>(w, x, y, rows);
+            return;
+        }
+    }
+    const int count = (rows + 2 * warps - 1) / (2 * warps);
+    small_dense<N><<<count, dim3(32, warps), 0, stream>>>(w, x, y, cols, rows, blocks(w, cols));
+}
+
+// For short verification batches there are far more expert IDs than routes.
+// Invert offsets cooperatively in two ballot rounds, then assign one CTA
+// stripe to the first route of each group of up to four.
+template<int M>
+__global__ void short_routed(const Q6* w, const float* x, float* y,
+                             int cols, int rows, int pitch, const int* offsets,
+                             const int* order, const int* slots, int divisor) {
+    const int first = blockIdx.y;
+    const int e = bucket<false>(offsets, first);
+    if ((first - offsets[e]) % 4) return;
+    const int slot = slots ? slots[e] : e;
+    const int row = (blockIdx.x * warps + threadIdx.y) * M;
+    if (slot < 0 || row >= rows) return;
+    w += (std::size_t(slot) * rows + row) * pitch;
+    const int n = offsets[e + 1] - first;
+    if (n == 1) tile<M, 1, true>(w, x, y + row, cols, rows, pitch, n, order + first, divisor);
+    else if (n == 2) tile<M, 2, true>(w, x, y + row, cols, rows, pitch, n, order + first, divisor);
+    else tile<M, 4, true>(w, x, y + row, cols, rows, pitch, n, order + first, divisor);
+}
+
+template<int M, int N = 8, class T>
+__global__ void packed_dense(const T* w, const float* x, float* y,
+                             int cols, int rows, int pitch, int n) {
+    // For wide prefill tiles keep two neighboring token stripes on each SM.
+    constexpr int stripes = N / 8, parallel = warps / stripes;
+    const int row = (blockIdx.x * parallel + threadIdx.y % parallel) * M;
+    const int first = (blockIdx.y * stripes + threadIdx.y / parallel) * N;
+    if (row >= rows || first >= n) return;
+    tile<M, N>(w + row * pitch, x + first * cols, y + first * rows + row,
+               cols, rows, pitch, n - first, nullptr, 1);
+}
+
+template<int M, bool split = false, class T>
+__global__ void packed_routed(const T* w, const float* x, float* y,
+                              int cols, int rows, int pitch, const int* offsets,
+                              const int* order, const int* slots, int divisor) {
+    constexpr bool transpose = !split && M == 4 && std::is_same_v<T, Q6>;
+    const int key = blockIdx.y;
+    const int e = split ? bucket<true>(offsets, key) : key;
+    const int t = split ? key - e - offsets[e] / 8 : int(blockIdx.z);
+    int first = offsets[e] + t * 8;
+    const int end = offsets[e + 1];
+    if (first >= end) return;
+    const int slot = slots ? slots[e] : e;
+    const int row = (blockIdx.x * warps + threadIdx.y) * M;
+    if (slot < 0 || row >= rows) return;
+    w += (std::size_t(slot) * rows + row) * pitch;
+    for (; first < end; first += gridDim.z * 8) {
+        int n = end - first;
+        if (n <= 2) tile<M, 2, transpose>(w, x, y + row, cols, rows, pitch, n, order + first, divisor);
+        else if (n <= 4) tile<M, 4, transpose>(w, x, y + row, cols, rows, pitch, n, order + first, divisor);
+        else tile<M, 8, transpose>(w, x, y + row, cols, rows, pitch, n, order + first, divisor);
+        if constexpr (split) break;
+    }
+}
+
+template<class T>
+__global__ void read_rows(const T* weights, float* y, int cols, int pitch,
+                          const int* ids, int stride) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= cols) return;
+    const int token = blockIdx.y;
+    // A chained draft may have encountered an invalid logit. The host
+    // rejects the whole chain after the graph finishes, before verification.
+    const float v = ids[token] < 0 ? 0.f : value(weights + std::size_t(ids[token]) * pitch, i);
+    for (int j = i; j < stride; j += cols) y[token * stride + j] = v;
+}
+
+template<int M, class T>
+void launch(const T* w, const float* x, float* y, int cols, int rows, int n,
+            const int* offsets, const int* order, const int* slots, int divisor,
+            cudaStream_t stream) {
+    const int blocks_x = (rows + warps * M - 1) / (warps * M);
+    const int pitch = blocks(w, cols);
+    if (offsets) {
+        // Cover average expert occupancy. Hotter buckets loop over extra tiles.
+        constexpr int pass = 256 * 8;
+        if constexpr (M == 4 && std::is_same_v<T, Q6>) {
+            if (rows < cols && n >= 1024) {
+                const dim3 split(blocks_x, 256 + n / 8);
+                packed_routed<M, true><<<split, dim3(32, warps), 0, stream>>>(
+                    w, x, y, cols, rows, pitch, offsets, order, slots, divisor);
+                return;
+            }
+        }
+        const dim3 grid(blocks_x, 256, (n + pass - 1) / pass);
+        packed_routed<M><<<grid, dim3(32, warps), 0, stream>>>(
+            w, x, y, cols, rows, pitch, offsets, order, slots, divisor);
+    } else {
+        if constexpr (M == 4 && std::is_same_v<T, Q8>) {
+            if (n >= 128 && rows >= 1024) {
+                const dim3 wide((rows + 7) / 8, (n + 31) / 32);
+                packed_dense<M, 16><<<wide, dim3(32, warps), 0, stream>>>(w, x, y, cols, rows, pitch, n);
+                return;
+            }
+        }
+        const dim3 grid(blocks_x, (n + 7) / 8);
+        packed_dense<M><<<grid, dim3(32, warps), 0, stream>>>(w, x, y, cols, rows, pitch, n);
+    }
+}
+
+void multiply(Encoding type, const void* weights, const float* x, float* y,
+              int cols, int rows, int n, const int* offsets, const int* order,
+              const int* slots, int divisor, cudaStream_t stream) {
+    // For short verification, let each warp focus on one output channel.
+    // The vocabulary already has its own shared-input kernel below.
+    if (!offsets && type == Encoding::Q8_0 && n >= 2 && n <= 32 &&
+        (n >= 4 || rows < 65536) && rows % 4 == 0 && cols % 32 == 0) {
+        const auto* w = static_cast<const Q8*>(weights);
+        if (n == 2) return launch_q8<1, 2>(w, x, y, cols, rows, n, stream);
+        if (n == 3 || rows <= 512) return launch_q8<1, 4>(w, x, y, cols, rows, n, stream);
+        if (n == 4 && rows < 65536) return launch_q8<4, 4>(w, x, y, cols, rows, n, stream);
+        return launch_q8<4, 8>(w, x, y, cols, rows, n, stream);
+    }
+    detail::dispatch(type, [=](auto p) {
+        const auto* w = static_cast<decltype(p)>(weights);
+        if constexpr (std::is_same_v<decltype(p), const Q6*>) {
+            // n counts routes, eight per input token. Keep the short-window
+            // path below for decode and small verification batches.
+            if (offsets && n >= 128 && reinterpret_cast<std::uintptr_t>(x) % alignof(float4) == 0) {
+                if (cols == 2048 && rows == 512 && divisor == 8)
+                    return q6x4::launch<2048>(w, x, y, n, offsets, order, stream, slots);
+                if (cols == 512 && rows == 2048 && divisor == 1)
+                    return q6x4::launch<512>(w, x, y, n, offsets, order, stream, slots);
+            }
+            if (offsets && n <= 64 && rows % 4 == 0) {
+                const int blocks_x = (rows + warps * 4 - 1) / (warps * 4);
+                short_routed<4><<<dim3(blocks_x, n), dim3(32, warps), 0, stream>>>(
+                    w, x, y, cols, rows, detail::blocks(p, cols), offsets, order, slots, divisor);
+                return;
+            }
+        } else if (!offsets && n <= 4 && rows % 2 == 0 && cols % 32 == 0) {
+            if (n == 2) return launch_small<2>(w, x, y, cols, rows, stream);
+            if (n == 3) return launch_small<3>(w, x, y, cols, rows, stream);
+            return launch_small<4>(w, x, y, cols, rows, stream);
+        }
+        if (rows % 4 == 0 && cols % 32 == 0)
+            launch<4>(w, x, y, cols, rows, n, offsets, order, slots, divisor, stream);
+        else
+            launch<1>(w, x, y, cols, rows, n, offsets, order, slots, divisor, stream);
+    });
+}
+} // namespace
+
+void pack_q8_tiles(void* weights, int count, cudaStream_t stream) {
+    pack_tile<<<count, dim3(32, 16), 0, stream>>>(static_cast<Q8*>(weights));
+}
+
+void pack_q6_tiles(void* weights, int count, int cols, cudaStream_t stream) {
+    if (cols == 2048) q6x4::interleave<8><<<count, 128, 0, stream>>>(weights);
+    else q6x4::interleave<2><<<count, 128, 0, stream>>>(weights);
+}
+
+void unpack_q6_tiles(void* weights, int count, int cols, cudaStream_t stream) {
+    if (cols == 2048) q6x4::deinterleave<8><<<count, 128, 0, stream>>>(weights);
+    else q6x4::deinterleave<2><<<count, 128, 0, stream>>>(weights);
+}
+
+void promote_q6_tiles(void* bank, const void* panel, Q6Promotions batch, int count,
+                      int tiles_per_expert, int cols, cudaStream_t stream) {
+    const dim3 grid(tiles_per_expert, count);
+    if (cols == 2048) promote_panel<8><<<grid, 128, 0, stream>>>(bank, panel, batch);
+    else promote_panel<2><<<grid, 128, 0, stream>>>(bank, panel, batch);
+}
+
+void gather_q6_tiles(void* dst, const void* bank, Q6PanelSlots slots,
+                     int tiles_per_expert, int cols, cudaStream_t stream) {
+    const dim3 grid(tiles_per_expert, 256);
+    if (cols == 2048) gather_panel<8><<<grid, 128, 0, stream>>>(dst, bank, slots);
+    else gather_panel<2><<<grid, 128, 0, stream>>>(dst, bank, slots);
+}
+
+void gated_q6x4(const void* gate, const void* up, const float* x, float* hidden,
+                float*, int n, const Routes* top, const int* offsets,
+                const int* order, cudaStream_t stream) {
+    const auto* g = static_cast<const q6x4::Tile*>(gate);
+    const auto* u = static_cast<const q6x4::Tile*>(up);
+    if (!offsets && n > 1 && n <= 4) {
+        direct_window<2048><<<dim3(32, n * 8), dim3(32, 4), 0, stream>>>(g, u, x, hidden, top);
+        return;
+    }
+    if (n <= 16) {
+        q6x4::short_window<2048><<<dim3(32, n * 8), dim3(32, 4), 0, stream>>>(
+            g, u, x, hidden, n == 1 ? top : nullptr, offsets, order);
+        return;
+    }
+    q6x4::gated<<<dim3(32, 256 + n / 2), dim3(32, 4), 0, stream>>>(g, u, x, hidden, offsets, order);
+}
+
+void down_q6x4(const void* down, const float* hidden, float* y, int n,
+               const Routes* top, const int* offsets, const int* order, cudaStream_t stream) {
+    const auto* d = static_cast<const q6x4::Tile*>(down);
+    if (!offsets && n > 1 && n <= 4) {
+        direct_window<512><<<dim3(128, n * 8), dim3(32, 4), 0, stream>>>(d, nullptr, hidden, y, top);
+        return;
+    }
+    if (n <= 16) {
+        q6x4::short_window<512><<<dim3(128, n * 8), dim3(32, 4), 0, stream>>>(
+            d, nullptr, hidden, y, n == 1 ? top : nullptr, offsets, order);
+        return;
+    }
+    q6x4::launch<512>(d, hidden, y, n * 8, offsets, order, stream);
+}
+
+void joint_router(const void* router, const void* gate, const float* x, float* scores,
+                  float* shared_score, int n, cudaStream_t stream) {
+    joint_scores<<<257, dim3(32, n), 0, stream>>>(static_cast<const float*>(router),
+        static_cast<const float*>(gate), x, scores, shared_score);
+}
+
+void matmul(Encoding type, const void* weights, const float* x, float* y,
+            int cols, int rows, int n, cudaStream_t stream) {
+    if (n == 0) return;
+    if (n == 16 && cols == 2048 && rows >= 8192 && rows % 16 == 0 &&
+        (type == Encoding::Q8_0 || type == Encoding::Q8x4) &&
+        (reinterpret_cast<std::uintptr_t>(weights) | reinterpret_cast<std::uintptr_t>(x)) % 16 == 0) {
+        if (type == Encoding::Q8_0)
+            verify16<<<rows / 16, dim3(32, 8), 0, stream>>>(static_cast<const Q8*>(weights), x, y, rows);
+        else
+            verify16<<<rows / 16, dim3(32, 8), 0, stream>>>(static_cast<const Q8x4*>(weights), x, y, rows);
+        return;
+    }
+    if (type == Encoding::F32 && cols == 2048) {
+        const auto* w = static_cast<const float*>(weights);
+        if (rows == 1) {
+            router_scores<1, true><<<(n + 3) / 4, dim3(32, 4), 0, stream>>>(w, x, y, n);
+            return;
+        }
+        if (rows == 256 && n <= 4) {
+            const auto kernel = n == 1 ? router_scores<1> : n == 2 ? router_scores<2> :
+                                n == 3 ? router_scores<3> : router_scores<4>;
+            kernel<<<128, dim3(32, 2), 0, stream>>>(w, x, y, n);
+            return;
+        }
+        if (rows == 256 && n <= 16 && n % 2 == 0) {
+            verify_scores<<<256, dim3(32, n / 2), 0, stream>>>(w, x, y);
+            return;
+        }
+    }
+    if (type == Encoding::Q8x4 && n <= 32 && rows % 2 == 0) {
+        const auto* w = static_cast<const Q8x4*>(weights);
+        if (n == 1) return launch_packed<1, 1>(w, x, y, cols, rows, n, stream);
+        // Fill the 32 warp accumulators with channels as well as tokens.
+        // Keep one channel for narrow grids where CTA count limits occupancy.
+        if (rows >= 8192 && rows % 8 == 0) {
+            if (n == 2) return launch_packed<2, 2>(w, x, y, cols, rows, n, stream);
+            if (n <= 4) return launch_packed<4, 8>(w, x, y, cols, rows, n, stream);
+            return launch_packed<8, 4>(w, x, y, cols, rows, n, stream);
+        }
+        if (n == 2) return launch_packed<2, 1>(w, x, y, cols, rows, n, stream);
+        if (n <= 4) return launch_packed<4, 1>(w, x, y, cols, rows, n, stream);
+        if (cols == 4096) return launch_packed<4, 2>(w, x, y, cols, rows, n, stream);
+        return launch_packed<8, 2>(w, x, y, cols, rows, n, stream);
+    }
+    if (n == 1) return matvec(type, weights, x, y, cols, rows, stream);
+    multiply(type, weights, x, y, cols, rows, n, nullptr, nullptr, nullptr, 1, stream);
+}
+
+void decode_rows(Encoding type, const void* weights, float* y, int cols,
+                 const int* device_ids, int n, int stride, cudaStream_t stream) {
+    if (n == 0) return;
+    if (cols <= 0 || stride <= 0 || stride % cols)
+        throw std::invalid_argument("embedding stride must be a multiple of row width");
+    const dim3 grid((cols + 255) / 256, n);
+    detail::dispatch(type, [=](auto p) {
+        read_rows<<<grid, 256, 0, stream>>>(
+            static_cast<decltype(p)>(weights), y, cols, detail::blocks(p, cols),
+            device_ids, stride);
+    });
+}
+
+void grouped(Encoding type, const void* weights, const float* x, float* y,
+             int cols, int rows, int n, const int* offsets, const int* order,
+             const int* slots, int input_divisor, cudaStream_t stream) {
+    if (n == 0) return;
+    multiply(type, weights, x, y, cols, rows, n, offsets, order, slots, input_divisor, stream);
+}
+} // namespace ae::cuda

@@ -1,0 +1,155 @@
+#pragma once
+#include "codec/matvec.cuh"
+#include "codec/policy.hpp"
+#include <cstdint>
+
+namespace ae::cuda {
+
+// A model chooses the arithmetic per layer. The backend resolves it against
+// the actual bank, device instructions and number of incoming rows.
+enum class RoutedMath { fp32, f16, i8, i8x2, i8x3, i8x4 };
+// Bunny records the five row-scaled kernels as IDs 1 through 5. The
+// block-scaled arithmetic is chosen by the model, outside calibration.
+enum class Q8Kernel { automatic, baseline, mask, pad, split, wide, aligned, block32 };
+constexpr const char* q8_name(Q8Kernel kernel) {
+    switch (kernel) {
+        case Q8Kernel::automatic: return "auto";
+        case Q8Kernel::baseline:  return "baseline";
+        case Q8Kernel::mask:      return "mask";
+        case Q8Kernel::pad:       return "pad";
+        case Q8Kernel::split:     return "split";
+        case Q8Kernel::wide:      return "wide";
+        case Q8Kernel::aligned:   return "aligned";
+        case Q8Kernel::block32:   return "block32";
+    }
+    return "unknown";
+}
+
+struct MatrixProfile {
+    MatmulMode dense=MatmulMode::strict;
+    RoutedMath routed=RoutedMath::fp32;
+    int half_min_rows=0;
+    bool compressed_q8=false;
+    Q8Kernel q8=Q8Kernel::automatic;
+};
+
+struct ExpertPolicy {
+    int sm=0;
+    bool integer_mma=false;
+    bool compensated_tail=false;
+
+    constexpr RoutedMath select(RoutedMath request,Encoding bank,int n) const {
+        // Eight routes per row over 256 experts. At eight routes per expert
+        // a short tail can amortize MMA. Spend a third digit in layers that
+        // already allow two, leaving the sensitive prefix in FP32.
+        if (compensated_tail && integer_mma && bank==Encoding::Q6x4 &&
+            request==RoutedMath::i8x2 && n>=256 && n<1024) return RoutedMath::i8x3;
+        if (n>4096 || n<512) return RoutedMath::fp32;
+        // The single-digit fast profile also supports native Q6_K slots.
+        if (bank==Encoding::Q6_K && sm>=70 && request==RoutedMath::i8 && n>=1024)
+            return RoutedMath::f16;
+        if (bank==Encoding::Q6x4 && integer_mma && (request==RoutedMath::i8 || n>=1024))
+            return request;
+        return RoutedMath::fp32;
+    }
+};
+
+// Layout is a property of the prepared weight, not of a particular request.
+// Rows can change between calls without reinterpreting a retained panel.
+enum class Layout { original, rows, columns, half, pair, q8_digits };
+
+// Padding is private to the projection. Only the encoded activation and
+// scale arrays reserve full tiles. The caller always supplies n real rows.
+constexpr int q8_padded(int n) { return (n+63)/64*64; }
+constexpr std::size_t q8_scratch(int k,int m,int n,bool retained,Q8Kernel kernel=Q8Kernel::automatic) {
+    const auto weights=retained ? 0 : std::size_t(k)*m/8*9;
+    const int scales=kernel==Q8Kernel::block32 ? k/32 : 1;
+    return weights+q8_padded(n)*(3*k+scales*sizeof(float));
+}
+constexpr Q8Kernel q8_resolve(Q8Kernel requested,int n) {
+    if (requested==Q8Kernel::automatic || requested==Q8Kernel::aligned || requested==Q8Kernel::wide)
+        return Q8Kernel::wide;
+    return n%64 ? requested : Q8Kernel::baseline;
+}
+
+struct MatrixPath {
+    Layout layout;
+    bool retained;
+    Q8Kernel q8=Q8Kernel::baseline;
+    bool tensor() const { return layout==Layout::half || layout==Layout::pair || layout==Layout::q8_digits; }
+};
+
+// Replace an FP32 fallback. An existing QKVZ digit path keeps its arithmetic
+// and Bunny plan. Only a digit bank can be passed as retained.
+constexpr MatrixPath block_tail(MatrixPath path,Encoding enc,int k,int m,int n,bool digits) {
+    if (enc==Encoding::Q8x4 && path.layout==Layout::columns && n>=256 && n<4096 &&
+        ((k==2048 && (m==8192 || m==12288)) || (k==4096 && m==2048)))
+        return {Layout::q8_digits,digits,Q8Kernel::block32};
+    return path;
+}
+#ifdef AE_LAYER_TIMING
+inline thread_local MatrixPath last_projection{};
+#endif
+
+// Input and weights share one scratch slab. A native FP16 weight can be
+// consumed directly. A temporary weight panel survives all input slices.
+struct TensorTile {
+    static constexpr int max_tokens = 2048;
+    int tokens, channels;
+    bool direct;
+
+    static constexpr TensorTile fit(Encoding enc,Layout layout,int k,int m,int n,
+                                    bool resident,std::size_t scratch) {
+        const bool pair=layout==Layout::pair;
+        const bool direct=resident || (!pair && enc==Encoding::F16);
+        const int capacity=int(scratch/(pair?4:2)/k);
+        const int tokens=n<max_tokens ? n : max_tokens;
+        const int free=(capacity-tokens)/128*128;
+        return {tokens,direct || free>=m ? m : free,direct};
+    }
+};
+
+struct MatrixPolicy {
+    MatmulMode mode;
+    int sm;
+    int half_min_rows=0;
+    bool compressed_q8=false;
+    Q8Kernel q8=Q8Kernel::aligned;
+    bool tune_q8=false;
+    static MatrixPolicy resolve(MatrixProfile,int sm);
+
+    constexpr Layout prepare(Encoding enc,int k,int m) const {
+        if (enc==Encoding::F32) return Layout::original;
+        if (compressed_q8 && sm==89 && enc==Encoding::Q8x4 && k==2048 && (m==12288 || m==8192))
+            return Layout::q8_digits;
+        if (mode!=MatmulMode::strict && sm>=70 && m>256 && m%4==0 && k%32==0 && k<=8192)
+            return mode==MatmulMode::fast ? Layout::half : Layout::pair;
+        return sm>=80 && k%32==0 && m%32==0 && m>=512 ? Layout::columns : Layout::rows;
+    }
+
+    // One physical panel. A final short panel may use a different layout.
+    constexpr std::size_t retained_bytes(Encoding enc,int k,int m) const {
+        const auto layout=prepare(enc,k,m);
+        const auto count=std::size_t(k)*m;
+        if (layout==Layout::q8_digits) return count+count/32*sizeof(float);
+        return count*(layout==Layout::half ? sizeof(std::uint16_t) : sizeof(float));
+    }
+
+    constexpr MatrixPath select(Encoding enc,int k,int m,int n,bool retained) const {
+        if (n<32 || m<64) return {Layout::original,false};
+        const auto stored=prepare(enc,k,m);
+        if (stored==Layout::q8_digits) {
+            // Only an explicit operator probe may exercise kernels below 1024 rows.
+            const bool whole=q8==Q8Kernel::baseline || q8==Q8Kernel::aligned;
+            const int minimum=whole || q8==Q8Kernel::automatic ? 1024 : 32;
+            if (n<minimum || n>4096 || (whole && n%64))
+                return {Layout::columns,false};
+            return {stored,retained,q8_resolve(q8,n)};
+        }
+        if ((stored==Layout::half && (n<half_min_rows || (!retained && enc!=Encoding::F16 && n<128))) ||
+            (stored==Layout::pair && n<128))
+            return {sm>=80 && m>=512 && m%32==0 ? Layout::columns : Layout::rows,false};
+        return {stored,retained};
+    }
+};
+}

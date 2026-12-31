@@ -1,0 +1,172 @@
+#include "planner/inspect.hpp"
+
+#include <array>
+#include <chrono>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <stdexcept>
+
+namespace fs = std::filesystem;
+
+static void check(bool ok) {
+    if (!ok) throw std::runtime_error("container check failed");
+}
+
+static void rejects(auto operation, std::string_view reason = {}) {
+    try { operation(); }
+    catch (const std::exception& e) {
+        if (std::string_view(e.what()).find(reason) == std::string_view::npos) throw;
+        return;
+    }
+    throw std::runtime_error("expected malformed input to fail");
+}
+
+// One scalar per shard, with the same zero-based split numbering as Qwen4.
+static void write_shard(const fs::path& path, unsigned slot, std::uint64_t dim = 1) {
+    std::ofstream out(path, std::ios::binary);
+    auto put = [&](auto value){ out.write(reinterpret_cast<const char*>(&value), sizeof value); };
+    auto text = [&](std::string_view value){ put(std::uint64_t(value.size())); out << value; };
+    out << "GGUF";
+    put(std::uint32_t{3});
+    put(std::uint64_t{1});
+    put(std::uint64_t{3});
+    auto meta = [&](std::string_view key, std::uint32_t value) {
+        text(key);
+        put(std::uint32_t{4});
+        put(value);
+    };
+    meta("split.count", 2);
+    meta("split.no", slot);
+    meta("split.tensors.count", 2);
+    text("tensor." + std::to_string(slot));
+    put(std::uint32_t{1});
+    put(dim);
+    put(std::uint32_t{0});
+    put(std::uint64_t{0});
+    out << std::string((32 - std::uint64_t(out.tellp()) % 32) % 32, '\0');
+    put(1.0f);
+    check(out.good());
+}
+
+static void gguf_files(const fs::path& dir) {
+    fs::create_directory(dir);
+    const auto a = dir / u8"模型 A-00001-of-00002.GGUF", b = dir / u8"模型 A-00002-of-00002.GGUF";
+    const auto other = dir / "B-00002-of-00002.gguf";
+    auto read = [](const fs::path& file){ return ae::read_model(std::array{file}); };
+    write_shard(a, 0);
+    rejects([&]{ read(a); }, "missing GGUF shard");
+    write_shard(b, 1);
+    for (const auto& selected : {a, b, dir}) {
+        const auto m = read(selected);
+        check(m.scope == "gguf_model" && m.count == 2 && m.bytes == 8 && m.parts.size() == 2);
+        check(m.parts[0].path == a && m.parts[1].path == b);
+    }
+    write_shard(other, 1);
+    check(read(b).parts.front().path == a);
+    rejects([&]{ read(dir); }, "mixed GGUF shard groups");
+    rejects([&]{ ae::read_model(std::array{a, other}); }, "mixed GGUF shard groups");
+    write_shard(b, 0);
+    rejects([&]{ read(a); }, "disagrees with the filename");
+    write_shard(b, 1, 0);
+    rejects([&]{ read(a); }, "empty GGUF tensor dimension");
+    write_shard(b, 1);
+    fs::resize_file(b, fs::file_size(b)-1);
+    rejects([&]{ read(a); }, "00002-of-00002.GGUF: truncated tensor data");
+    for (const auto& p : {a, b, other, dir}) fs::remove(p);
+}
+
+static void fixtures() {
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto path = fs::temp_directory_path() / ("ae-header-" + std::to_string(stamp));
+    auto write = [](const fs::path& file, std::string json) {
+        std::ofstream f(file, std::ios::binary);
+        std::uint64_t size = json.size();
+        f.write(reinterpret_cast<const char*>(&size), sizeof size);
+        f << json << "abcd";
+    };
+    write(path, R"({"a":{"dtype":"I8","shape":[1,4],"data_offsets":[0,4]}})");
+    auto single = ae::inspect(path);
+    const auto& t = single.at("a");
+    check(t.dims == std::vector<std::uint64_t>{4, 1} && t.bytes == 4);
+    check(t.offset + t.bytes == fs::file_size(path));
+    ae::validate_shards(std::span(&single, 1));
+
+    write(path, R"({"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}})");
+    rejects([&]{ ae::inspect(path); });
+    write(path, R"({"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},)"
+          R"("b":{"dtype":"I8","shape":[2],"data_offsets":[2,4]}})");
+    rejects([&]{ ae::inspect(path); });
+    fs::remove(path);
+
+    fs::create_directory(path);
+    const auto index = path / "model.safetensors.index.json";
+    const auto a = path / "a.safetensors", b = path / "b.safetensors";
+    write(a, R"({"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}})");
+    write(b, R"({"b":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}})");
+    write(path / "other.safetensors", "not a tensor file");
+    std::ofstream(index) << R"({"weight_map":{"a":"a.safetensors","b":"b.safetensors"}})";
+    const auto model = ae::read_model(std::array{path});
+    check(model.scope == "safetensors_index" && model.bytes == 8 && model.parts.size() == 2);
+    check(ae::read_model(std::array{index}).count == 2);
+    check(ae::read_model(std::array{a}).scope == "selected_files");
+    std::ostringstream output;
+    auto* previous = std::cout.rdbuf(output.rdbuf());
+    bool missing = false;
+    try { ae::print_plan({}, {}, model, "missing", 16); }
+    catch (const std::runtime_error&) { missing = true; }
+    std::cout.rdbuf(previous);
+    check(missing && output.str().empty());
+    std::ofstream(index) << R"({"weight_map":{"a":"a.safetensors","b":"b.safetensors","c":"c.safetensors"}})";
+    rejects([&]{ ae::read_model(std::array{a,b}); });
+    std::ofstream(index) << R"({"weight_map":{"a":"../a.safetensors"}})";
+    rejects([&]{ ae::validate_index(index, std::span(&single, 1)); });
+    for (const auto& p : {index, a, b, path / "other.safetensors", path}) fs::remove(p);
+    gguf_files(path);
+
+    std::array<ae::Container, 2> split;
+    for (size_t i = 0; i < split.size(); ++i) {
+        split[i].format = "gguf";
+        split[i].meta = {{"split.count","2"}, {"split.no", std::to_string(1 - i)},
+                         {"split.tensors.count","2"}};
+        split[i].tensors.emplace_back().name = std::to_string(i);
+    }
+    ae::validate_shards(split);
+    rejects([&]{ ae::validate_shards(std::span(split).first(1)); });
+    split[0].meta["split.no"] = "0";
+    rejects([&]{ ae::validate_shards(split); });
+    split[0].meta.erase("split.no");
+    rejects([&]{ ae::validate_shards(split); }, "missing GGUF split.count or split.no");
+}
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t** argv)
+#else
+int main(int argc, char** argv)
+#endif
+try {
+    fixtures();
+    if (argc != 1) {
+        check(argc == 4 || argc == 5);
+        const auto model = ae::read_model(std::array{fs::path(argv[2]),fs::path(argv[1])});
+        const auto& gguf = model.parts;
+        check(model.scope == "gguf_model" && gguf.front().meta.at("split.no") == "0");
+        auto table = gguf[1].at("per_layer_token_embd.weight");
+        check(table.type == "Q8_0" && table.offset == 192 && table.bytes == 21'760'487'424);
+        check(ae::strings(gguf[0], "qwen4exp.ple.head_offsets").size() == 16);
+        check(ae::strings(gguf[0], "tokenizer.ggml.tokens").size() == 248320);
+        const auto ds = ae::inspect(argv[3]);
+        check(ds.format == "safetensors" && !ds.tensors.empty());
+        std::cout << "Qwen4 shards " << gguf[0].tensors.size() << "+" << gguf[1].tensors.size()
+                  << " tensors, DS shard " << ds.tensors.size() << " tensors\n";
+        if (argc == 5) {
+            auto files = ae::inspect_index(argv[4]);
+            std::cout << "Validated " << files.size() << " Safetensors shards against index\n";
+        }
+    }
+    std::cout << "container tests passed\n";
+    return 0;
+} catch (const std::exception& e) {
+    std::cerr << e.what() << '\n';
+    return 1;
+}

@@ -1,0 +1,258 @@
+﻿#requires -Version 5.1
+<#
+.SYNOPSIS
+从源码构建并启动本机 Studio。默认离线，按 Ctrl+C 退出。
+.EXAMPLE
+.\tools\start-studio.ps1 -DownloadDeps
+.EXAMPLE
+.\tools\start-studio.ps1 -Deps D:\headers -Architectures '70-real;89-real' -BuildOnly
+.EXAMPLE
+.\tools\start-studio.ps1 -Exe .\out\studio\ae.exe -Weights D:\models\qwen -NoOpen
+.EXAMPLE
+.\tools\start-studio.ps1 -Exe .\out\studio\ae.exe -Weights D:\models\Qwen4 -QuickTune
+#>
+[CmdletBinding(PositionalBinding = $false)]
+param(
+    [string] $Deps,
+    [string] $BuildDir,
+    [ValidateRange(1, 256)] [int] $Jobs = 8,
+    [string] $Architectures = 'native',
+    [switch] $DownloadDeps,
+    [switch] $CheckHeaders,
+    [switch] $BuildOnly,
+    [string] $Exe,
+    [string] $Python,
+    [string] $State,
+    [string] $Weights,
+    [ValidateSet('fast', 'balanced', 'economy')] [string] $Recommend,
+    [switch] $QuickTune,
+    [ValidateRange(0, 255)] [int] $Gpu,
+    [ValidateRange(257, 2147483647)] [int] $RamMiB,
+    [ValidateRange(1, 2147483647)] [int] $PinnedMiB,
+    [ValidateRange(1, 2147483647)] [int] $VramMiB,
+    [ValidateRange(1, 2147483647)] [int] $Cores,
+    [ValidateRange(0, 65535)] [int] $Port = 0,
+    [switch] $NoOpen,
+    [switch] $UseApiKey
+)
+
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$paths = $ExecutionContext.SessionState.Path
+# Windows PowerShell 5.1 binds parameter defaults before it sets PSScriptRoot.
+if (-not $Deps) { $Deps = "$root\.local\deps" }
+if (-not $BuildDir) { $BuildDir = "$root\out\studio" }
+$saved = @{}
+$buildLock = $null
+
+function Set-StudioEnvironment($name, $value) {
+    if (-not $saved.ContainsKey($name)) {
+        $saved[$name] = [Environment]::GetEnvironmentVariable($name)
+    }
+    Set-Item -LiteralPath "Env:$name" -Value $value
+}
+
+function Find-StudioTool($name) {
+    Get-Command $name -CommandType Application -All -ErrorAction SilentlyContinue |
+        Where-Object { $_.Source -notmatch '\\Microsoft\\WindowsApps\\' } |
+        Select-Object -First 1 -ExpandProperty Source
+}
+
+function Initialize-StudioCompiler {
+    if (-not (Find-StudioTool cl.exe)) {
+        $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+        if (Test-Path -LiteralPath $vswhere) {
+            $query = @('-latest', '-products', '*', '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64',
+                       '-find', 'VC\Auxiliary\Build\vcvars64.bat')
+            # Prefer VS 2022 for the tested CUDA 12.8 toolchain.
+            $vcvars = & $vswhere -version '[17.0,18.0)' @query
+            if (-not $vcvars) { $vcvars = & $vswhere @query }
+            if ($vcvars) {
+                $vars = & $env:ComSpec /d /c "call `"$vcvars`" >nul && set"
+                if ($LASTEXITCODE) { throw "MSVC 初始化失败，请在 x64 Native Tools 终端重试。$vcvars" }
+                foreach ($line in $vars) {
+                    if ($line -match '^(Path|Include|Lib|LibPath|VCToolsInstallDir|WindowsSdkDir|WindowsSDKVersion|VSCMD_ARG_\w+)=(.*)$') {
+                        Set-StudioEnvironment $Matches[1] $Matches[2]
+                    }
+                }
+            }
+        }
+    }
+    if (-not (Find-StudioTool cl.exe) -or ($env:VSCMD_ARG_TGT_ARCH -and $env:VSCMD_ARG_TGT_ARCH -ne 'x64')) {
+        throw '需要支持 C++20 的 MSVC x64 与 Windows SDK。请安装 Visual Studio 的 C++ 桌面开发组件，或从 x64 Native Tools 终端运行。'
+    }
+    if (-not (Find-StudioTool cmake.exe) -or -not (Find-StudioTool ninja.exe)) {
+        throw '请将 CMake 3.24+ 与 Ninja 加入 PATH，或安装 Visual Studio 的适用于 Windows 的 C++ CMake 工具。'
+    }
+}
+
+function Initialize-StudioHeaders {
+    $headers = @(
+        @{
+            Name = 'cpp-httplib 0.54.1'
+            Path = 'cpp-httplib\httplib.h'
+            Url = 'https://raw.githubusercontent.com/yhirose/cpp-httplib/v0.54.1/httplib.h'
+            Hash = '5933C14B2D0F45212925ED18CA579841F5FCE717F431FC20CEC712423E905B10'
+        }
+        @{
+            Name = 'nlohmann/json 3.12.0'
+            Path = 'nlohmann\json.hpp'
+            Url = 'https://raw.githubusercontent.com/nlohmann/json/v3.12.0/single_include/nlohmann/json.hpp'
+            Hash = 'AAF127C04CB31C406E5B04A63F1AE89369FCCDE6D8FA7CDDA1ED4F32DFC5DE63'
+        }
+    )
+    $missing = foreach ($header in $headers) {
+        $file = Join-Path $Deps $header.Path
+        if (Test-Path -LiteralPath $file -PathType Leaf) {
+            if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $header.Hash) {
+                throw "$($header.Name) 校验失败，已有文件保留。请检查 $file 或用 -Deps 指向另一目录。预期 SHA-256 $($header.Hash)"
+            }
+        } else {
+            $header
+        }
+    }
+    if ($missing -and ($CheckHeaders -or -not $DownloadDeps)) {
+        $list = foreach ($header in $missing) { "$($header.Name)  $(Join-Path $Deps $header.Path)" }
+        throw "缺少以下头文件。请离线放好原文件、用 -Deps 指定已有目录，或加 -DownloadDeps 同意从 GitHub 下载。`n$($list -join [Environment]::NewLine)"
+    }
+    foreach ($header in $missing) {
+        $file = Join-Path $Deps $header.Path
+        [void][IO.Directory]::CreateDirectory((Split-Path -Parent $file))
+        $temp = "$file.$([IO.Path]::GetRandomFileName())"
+        try {
+            Write-Host "正在下载 $($header.Name)  $($header.Url)"
+            Invoke-WebRequest -Uri $header.Url -OutFile $temp -UseBasicParsing -TimeoutSec 90
+            if ((Get-FileHash -LiteralPath $temp -Algorithm SHA256).Hash -ne $header.Hash) {
+                throw "$($header.Name) 下载校验失败。预期 SHA-256 $($header.Hash)"
+            }
+            try {
+                [IO.File]::Move($temp, $file)
+            } catch [IO.IOException] {
+                # Another build directory may share the same header cache.
+                if (-not [IO.File]::Exists($file) -or (Get-FileHash -LiteralPath $file).Hash -ne $header.Hash) { throw }
+            }
+        } finally {
+            [IO.File]::Delete($temp)
+        }
+    }
+}
+
+try {
+    $preview = @()
+    if ($QuickTune) {
+        if ($BuildOnly -or $CheckHeaders -or $NoOpen) { throw '-QuickTune 只用于打开工作台并实测。' }
+        if (-not $Weights -or -not (Test-Path -LiteralPath $Weights)) {
+            throw '-QuickTune 需要用 -Weights 指定本机 GGUF 或分片目录。'
+        }
+        if (-not $Recommend) { $Recommend = 'balanced' }
+        $preview += '--quick-tune'
+    }
+    if ($Recommend) {
+        if (-not $Weights -or $BuildOnly -or $CheckHeaders) { throw '-Recommend 需要 -Weights，且只能在打开工作台时使用。' }
+        $preview += '--recommend', $Recommend.ToLowerInvariant()
+    }
+    $limits = [ordered]@{
+        Gpu = '--recommend-gpu'; RamMiB = '--ram-mib'; PinnedMiB = '--pinned-mib'
+        VramMiB = '--vram-mib'; Cores = '--cores'
+    }
+    foreach ($name in $limits.Keys) {
+        if ($PSBoundParameters.ContainsKey($name)) {
+            if (-not $Recommend) { throw "-$name 需要搭配 -Recommend 使用。" }
+            $preview += $limits[$name], $PSBoundParameters[$name]
+        }
+    }
+    if ($CheckHeaders) {
+        $Deps = $paths.GetUnresolvedProviderPathFromPSPath($Deps)
+        Initialize-StudioHeaders
+        exit 0
+    }
+    $hold = Join-Path $root '.local\PAUSE-CUDA'
+    if (Test-Path -LiteralPath $hold) { throw "本机已暂停 CUDA。请先检查主机状态和 $hold" }
+    if ($UseApiKey -and -not $BuildOnly -and -not $env:AE_API_KEY) { throw '使用 -UseApiKey 前请先设置 AE_API_KEY。' }
+    if ($Exe) {
+        $Exe = $paths.GetUnresolvedProviderPathFromPSPath($Exe)
+        if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) {
+            throw "找不到 $Exe，请检查 -Exe 路径，或省略该参数从源码构建。"
+        }
+    } else {
+        $mask = [Diagnostics.Process]::GetCurrentProcess().ProcessorAffinity.ToInt64()
+        if ($mask -and ($mask -band ($mask - 1)) -eq 0) {
+            throw 'CUDA 配置需要至少两个可用的逻辑 CPU。请从未限制为单核的终端重试。'
+        }
+        $Deps = $paths.GetUnresolvedProviderPathFromPSPath($Deps)
+        $BuildDir = $paths.GetUnresolvedProviderPathFromPSPath($BuildDir)
+        [void][IO.Directory]::CreateDirectory($BuildDir)
+        try {
+            $buildLock = [IO.FileStream]::new("$BuildDir\.studio-build.lock", [IO.FileMode]::OpenOrCreate,
+                [IO.FileAccess]::ReadWrite, [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
+        } catch [IO.IOException] {
+            throw "无法独占构建目录 $BuildDir。请检查另一个启动窗口是否在编译，或用 -BuildDir 指定其他目录。"
+        }
+        Initialize-StudioHeaders
+        Initialize-StudioCompiler
+    }
+
+    $nvcc = $env:CUDACXX
+    if (-not $Exe -and $nvcc -and -not [IO.File]::Exists($nvcc)) { throw "请检查 CUDACXX 指向的编译器。$nvcc" }
+    if (-not $nvcc -and $env:CUDA_PATH) { $nvcc = "$env:CUDA_PATH\bin\nvcc.exe" }
+    if (-not $Exe -and (-not $nvcc -or -not (Test-Path -LiteralPath $nvcc -PathType Leaf))) {
+        $nvcc = Find-StudioTool nvcc.exe
+        if (-not $nvcc) {
+            throw '需要含 nvcc 与 cuBLAS 的 CUDA Toolkit（已验证 12.8）。请设置 CUDA_PATH 或将 nvcc.exe 加入 PATH。'
+        }
+    }
+    $bins = @(
+        if ($nvcc) { Split-Path -Parent $nvcc }
+        if ($env:CUDA_PATH) { "$env:CUDA_PATH\bin" }
+    ) | Select-Object -Unique
+    if ($bins) {
+        $cudaPath = foreach ($bin in $bins) { $bin; "$bin\x64" }
+        Set-StudioEnvironment Path "$($cudaPath -join ';');$env:Path"
+    }
+
+    $pyArgs = @()
+    if (-not $BuildOnly) {
+        if (-not $Python) { $Python = Find-StudioTool python.exe }
+        if (-not $Python) {
+            $Python = Find-StudioTool py.exe
+            $pyArgs += '-3'
+        }
+        if (-not $Python) { throw '需要 Python 3.10+。请用 -Python 指定 python.exe 路径。' }
+        Set-StudioEnvironment PYTHON_MANAGER_AUTOMATIC_INSTALL 'false'
+        & $Python @pyArgs -B -c 'import sys; sys.exit(sys.version_info < (3, 10))'
+        if ($LASTEXITCODE) { throw "需要 Python 3.10+。请检查 $Python 或用 -Python 指定其他版本。" }
+    }
+
+    if (-not $Exe) {
+        $config = @(
+            '-S', $root, '-B', $BuildDir, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release'
+            '-DAE_SERVER=ON', '-DAE_CUDA=ON', '-DAE_CUBLAS=ON'
+            "-DCMAKE_CUDA_COMPILER:FILEPATH=$nvcc", "-DCMAKE_CUDA_ARCHITECTURES=$Architectures"
+            "-DAE_DEPS:PATH=$Deps", '-UAE_HTTP_INCLUDE', '-UAE_JSON_INCLUDE'
+        )
+        & cmake.exe @config
+        if ($LASTEXITCODE) { throw "CMake 配置失败。请检查上方日志，必要时用 -BuildDir 指定全新目录。$BuildDir" }
+        & cmake.exe --build $BuildDir --parallel $Jobs --target ae ae_calibrate
+        if ($LASTEXITCODE) { throw '构建失败。请检查上方编译错误，内存不足时可降低 -Jobs。' }
+        $Exe = Join-Path $BuildDir 'ae.exe'
+        $buildLock.Dispose()
+        $buildLock = $null
+    }
+    if ($BuildOnly) {
+        Write-Host "引擎已就绪  $Exe"
+        exit 0
+    }
+    $options = @('--ae', $Exe, '--port', $Port) + $preview
+    if ($State) { $options += '--state', $paths.GetUnresolvedProviderPathFromPSPath($State) }
+    if ($Weights) { $options += '--weights', $paths.GetUnresolvedProviderPathFromPSPath($Weights) }
+    if ($UseApiKey) { $options += '--use-api-key' }
+    if (-not $NoOpen) { $options += '--open' }
+    if ($QuickTune) {
+        Write-Host "快速实测  |  $Recommend  |  将加载本机模型并使用显卡。关闭浏览器不会停止实测，按 Ctrl+C 退出。"
+    }
+    & $Python @pyArgs -B "$PSScriptRoot\studio_server.py" @options
+    exit $LASTEXITCODE
+} finally {
+    if ($buildLock) { $buildLock.Dispose() }
+    foreach ($name in $saved.Keys) { Set-Item -LiteralPath "Env:$name" -Value $saved[$name] }
+}

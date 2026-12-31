@@ -1,0 +1,26 @@
+# Recheck AE_DEPS on every configure. Explicit -DAE_*_INCLUDE overrides take priority.
+macro(ae_find_header key header package)
+  # Drop only automatic entries left by the old find_path calls.
+  get_property(_ae_help CACHE ${key} PROPERTY HELPSTRING)
+  if(_ae_help STREQUAL "Path to a file.")
+    unset(${key} CACHE)
+  endif()
+  find_path(${key} "${header}" PATHS "${AE_DEPS}" NO_DEFAULT_PATH NO_CACHE)
+  find_path(${key} "${header}" NO_CACHE)
+  if(NOT ${key})
+    set(${key} "${AE_DEPS}")
+  endif()
+  if(NOT EXISTS "${${key}}/${header}" OR IS_DIRECTORY "${${key}}/${header}")
+    string(APPEND _ae_missing "\n  ${package}  ${${key}}/${header} (${key})")
+  endif()
+endmacro()
+
+set(_ae_missing "")
+if(AE_SERVER)
+  ae_find_header(AE_HTTP_INCLUDE cpp-httplib/httplib.h "cpp-httplib 0.54.1")
+endif()
+ae_find_header(AE_JSON_INCLUDE nlohmann/json.hpp "nlohmann/json 3.12.0")
+if(_ae_missing)
+  message(FATAL_ERROR "Missing C++ headers (tested versions shown):${_ae_missing}\n"
+    "Set -DAE_DEPS=<directory> or correct the per-header overrides shown above. See docs/server.md.")
+endif()

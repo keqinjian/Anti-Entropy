@@ -1,0 +1,25 @@
+{
+  "protocol": "ae.tune/0.1-draft",
+  "snapshot": "fixture-a",
+  "base_revision": 7,
+  "objective": "interactive",
+  "trial_seconds": 45,
+  "candidates": [
+    {
+      "format": "raw",
+      "borrow_mib": 0
+    },
+    {
+      "format": "raw",
+      "borrow_mib": 512
+    },
+    {
+      "format": "bf16-index",
+      "borrow_mib": 512
+    },
+    {
+      "format": "raw",
+      "borrow_mib": 1024
+    }
+  ]
+}

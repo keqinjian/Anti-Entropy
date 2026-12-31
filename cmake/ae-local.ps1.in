@@ -1,0 +1,14 @@
+# Keep the toolkit search path local to this launch. No machine settings change.
+$oldPath = $env:PATH
+try {
+    $toolkit = '@CUDAToolkit_BIN_DIR@'
+    if ($env:CUDA_PATH -and !(Test-Path -LiteralPath $toolkit)) {
+        $toolkit = Join-Path $env:CUDA_PATH 'bin'
+    }
+    $env:PATH = "$toolkit;$oldPath"
+    & (Join-Path $PSScriptRoot 'ae.exe') @args
+    $result = $LASTEXITCODE
+} finally {
+    $env:PATH = $oldPath
+}
+exit $result

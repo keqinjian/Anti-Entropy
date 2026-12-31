@@ -1,0 +1,170 @@
+#include "core/resources.hpp"
+#include <algorithm>
+#include <bit>
+#include <set>
+#include <span>
+#include <stdexcept>
+#include <utility>
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#else
+#include <fstream>
+#include <sched.h>
+#include <unistd.h>
+#endif
+#ifdef AE_CUDA
+#include <cuda_runtime_api.h>
+#endif
+
+namespace ae {
+void require_budget(const char* resource, uint64_t needed, uint64_t available) {
+    if (needed <= available) return;
+    throw std::runtime_error(std::string(resource) + " short by " + std::to_string(needed - available)
+        + " bytes (need " + std::to_string(needed) + ", available " + std::to_string(available) + ")");
+}
+
+namespace {
+#ifdef _WIN32
+DWORD_PTR process_mask() {
+    DWORD_PTR available, system;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &available, &system))
+        throw std::runtime_error("CPU affinity unavailable");
+    return available;
+}
+
+void require_cuda_mask(DWORD_PTR mask) {
+    if (std::popcount(mask)<2)
+        throw std::runtime_error("Windows CUDA requires at least two logical CPUs. Restore process affinity or use --cores 2.");
+}
+
+std::vector<DWORD_PTR> core_masks() {
+    const auto available = process_mask();
+    DWORD bytes = 0;
+    GetLogicalProcessorInformation(nullptr, &bytes);
+    std::vector<SYSTEM_LOGICAL_PROCESSOR_INFORMATION> info(bytes / sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION));
+    if (!GetLogicalProcessorInformation(info.data(), &bytes))
+        throw std::runtime_error("CPU topology unavailable");
+    std::vector<DWORD_PTR> cores;
+    for (const auto& item : info)
+        if (item.Relationship == RelationProcessorCore && (item.ProcessorMask & available))
+            cores.push_back(item.ProcessorMask & available);
+    return cores;
+}
+
+constexpr DWORD_PTR budget_mask(std::span<const DWORD_PTR> cores, unsigned count, bool use_cuda) {
+    if (count==1) {
+        // A partial parent mask can leave the first core without its SMT sibling.
+        for (auto core:cores)
+            if (!use_cuda || std::popcount(core)>=2) return core;
+        return 0;
+    }
+    DWORD_PTR mask = 0;
+    for (unsigned i=0; i<count; ++i) mask |= cores[i] & (0 - cores[i]);
+    return mask;
+}
+
+// Exercise partial and absent SMT without changing a running process's affinity.
+static_assert([] {
+    constexpr DWORD_PTR partial[]{1,12}, singles[]{1,4};
+    return budget_mask(partial,1,true)==12 && budget_mask(partial,2,true)==5 &&
+           budget_mask(singles,1,true)==0 && budget_mask(singles,1,false)==1;
+}());
+#else
+std::vector<int> core_masks() {
+    cpu_set_t available;
+    if (sched_getaffinity(0, sizeof(available), &available))
+        throw std::runtime_error("CPU affinity unavailable");
+    std::vector<int> cores;
+    std::set<std::pair<int,int>> used;
+    for (int id = 0; id < CPU_SETSIZE; ++id) if (CPU_ISSET(id, &available)) {
+        auto path = "/sys/devices/system/cpu/cpu" + std::to_string(id) + "/topology/";
+        int socket, core;
+        if (!(std::ifstream(path+"physical_package_id") >> socket) ||
+            !(std::ifstream(path+"core_id") >> core) || used.emplace(socket,core).second)
+            cores.push_back(id);
+    }
+    return cores;
+}
+#endif
+}
+
+void require_cuda_host() {
+#if defined(_WIN32) && defined(AE_CUDA)
+    require_cuda_mask(process_mask());
+#endif
+}
+
+void limit_cores(unsigned count) {
+    limit_cores(count,true);
+}
+
+void limit_cores(unsigned count, bool use_cuda) {
+    const auto cores = core_masks();
+    if (!count || count > cores.size()) throw std::runtime_error("invalid physical CPU budget");
+#ifdef _WIN32
+#ifndef AE_CUDA
+    use_cuda=false;
+#endif
+    const auto mask=budget_mask(cores,count,use_cuda);
+    if (use_cuda) require_cuda_mask(mask);
+    if (!SetProcessAffinityMask(GetCurrentProcess(), mask))
+#else
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    for (unsigned i=0; i<count; ++i) CPU_SET(cores[i], &mask);
+    if (sched_setaffinity(0, sizeof(mask), &mask))
+#endif
+        throw std::runtime_error("cannot apply CPU budget");
+}
+
+Host probe(const std::vector<int>& gpus, bool inventory) {
+    Host host{};
+    host.cores = static_cast<unsigned>(core_masks().size());
+#ifdef _WIN32
+    MEMORYSTATUSEX mem{sizeof(mem)};
+    if (!GlobalMemoryStatusEx(&mem)) throw std::runtime_error("RAM unavailable");
+    host.total_ram = mem.ullTotalPhys;
+    host.free_ram = mem.ullAvailPhys;
+#else
+    std::ifstream mem("/proc/meminfo");
+    std::string key, unit;
+    uint64_t value;
+    while (mem >> key >> value >> unit) {
+        if (key=="MemTotal:") host.total_ram = value*1024;
+        if (key=="MemAvailable:") { host.free_ram = value*1024; break; }
+    }
+#endif
+    host.gpu_status = "disabled";
+#ifdef AE_CUDA
+    if (!inventory && gpus.empty()) return host;
+    require_cuda_host();
+    int n = 0;
+    auto status = cudaGetDeviceCount(&n);
+    if (status != cudaSuccess) {
+        host.gpu_status = cudaGetErrorString(status);
+        return host;
+    }
+    host.gpu_status = n ? "available" : "no_cuda_device";
+    for (int id=0; id<n; ++id) {
+        if (!inventory && std::find(gpus.begin(),gpus.end(),id)==gpus.end()) continue;
+        auto check=[](cudaError_t code) {
+            if (code!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(code));
+        };
+        cudaDeviceProp props{};
+        char pci[32]{};
+        check(cudaGetDeviceProperties(&props,id));
+        check(cudaDeviceGetPCIBusId(pci,sizeof(pci),id));
+        size_t free=0, total=props.totalGlobalMem;
+        if (!inventory) {
+            check(cudaSetDevice(id));
+            check(cudaMemGetInfo(&free,&total));
+        }
+        host.devices.push_back({id, props.major*10+props.minor, props.name,pci,total,free,props.multiProcessorCount});
+    }
+#else
+    host.gpu_status = "cpu_build";
+#endif
+    return host;
+}
+}

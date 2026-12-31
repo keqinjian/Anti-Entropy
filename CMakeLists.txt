@@ -1,0 +1,329 @@
+cmake_minimum_required(VERSION 3.24)
+project(AntiEntropy VERSION 0.1.0 LANGUAGES CXX)
+
+option(AE_CUDA "Build native CUDA execution" OFF)
+option(AE_LAYER_TIMING "Trace CUDA stages to stderr (diagnostic only)" OFF)
+option(AE_QSA_INTERVAL "Screen long-context QSA candidates with bounded integer scores" ON)
+option(AE_GDN_TILING "Keep Qwen4 prefill recurrence scratch within a bounded working set" ON)
+option(AE_FLASH_IQ_PAIRS "Share packed IQ2/IQ3 weights across Flash verification rows" ON)
+option(AE_SOLO_JOURNAL "Commit Qwen4 verified prefixes from rank-one updates" ON)
+option(AE_CUBLAS "Enable optional FP32 dense prefill using cuBLAS" OFF)
+option(AE_DS41 "Build experimental DeepSeek V4.1 Flash text runner" OFF)
+if(AE_DS41 AND NOT AE_CUDA)
+  message(FATAL_ERROR "AE_DS41 requires AE_CUDA")
+endif()
+option(AE_SERVER "Build the local HTTP API with preinstalled C++ headers" OFF)
+set(AE_DEPS "${CMAKE_CURRENT_SOURCE_DIR}/.local/deps" CACHE PATH "Headers for cpp-httplib and nlohmann/json")
+if(AE_SERVER AND NOT AE_CUDA)
+  message(FATAL_ERROR "The local generation server requires -DAE_CUDA=ON")
+endif()
+if(AE_SERVER OR AE_DS41)
+  include(cmake/ServerHeaders.cmake)
+endif()
+include(CTest)
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+set(CMAKE_CXX_EXTENSIONS OFF)
+if(MSVC)
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
+endif()
+
+add_library(ae_core STATIC
+  src/core/resources.cpp
+  src/backends/cpu_experts.cpp
+  src/backends/cpu_experts_avx2.cpp
+  src/codec/ple.cpp
+  src/flash/experts.cpp
+  src/flash/draft_pack.cpp
+  src/flash/matrix_avx2.cpp
+  src/flash/layers.cpp
+  src/flash/runtime.cpp
+  src/model/container.cpp
+  src/model/qwen_text.cpp
+  src/execution/sampling.cpp
+  src/planner/inspect.cpp)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|amd64|x86_64|i.86")
+  if(MSVC)
+    set_source_files_properties(src/backends/cpu_experts_avx2.cpp src/flash/matrix_avx2.cpp
+                                PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+  else()
+    set_source_files_properties(src/backends/cpu_experts_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+    set_source_files_properties(src/flash/matrix_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-ffp-contract=off")
+  endif()
+endif()
+find_package(Threads REQUIRED)
+target_link_libraries(ae_core PRIVATE Threads::Threads)
+add_library(AntiEntropy::core ALIAS ae_core)
+set_target_properties(ae_core PROPERTIES EXPORT_NAME core)
+target_include_directories(ae_core PUBLIC
+  "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>"
+  "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+  "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
+  "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/anti_entropy>")
+target_compile_features(ae_core PUBLIC cxx_std_20)
+if(WIN32)
+  target_link_libraries(ae_core PRIVATE icu)
+else()
+  find_package(ICU REQUIRED COMPONENTS uc)
+  target_link_libraries(ae_core PRIVATE ICU::uc)
+endif()
+if(AE_CUDA)
+  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    set(CMAKE_CUDA_ARCHITECTURES 70 89)
+  endif()
+  enable_language(CUDA)
+  find_package(CUDAToolkit REQUIRED)
+  set_target_properties(ae_core PROPERTIES CUDA_STANDARD 17 CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}" CUDA_RUNTIME_LIBRARY Static)
+  set(CMAKE_CUDA_RUNTIME_LIBRARY Static)
+  # The operator probe and inference executable share these exact kernel objects.
+  set(op_key "${PROJECT_VERSION}|${CMAKE_CUDA_COMPILER_VERSION}|${CMAKE_CUDA_ARCHITECTURES}|${CMAKE_CUDA_FLAGS}|${CMAKE_BUILD_TYPE}|${AE_CUBLAS}")
+  foreach(source IN ITEMS matvec.cu matvec.detail.cuh hc_packed.cuh verify_hc.cuh verify_output.cuh
+                          dense.cu matrix_path.cuh q8_product.cuh winner.cu winner.cuh winner.detail.cuh winner_filter.cuh
+                          ../flash/head_screen.cuh ../flash/draft_ops.cu ../flash/kernels.cu ../flash/stripe.cuh
+                          bunny_ops.cpp bunny_ops.hpp ../backends/warp.cuh ../../tools/bunny_local/hc.cuh)
+    set(path "${CMAKE_CURRENT_SOURCE_DIR}/src/codec/${source}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
+    file(SHA256 "${path}" digest)
+    string(APPEND op_key "|${digest}")
+  endforeach()
+  string(SHA256 op_key "${op_key}")
+  set_property(SOURCE src/codec/bunny_ops.cpp APPEND PROPERTY COMPILE_DEFINITIONS AE_BUNNY_BUILD="${op_key}")
+  target_sources(ae_core PRIVATE
+    src/codec/bunny_ops.cpp
+    src/flash/device.cpp
+    src/flash/duet.cpp
+    src/flash/draft_ops.cu
+    src/flash/kernels.cu
+    src/codec/dense.cu
+    src/codec/transfer.cu
+    src/codec/expert_pull.cu
+    src/codec/routed_tensor.cu
+    src/codec/routed_half.cu
+    src/codec/gated.cu
+    src/codec/ternary.cu
+    src/codec/ds_expert.cu
+    src/codec/matvec.cu
+    src/codec/batch.cu
+    src/codec/winner.cu
+    src/codec/verify_input.cu
+    src/codec/ple.cu
+    src/backends/greedy.cu
+    src/backends/distribution.cu
+    src/backends/gdn.cu
+    src/backends/qsa.cu
+    src/backends/qwen_ops.cu
+    src/execution/qwen_mtp.cpp
+    src/execution/qwen_weights.cpp
+    src/execution/qwen.cpp
+    src/execution/engine.cpp)
+  add_subdirectory(src/bonsai)
+  if(AE_DS41)
+    add_subdirectory(src/deepseek)
+  endif()
+  target_compile_definitions(ae_core PUBLIC AE_CUDA)
+  if(AE_LAYER_TIMING)
+    target_compile_definitions(ae_core PRIVATE AE_LAYER_TIMING)
+  endif()
+  if(AE_GDN_TILING)
+    target_compile_definitions(ae_core PUBLIC AE_GDN_TILING)
+  endif()
+  if(AE_FLASH_IQ_PAIRS)
+    set_property(SOURCE src/flash/kernels.cu APPEND PROPERTY COMPILE_DEFINITIONS AE_FLASH_IQ_PAIRS)
+  endif()
+  if(AE_SOLO_JOURNAL)
+    target_compile_definitions(ae_core PUBLIC AE_SOLO_JOURNAL)
+  endif()
+  if(AE_QSA_INTERVAL)
+    set_property(SOURCE src/backends/qsa.cu APPEND PROPERTY COMPILE_DEFINITIONS AE_QSA_INTERVAL)
+  endif()
+  target_link_libraries(ae_core PUBLIC CUDA::cudart_static)
+  add_executable(ae_calibrate tools/calibrate.cu tools/calibrate_host.cpp)
+  target_link_libraries(ae_calibrate PRIVATE ae_core)
+  set_target_properties(ae_calibrate PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+  install(TARGETS ae_calibrate RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}" OPTIONAL)
+  if(AE_CUBLAS)
+    if(NOT TARGET CUDA::cublas OR NOT TARGET CUDA::cublasLt)
+      message(FATAL_ERROR "AE_CUBLAS needs the cuBLAS and cuBLASLt development libraries. "
+        "Check CUDA ${CUDAToolkit_VERSION} in ${CUDAToolkit_LIBRARY_DIR} or set -DAE_CUBLAS=OFF.")
+    endif()
+    target_link_libraries(ae_core PRIVATE CUDA::cublas CUDA::cublasLt)
+    target_compile_definitions(ae_core PUBLIC AE_CUBLAS)
+  endif()
+endif()
+
+add_executable(ae apps/ae.cpp)
+target_link_libraries(ae PRIVATE ae_core)
+target_compile_definitions(ae PRIVATE AE_VERSION="${PROJECT_VERSION}")
+if(WIN32 AND AE_CUDA)
+  configure_file(cmake/ae-local.ps1.in ae-local.ps1 @ONLY)
+  install(FILES "${CMAKE_CURRENT_BINARY_DIR}/ae-local.ps1" DESTINATION "${CMAKE_INSTALL_BINDIR}")
+endif()
+if(AE_SERVER)
+  if(WIN32)
+    configure_file(cmake/ae-studio.ps1.in ae-studio.ps1 @ONLY)
+    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/ae-studio.ps1" DESTINATION "${CMAKE_INSTALL_BINDIR}")
+  endif()
+  add_library(ae_server STATIC src/server/server.cpp src/server/control.cpp src/server/input.cpp
+    src/server/protocol.cpp src/server/tools.cpp src/model/qwen_vision.cpp)
+  target_link_libraries(ae_server PUBLIC ae_core)
+  target_include_directories(ae_server SYSTEM PUBLIC "${AE_HTTP_INCLUDE}" "${AE_JSON_INCLUDE}")
+  if(WIN32)
+    target_link_libraries(ae_server PRIVATE ws2_32 crypt32 windowscodecs ole32)
+  endif()
+  target_compile_definitions(ae PRIVATE AE_SERVER)
+  target_link_libraries(ae PRIVATE ae_server)
+  if(BUILD_TESTING)
+    add_executable(ae_server_test tests/server.cpp)
+    target_link_libraries(ae_server_test PRIVATE ae_server)
+    add_test(NAME server COMMAND ae_server_test)
+  endif()
+endif()
+if(BUILD_TESTING)
+  add_executable(ae_json_constraint_test tests/json_constraint.cpp)
+  target_link_libraries(ae_json_constraint_test PRIVATE ae_core)
+  add_test(NAME json_constraint COMMAND ae_json_constraint_test)
+  add_executable(ae_transport_test tests/transport.cpp)
+  target_link_libraries(ae_transport_test PRIVATE ae_core)
+  add_test(NAME transport COMMAND ae_transport_test)
+  set_tests_properties(transport PROPERTIES TIMEOUT 10)
+  add_executable(ae_flash_test tests/flash.cpp)
+  target_link_libraries(ae_flash_test PRIVATE ae_core)
+  add_test(NAME flash_formats COMMAND ae_flash_test)
+  add_executable(ae_flash_eval EXCLUDE_FROM_ALL tests/flash_eval.cpp)
+  target_link_libraries(ae_flash_eval PRIVATE ae_core)
+  if(AE_CUDA)
+    add_executable(ae_distribution_test tests/distribution.cpp)
+    target_link_libraries(ae_distribution_test PRIVATE ae_core)
+    add_test(NAME distribution COMMAND ae_distribution_test)
+    add_executable(ae_expert_slots_test tests/expert_slots.cpp)
+    target_link_libraries(ae_expert_slots_test PRIVATE ae_core)
+    add_test(NAME expert_slots COMMAND ae_expert_slots_test)
+    add_executable(ae_ds_expert_test tests/ds_expert.cpp)
+    target_link_libraries(ae_ds_expert_test PRIVATE ae_core)
+    foreach(name IN ITEMS attention qwen_ops greedy)
+      add_executable(ae_${name}_test tests/${name}.cu)
+      set_target_properties(ae_${name}_test PROPERTIES CUDA_STANDARD 17)
+      target_link_libraries(ae_${name}_test PRIVATE ae_core)
+      add_test(NAME ${name} COMMAND ae_${name}_test)
+    endforeach()
+  endif()
+  set(AE_BONSAI_DIR "" CACHE PATH "Optional pair of original PTQ1_0 and Q2_0 Ternary Bonsai 2B files")
+  if(AE_BONSAI_DIR)
+    set(bonsai "${AE_BONSAI_DIR}/Ternary-Bonsai-2-2B")
+    add_executable(ae_ternary_test tests/ternary.cpp)
+    target_link_libraries(ae_ternary_test PRIVATE ae_core)
+    add_test(NAME ternary COMMAND ae_ternary_test "${bonsai}-PTQ1_0.gguf" "${bonsai}-Q2_0.gguf")
+    if(AE_CUDA)
+      add_executable(ae_ternary_cuda_test tests/ternary_cuda.cpp)
+      target_link_libraries(ae_ternary_cuda_test PRIVATE ae_core)
+      add_test(NAME ternary_cuda COMMAND ae_ternary_cuda_test "${bonsai}-PTQ1_0.gguf" "${bonsai}-Q2_0.gguf")
+      add_executable(ae_bonsai_test tests/bonsai.cpp)
+      target_link_libraries(ae_bonsai_test PRIVATE ae_core)
+      add_test(NAME bonsai COMMAND ae_bonsai_test "${bonsai}-PTQ1_0.gguf" "${bonsai}-Q2_0.gguf")
+      set_tests_properties(bonsai PROPERTIES RUN_SERIAL ON)
+    endif()
+  endif()
+  set(AE_BONSAI_27B_GGUF "" CACHE FILEPATH "Optional Ternary Bonsai 2.5 27B PTQ1_0 GGUF with NextN")
+  if(AE_CUDA AND AE_BONSAI_27B_GGUF)
+    add_executable(ae_bonsai27_test tests/bonsai27.cpp)
+    target_link_libraries(ae_bonsai27_test PRIVATE ae_core)
+    add_test(NAME bonsai27 COMMAND ae_bonsai27_test "${AE_BONSAI_27B_GGUF}")
+    set_tests_properties(bonsai27 PROPERTIES RUN_SERIAL ON)
+  endif()
+  set(AE_REPLAY_DIR "" CACHE PATH "Opt in to a full-model GPU 0 replay with all Qwen4 shards")
+  if(AE_CUDA AND AE_CUBLAS)
+    add_executable(ae_dense_test tests/dense.cpp)
+    target_link_libraries(ae_dense_test PRIVATE ae_core)
+    add_test(NAME dense COMMAND ae_dense_test)
+    add_executable(ae_pagebench EXCLUDE_FROM_ALL tools/pagebench.cu)
+    target_link_libraries(ae_pagebench PRIVATE ae_core)
+    set_target_properties(ae_pagebench PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
+    add_executable(ae_opbench EXCLUDE_FROM_ALL tools/opbench.cpp)
+    target_link_libraries(ae_opbench PRIVATE ae_core)
+    if(AE_SERVER)
+      target_link_libraries(ae_opbench PRIVATE ae_server)
+      target_compile_definitions(ae_opbench PRIVATE AE_SERVER)
+    endif()
+    include(tools/bunny_local/build.cmake)
+    add_executable(ae_route_audit EXCLUDE_FROM_ALL tools/route_audit.cpp)
+    target_link_libraries(ae_route_audit PRIVATE ae_core)
+    add_executable(ae_prefill_eval EXCLUDE_FROM_ALL tests/prefill_eval.cpp)
+    target_link_libraries(ae_prefill_eval PRIVATE ae_core)
+    add_executable(ae_qwen_holdout EXCLUDE_FROM_ALL tests/qwen_holdout.cpp)
+    target_link_libraries(ae_qwen_holdout PRIVATE ae_core)
+    add_executable(ae_bunny_split EXCLUDE_FROM_ALL tools/bunny_split.cpp)
+    target_link_libraries(ae_bunny_split PRIVATE ae_core)
+    set(ae_qwen_benchmarks ae_opbench ae_route_audit ae_prefill_eval ae_bunny_split)
+    add_custom_target(ae_benchmarks DEPENDS ${ae_qwen_benchmarks} ae_flash_eval ae_qwen_holdout)
+    install(TARGETS ${ae_qwen_benchmarks}
+      RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}" COMPONENT Benchmarks EXCLUDE_FROM_ALL)
+    # Keep benchmark installs compatible with partial builds.
+    install(TARGETS ae_flash_eval ae_qwen_holdout
+      RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}" COMPONENT Benchmarks OPTIONAL EXCLUDE_FROM_ALL)
+  endif()
+  if(AE_CUDA AND AE_REPLAY_DIR)
+    add_executable(ae_replay_test tests/replay.cpp)
+    target_link_libraries(ae_replay_test PRIVATE ae_core)
+    add_test(NAME qwen4_replay COMMAND ae_replay_test "${AE_REPLAY_DIR}")
+    set_tests_properties(qwen4_replay PROPERTIES RUN_SERIAL ON)
+  endif()
+  set(AE_QWEN4_GGUF "" CACHE FILEPATH "Optional local first shard for real weight tests")
+  add_executable(ae_container_test tests/container.cpp)
+  target_link_libraries(ae_container_test PRIVATE ae_core)
+  add_test(NAME container COMMAND ae_container_test)
+  if(AE_QWEN4_GGUF)
+    add_executable(ae_cpu_experts_test tests/cpu_experts.cpp)
+    target_link_libraries(ae_cpu_experts_test PRIVATE ae_core)
+    add_test(NAME cpu_experts COMMAND ae_cpu_experts_test "${AE_QWEN4_GGUF}")
+    add_executable(ae_tokenizer_test tests/qwen_text.cpp)
+    target_link_libraries(ae_tokenizer_test PRIVATE ae_core)
+    add_test(NAME tokenizer COMMAND ae_tokenizer_test "${AE_QWEN4_GGUF}")
+    if(AE_CUDA)
+      add_executable(ae_mtp_test tests/mtp.cpp)
+      target_link_libraries(ae_mtp_test PRIVATE ae_core)
+      add_test(NAME mtp COMMAND ae_mtp_test "${AE_QWEN4_GGUF}")
+      foreach(name IN ITEMS matvec batch)
+        add_executable(ae_${name}_test tests/${name}.cu)
+        set_target_properties(ae_${name}_test PROPERTIES CUDA_STANDARD 20)
+        target_link_libraries(ae_${name}_test PRIVATE ae_core)
+        add_test(NAME ${name} COMMAND ae_${name}_test "${AE_QWEN4_GGUF}")
+      endforeach()
+    endif()
+  endif()
+endif()
+
+# Only the public, host-side surface goes into the SDK.
+set(ae_config_dir "${CMAKE_INSTALL_LIBDIR}/cmake/AntiEntropy")
+configure_package_config_file(cmake/AntiEntropyConfig.cmake.in
+  "${CMAKE_CURRENT_BINARY_DIR}/AntiEntropyConfig.cmake" INSTALL_DESTINATION "${ae_config_dir}")
+write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/AntiEntropyConfigVersion.cmake"
+  COMPATIBILITY ExactVersion)
+install(TARGETS ae RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+install(TARGETS ae_core EXPORT AntiEntropyTargets ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+install(EXPORT AntiEntropyTargets NAMESPACE AntiEntropy:: DESTINATION "${ae_config_dir}")
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/AntiEntropyConfig.cmake"
+  "${CMAKE_CURRENT_BINARY_DIR}/AntiEntropyConfigVersion.cmake" DESTINATION "${ae_config_dir}")
+install(FILES include/anti_entropy/engine.hpp DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/anti_entropy")
+foreach(header IN ITEMS
+    core/resources
+    codec/policy codec/kv codec/expert_demand codec/transfer_mode
+    model/container model/qwen_text model/vision_grid
+    planner/inspect planner/stage_profile
+    execution/ranked execution/sampling execution/draft_confidence execution/qwen execution/engine
+    flash/runtime flash/profile)
+  get_filename_component(category "${header}" DIRECTORY)
+  install(FILES "src/${header}.hpp" DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/anti_entropy/${category}")
+endforeach()
+install(FILES src/flash/grids.hpp DESTINATION "${CMAKE_INSTALL_DOCDIR}/third_party")
+install(FILES tests/flash_document.txt DESTINATION "${CMAKE_INSTALL_DOCDIR}/tests")
+install(FILES LICENSE README.md THIRD_PARTY_NOTICES.md DESTINATION "${CMAKE_INSTALL_DOCDIR}")
+install(FILES CONTRIBUTING.md DEVELOPMENT.md AGENTS.md DESTINATION "${CMAKE_INSTALL_DOCDIR}" OPTIONAL)
+install(DIRECTORY docs DESTINATION "${CMAKE_INSTALL_DOCDIR}" FILES_MATCHING
+  PATTERN "*.md" PATTERN "*.html" PATTERN "internal" EXCLUDE)
+install(DIRECTORY studio DESTINATION "${CMAKE_INSTALL_DOCDIR}" FILES_MATCHING PATTERN "*.html" PATTERN "*.css" PATTERN "*.js")
+install(DIRECTORY examples protocol DESTINATION "${CMAKE_INSTALL_DOCDIR}"
+  FILES_MATCHING PATTERN "*.json" PATTERN "*.md" PATTERN "*.cpp" PATTERN "CMakeLists.txt")
+install(DIRECTORY tools DESTINATION "${CMAKE_INSTALL_DOCDIR}"
+  FILES_MATCHING PATTERN "*.py" PATTERN "*.md" PATTERN "*.ps1"
+  PATTERN "__pycache__" EXCLUDE PATTERN "install.ps1" EXCLUDE PATTERN "start-studio.ps1" EXCLUDE)
+install(FILES tools/fixtures/preview-v1.json DESTINATION "${CMAKE_INSTALL_DOCDIR}/tools/fixtures")
