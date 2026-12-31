@@ -80,11 +80,17 @@ const nxGuide = (() => {
         const count = c.gpus.length, checked = report?.path === c.weights ? report : null;
         const valid = checked?.status === 'ok';
         const recommended = valid && report.model_id === nxOpt.QWEN && $('dp-recommend');
+        const measurement = nxDeploy.hardwareFor(s,c);
+        const firstMeasure = nxDeploy.needsMeasurement(s,c);
+        const budgetHint = measurement?.demo ? '这是模拟数据。选择推荐方案后，可以继续调整预算再预览。' :
+            measurement ? '已测量这组显卡。比较推荐方案，看看各自的显存和内存用量。' :
+            s.capabilities.calibrate ? '可先测量本机，让推荐参考显卡的实际速度。选好方案后还能调整预算。' :
+            '第一次使用建议先比较推荐方案。选择后可以修改预算再预览。';
         const chosen = selected?.key === nxDeploy.key(c) ? selected.name : '';
         const titles = ['从哪里加载模型？','让哪些显卡参与？','为你的任务分配资源','最后核对一次'];
         const hints = ['已有 GGUF 就选文件或整个分片目录。没有权重可以下载 Qwen4，建议预留 50 GiB 磁盘空间。',
             '先选空闲显存充足的卡。多卡时可调整顺序，第一张为主卡。拖动滑块给桌面和其他程序留些余量。',
-            recommended ? '第一次使用建议先比较三档。选择一档会填入参数，你仍可以修改预算再预览。' :
+            recommended ? budgetHint :
                 '先用日常 8K 跑通一条对话。处理长文可增大上下文，多人使用可增加并发，两者都会增加内存开销。',
             '计划显存是引擎预计使用的容量。确认后才会装载权重，装载完成即可发送消息。'];
         const stats = [valid && report.model_id ? nxOpt.name(report.model_id) : fmt.base(c.weights) || '待选择', count ? count + ' 张 · ' + total(c) : '未选择',
@@ -98,7 +104,7 @@ const nxGuide = (() => {
         const actions = [
             button('check', nx.busy() ? '正在处理…' : '检查权重并继续',true,nx.busy() || !c.weights),
             button('budget','配置预算',true,nx.busy() || !count),
-            html`${recommended ? button('compare','比较三档推荐',!chosen,nx.busy()) : ''}
+            html`${recommended ? button('compare',firstMeasure ? '测量并推荐' : count > 1 ? '比较推荐方案' : '比较三档推荐',!chosen,nx.busy()) : ''}
                 ${button('preview', '预览预算',!recommended || chosen,nx.busy() || !!problem)}`,
             button('start','启动服务',true,$('dp-start').disabled)
         ];
@@ -195,7 +201,7 @@ const nxGuide = (() => {
         if (Number(action)) return move(Number(action));
         if (action === 'check') return check();
         if (action === 'budget') return move(3);
-        if (action === 'compare') return $('dp-recommend').click();
+        if (action === 'compare') return nxDeploy.guideRecommendation();
         if (action === 'preview') return nxDeploy.quote();
         if (action === 'start') return nxDeploy.start();
         if (action === 'recent') return nxXray.detail(receipt.row);

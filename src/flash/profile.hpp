@@ -23,8 +23,8 @@ class ProfileFile {
 public:
     ProfileFile(const std::filesystem::path& path,const Model& model,const Host& host,
                 const Limits& limits,const qwen::Request& r):path_(path),matmul_(r.matmul) {
-        if (!matches(model) || limits.gpus.size()<2 || r.split)
-            throw std::invalid_argument("--flash-profile needs Flash Next and at least two GPUs without --split");
+        if (!matches(model) || limits.gpus.size()<2 || r.split || !r.stage_cuts.empty())
+            throw std::invalid_argument("--flash-profile needs Flash Next and at least two GPUs without --split or --stage-cut");
         std::ifstream input;
         if (std::filesystem::exists(path)) {
             input.open(path);

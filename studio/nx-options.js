@@ -81,8 +81,15 @@ const nxOpt = (() => {
         return helperOn(c) && mixed(c) ? cutIssue(c, devices) : '';
     }
     // A cut is the first layer on the next card.
-    const cutsValid = cuts => Array.isArray(cuts) && [2,3].includes(cuts.length) &&
+    const increasingCuts = (cuts, minimum) => Array.isArray(cuts) && cuts.length >= minimum && cuts.length <= 3 &&
         cuts.every((x, i) => Number.isInteger(x) && x >= 2 && x < 40 && (!i || x > cuts[i - 1]));
+    const cutsValid = cuts => increasingCuts(cuts, 2);
+    function clearStageCuts(c) {
+        const v = get(c);
+        delete v.stage_cuts;
+        if (Object.keys(v).every(k => ['model_id','mtp','lookup'].includes(k)) && (v.mtp ?? 'engine') === 'engine' && v.lookup == null)
+            c.inference = {};
+    }
     const cutLabel = cuts => cuts?.length ? cuts.join(' / ') : '自动';
     const sameCuts = (a, b) => cutLabel(a) === cutLabel(b);
     const plannedCuts = plan => plan?.prefill_helper?.following?.length ? [plan.prefill_helper.layers, ...plan.prefill_helper.following.map(x => x.end)] : null;
@@ -93,16 +100,17 @@ const nxOpt = (() => {
     const cpuSummary = (cores, budget, depth) => ['1','2'].includes(depth) ?
         `CPU 仅预填 · ${cores - 1} 个工作线程 · 分流预算 ${budget}` : `CPU 协助 · ${cores} 核 · 解码每层最多 ${budget} 个专家`;
     function summary(c) {
-        const v = get(c);
+        const v = get(c), mtp = v.mtp ?? 'engine';
         if (!v.model_id) return '';
         if (v.replica_lanes) return replicaLabel(v);
         if (v.model_id === FLASH) return [flashBoost(c) && 'Flash Boost', v.graph && '启用 Graph', v.checkpoint_mib && '断点上限 ' + num(v.checkpoint_mib) + ' MiB',
             v.turn_cache && '加速追问', v.draft_dir && (v.rt_chain === 'auto' ? 'RT 自动' : v.rt_chain ? 'RT 双步' : 'RT 单步'),
             v.ahead && '提前验证（实验）', v.duet && '申请双流交错'].filter(Boolean).join(' · ');
         return [mixed(c) && '高性能 · 混合预填', v.prefill_helper && '分段预填', v.window && num(v.window) + ' 行窗口', v.split && '副卡 ' + v.split + ' 层',
+            Array.isArray(v.stage_cuts) && '固定分层 · 切点 ' + cutLabel(v.stage_cuts),
             v.cuts && '切点 ' + cutLabel(v.cuts), v.wide_cache && '4,096 行大窗口 · 自动投影缓存',
-            v.cpu_experts && cpuSummary(c.cores, v.cpu_experts, v.mtp), v.batch_verify && '联合验证',
-            (v.mtp !== 'engine' || v.lookup != null) && `MTP ${depthNames[v.mtp] || v.mtp} · 原文查找 ${v.lookup ?? '跟随目标'}`].filter(Boolean).join(' · ');
+            v.cpu_experts && cpuSummary(c.cores, v.cpu_experts, mtp), v.batch_verify && '联合验证',
+            (mtp !== 'engine' || v.lookup != null) && `MTP ${depthNames[mtp] || mtp} · 原文查找 ${v.lookup ?? '跟随目标'}`].filter(Boolean).join(' · ');
     }
     function settings(c, value = {}) {
         if ('bonsai_mtp' in c && !('inference' in c)) return {bonsai_mtp:value.mtp || 'engine', bonsai_lookup:value.lookup ?? null};
@@ -113,7 +121,8 @@ const nxOpt = (() => {
         if (c.inference?.ahead && !value.graph) return {inference:value, codec_policy:'baseline'};
         return {inference:value};
     }
-    function draftSettings(c, value = {}) {
+    function draftSettings(c, value) {
+        if (value && c.inference?.stage_cuts) value = {model_id:QWEN, mtp:'engine', lookup:null, ...value, stage_cuts:c.inference.stage_cuts};
         if (RECIPES.includes(get(c).matmul)) value = {model_id:QWEN, mtp:'engine', lookup:null, ...value, matmul:get(c).matmul};
         if (helperOn(c)) value = {...get(c), mtp:'engine', lookup:null, ...value};
         return settings(c, value);
@@ -145,7 +154,7 @@ const nxOpt = (() => {
         if (fast) v.matmul = s.capabilities.performance_mode;
         else delete v.matmul;
         if (v.prefill_helper) return {inference:v, codec_policy:fast || volta(c, s.devices) ? 'phase' : 'baseline'};
-        return settings(c, v.matmul || v.wide_cache || v.batch_verify || v.mtp !== 'engine' || v.lookup != null ? v : {});
+        return settings(c, v.matmul || v.wide_cache || v.batch_verify || v.stage_cuts || v.mtp !== 'engine' || v.lookup != null ? v : {});
     }
     function performanceIssue(c, s, id) {
         if (c.inference?.replica_lanes) return '多副本固定使用日用严格档，暂停 Bunny 和长文分段预填。';
@@ -198,6 +207,12 @@ const nxOpt = (() => {
         if (v.replica_lanes && c.parallel !== replicaParallel(v.replica_lanes)) {
             c.inference = {};
             return '已切换并发路数，多副本已关闭。';
+        }
+        if (v.stage_cuts && devicesChanged) {
+            const cpu = v.cpu_experts;
+            delete v.cpu_experts;
+            clearStageCuts(c);
+            return '显卡或顺序已变，已清除固定分层' + (cpu ? '和 CPU 协助' : '') + '。请重新预览。';
         }
         if (v.cpu_experts && (layoutChanged || c.cores < 4 || (c.codec_policy === 'elastic' && c.context < 512))) {
             delete v.cpu_experts;
@@ -262,6 +277,14 @@ const nxOpt = (() => {
         if (!c.weights?.trim()) return caps.pick_weights ? '请选择本机 GGUF 文件或分片目录。' : '请粘贴模型完整路径，或用 --weights 指定权重。';
         if (!c.gpus.length) return '至少选择一张显卡，最多可选四张。';
         if (c.gpus.some(g => !s.devices.some(d => d.gpu === g.gpu))) return '已选显卡不可用，请重新探测并选择设备。';
+        if (c.inference && 'stage_cuts' in c.inference) {
+            const v = c.inference;
+            if (v.model_id !== QWEN || (id && id !== QWEN) || v.prefill_helper || v.split != null || v.window != null ||
+                v.cuts != null || v.replica_lanes || v.wide_cache || v.batch_verify || mixed(c))
+                return '固定分层适用于 Qwen4 日用档。请关闭分段预填、多副本和单卡专用设置。';
+            if (!increasingCuts(v.stage_cuts, 1) || v.stage_cuts.length + 1 !== c.gpus.length)
+                return '固定分层切点应为 2–39 的递增整数，数量比显卡少一。请重新选择方案。';
+        }
         if (c.kv_format === 'adaptive') {
             const issue = kvIssue(c, id, caps);
             if (issue) return issue;
@@ -324,6 +347,7 @@ const nxOpt = (() => {
             // The baseline quote also drops only CPU assistance.
             if (!cpu) mtp = c.inference.mtp ?? '0';
             result.inference = {model_id:QWEN, mtp, lookup:0};
+            if (c.inference?.stage_cuts) result.inference.stage_cuts = c.inference.stage_cuts;
             if (cpu) result.inference.cpu_experts = cpu;
         }
         return result;
@@ -807,6 +831,8 @@ const nxOpt = (() => {
         const loans = id === QWEN ? (plan.stages || []).reduce((x, st) => x + (st.kv_loan_slots || 0) + (st.decode_extra_slots || 0), 0) : 0;
         const backup = s.codec_baseline?.ssd_backing_bytes;
         const notes = [
+            c.inference?.stage_cuts && '固定分层 · 预填和生成顺序相同。' +
+                plan.stages.map(x => 'GPU ' + x.gpu + ' · ' + layerRange(x.begin, x.end)).join(' → '),
             plan.flash_fused_fp32 && '已启用实验计算，长文可能产生不同回答。选择分阶段驻留可恢复标准计算。',
             cpuDetails(plan),
             plan.mapped_expert_bytes && plan.kv_pool_tokens && plan.parallel === 2 && `双路共享 ${num(plan.kv_pool_tokens)} 个 KV 位置。空闲尾页最多再容纳 ${num(plan.stages[0].kv_loan_slots)} 个专家。两条长任务可同时出字，优先整组完成时间时建议选单路。`,
@@ -874,7 +900,7 @@ const nxOpt = (() => {
         const minimum = rt && measuredRoom(plan) && plan.flash_checkpoint_full_bytes > plan.flash_checkpoint_bytes ?
             toMiB(plan.host_weights + plan.state_and_work_bytes - plan.flash_checkpoint_bytes + plan.flash_checkpoint_full_bytes) : 0;
         const item = (p, k) => typeof k === 'function' ? k(p) : p[k];
-        return html`<div class="opt-block"><div class="row between"><span class="lab">${rt ? '图与断点' : mixed(s.config) ? '高性能预填' : value.wide_cache ? '大窗口' : '草稿与查找'} · 用量</span>
+        return html`<div class="opt-block"><div class="row between"><span class="lab">${rt ? '图与断点' : mixed(s.config) ? '高性能预填' : value.wide_cache ? '大窗口' : value.stage_cuts ? '固定分层' : '草稿与查找'} · 用量</span>
                 <button type="button" class="b sm ghost" data-opt="reset-inference" ${attr('disabled', nx.busy())}>${mixed(s.config) ? '返回日用并预览' : '跟随目标并预览'}</button></div>
             <table class="tbl"><thead><tr><th>核算项目</th>${previous ? html`<th class="r">上次预览</th>` : ''}<th class="r">当前</th></tr></thead>
                 <tbody>${costs.filter(([, k]) => fmt.finite(item(plan, k))).map(([label, k, f = mem]) => html`<tr><td class="t">${label}</td>
@@ -900,7 +926,7 @@ const nxOpt = (() => {
     }
 
     return {QWEN, FLASH, BONSAI, WINDOWS, REPLICAS, get, custom, priced, mixed, flashBoost, summary, cpuSummary, settings, draftSettings, kvIssue,
-        precision, performanceIssue, performanceHint, adapt, wideIssue, clearWide, problem, replicaParallel, replicaLabel, replicaIssue,
+        precision, performanceIssue, performanceHint, adapt, wideIssue, clearWide, clearStageCuts, problem, replicaParallel, replicaLabel, replicaIssue,
         helperOn, volta, needsPhase, constraint, cutIssue, pilot, bridge, helperOptions, cutLabel, cutsValid, sameCuts, cutDialog,
         title, available, policySettings, name, experimental, modelOf, status, storage, comparison, cost, duetFacts, timing,
         draftDialog, flashDialog, policyDialog, modelsDialog};

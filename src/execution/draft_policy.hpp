@@ -13,19 +13,31 @@ namespace ae::draft {
 // first guess to compare depths on equal footing, even when both are
 // rejected. A short cooldown avoids paying for an unproductive draft.
 class DraftDepth {
-    unsigned depth_=1, trials_=0, hits_=0, pairs_=0;
+    static constexpr unsigned window=16;
+    unsigned depth_=1, trials_=0, hits_=0, pair_trials_=0, pairs_=0;
 public:
     unsigned next() const { return depth_; }
     void observe(unsigned guesses,unsigned committed) {
-        if (guesses!=depth_) return;
+        // The cost gate can shorten a pair. Its first guess still has a
+        // verdict, but the omitted second guess is neither a hit nor a miss.
+        if (guesses!=depth_ && !(depth_==2 && guesses==1)) return;
         hits_+=committed>=2;
-        pairs_+=committed>=3;
-        if (++trials_<16) return;
-        if (!depth_) depth_=1;
-        else if (hits_<=4) depth_=0;
-        else if (depth_==1 && hits_>=12) depth_=2;
-        else if (depth_==2 && (hits_<10 || pairs_<5)) depth_=1;
-        trials_=hits_=pairs_=0;
+        if (guesses==2) {
+            ++pair_trials_;
+            pairs_+=committed>=3;
+        }
+        if (++trials_==window) {
+            if (!depth_) depth_=1;
+            else if (hits_<=4) depth_=0;
+            else if (depth_==1 && hits_>=12) depth_=2;
+            else if (depth_==2 && hits_<10) depth_=1;
+            trials_=hits_=0;
+        }
+        if (depth_==2 && pair_trials_==window && pairs_<5) {
+            depth_=1;
+            trials_=hits_=0;
+        }
+        if (depth_!=2 || pair_trials_==window) pair_trials_=pairs_=0;
     }
 };
 

@@ -2,6 +2,7 @@
 #include "server/server.hpp"
 #include "server/usage.hpp"
 #include "../apps/bunny_recipe.hpp"
+#include "execution/draft_policy.hpp"
 #include "execution/lanes.hpp"
 #include "execution/prefix_flights.hpp"
 #include "execution/project_draft.hpp"
@@ -273,6 +274,20 @@ void draft_cost() {
     for (unsigned i=0;i<8;++i) check(slow.extend(1,prefix)==(i==7), "draft probe cadence");
     prefix.bands[0]=9;
     check(slow.extend(1,prefix) && slow.widths[1].skipped==7, "unseen confidence bucket blocked");
+
+    ae::draft::DraftDepth depth;
+    for (unsigned i=0;i<16;++i) depth.observe(1,2);
+    check(depth.next()==2, "strong first guesses did not enable pairs");
+    prefix.bands[0]=7;
+    auto shortened=[&](unsigned kept) {
+        for (unsigned i=0;i<16;++i) depth.observe(slow.extend(1,prefix)?2:1,kept);
+    };
+    shortened(2);
+    check(depth.next()==2, "vetoed second guesses counted as misses");
+    shortened(1);
+    check(depth.next()==0, "vetoes hid failed first guesses");
+    for (unsigned i=0;i<16;++i) depth.observe(0,1);
+    check(depth.next()==1, "drafting did not resume after cooldown");
 }
 
 void bunny_recipes() {

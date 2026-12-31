@@ -35,7 +35,7 @@ def portable(entry):
     config = native.normalize(entry["config"])
     if config["inference"].get("replica_lanes"):
         config["inference"] = {}
-    local = RT_OPTIONS | {"cpu_experts"}
+    local = RT_OPTIONS | {"cpu_experts", "stage_cuts"}
     config["inference"] = {k: v for k, v in config["inference"].items() if k not in local}
     intent = {k: config[k] for k in FIELDS}
     return dict(format=FORMAT, model_id=entry["model_id"], vram_mib=[g["vram_mib"] for g in config["gpus"]],
@@ -209,6 +209,7 @@ class Presets:
                 notes.append("显卡编号已变化，已按 PCI 地址和型号恢复原顺序。")
             config["gpus"] = grants
         if not config["gpus"]:
+            native.reset_stage_cuts(config, notes)
             native.reset_kv(config, notes)
         draft = config["inference"].get("draft_dir")
         if draft and (not config["gpus"] or not Path(draft).is_dir()):

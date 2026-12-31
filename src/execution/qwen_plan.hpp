@@ -313,24 +313,45 @@ inline void add_helpers(ExecutionPlan& result,const Model& model,const WeightInd
     }
 }
 
+inline constexpr unsigned max_stages=4;
+using StageCuts=std::array<int,max_stages+1>;
+
+// A helper owns a separate prefill route. Its primary keeps all 40 layers.
+// Ordinary explicit stages always follow the grant order, including on two GPUs.
+inline std::optional<StageCuts> fixed_stages(const Request& req,size_t count) {
+    auto valid=[count](const auto& cuts) {
+        return count>=2 && count<=max_stages && cuts.size()+1==count && cuts.front()>=2 && cuts.back()<blocks &&
+               std::adjacent_find(cuts.begin(),cuts.end(),std::greater_equal<>{})==cuts.end();
+    };
+    if (req.split && (count!=2 || req.split<2 || req.split>=blocks))
+        throw std::runtime_error("--split 2..39 requires two GPUs");
+    if (!req.prefill_cuts.empty() && (!req.prefill_helper || req.split || !valid(req.prefill_cuts)))
+        throw std::invalid_argument("provide one increasing --prefill-cut 2..39 per helper instead of --split");
+    if (!req.stage_cuts.empty()) {
+        if (req.prefill_helper || req.split || req.stream_owner)
+            throw std::invalid_argument("--stage-cut conflicts with --prefill-helper, --split and --stream-owner");
+        if (!valid(req.stage_cuts))
+            throw std::invalid_argument("provide one increasing --stage-cut 2..39 per GPU except the last");
+        StageCuts cuts{};
+        std::copy(req.stage_cuts.begin(),req.stage_cuts.end(),cuts.begin()+1);
+        cuts[count]=blocks;
+        return cuts;
+    }
+    if (count==1 || req.prefill_helper) return StageCuts{0,blocks};
+    if (req.split) return StageCuts{0,int(req.split),blocks};
+    return {};
+}
+
 inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limits,const Request& req) {
     const auto count=limits.gpus.size();
 #ifndef AE_CUBLAS
     if (req.sgemm) throw std::runtime_error("SGEMM needs -DAE_CUBLAS=ON");
 #endif
-    constexpr int max_stages=4;
     if (req.matmul!=MatmulMode::strict && !req.sgemm)
         throw std::invalid_argument("experimental matrix modes require --sgemm");
     if (count<1 || count>max_stages || host.devices.size()!=count || limits.caps.size()!=count)
         throw std::runtime_error("select one to four available GPUs");
-    if (req.split && (count!=2 || req.split<2 || req.split>=blocks))
-        throw std::runtime_error("--split 2..39 requires two GPUs");
-    if (!req.prefill_cuts.empty()) {
-        const auto& cuts=req.prefill_cuts;
-        if (!req.prefill_helper || req.split || cuts.size()!=count-1 || cuts.front()<2 || cuts.back()>=blocks ||
-            std::adjacent_find(cuts.begin(),cuts.end(),std::greater_equal<>{})!=cuts.end())
-            throw std::invalid_argument("provide one increasing --prefill-cut 2..39 per helper instead of --split");
-    }
+    const auto fixed=fixed_stages(req,count);
     if (req.residency==Residency::prefix && count>1)
         throw std::runtime_error("prefix streaming is the single-GPU reference");
     if (req.adaptive_mtp && req.mtp!=2) throw std::runtime_error("adaptive MTP needs a two-draft budget");
@@ -389,7 +410,6 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
     // claims, and never changes the user's capacity or precision contract.
     const bool stripe=depth==2 && req.batch_verify && req.adaptive_mtp &&
                       req.parallel>=duplex_min && req.window>=12 && req.dispatch!=Dispatch::eager;
-    using Cuts=std::array<int,max_stages+1>;
     const auto schedule=prefill_schedule(req.matmul);
     const bool mixed=req.prefill_helper && req.window>=1024 &&
                      schedule.half_start>0 && schedule.half_start<blocks;
@@ -417,7 +437,7 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
         throw std::runtime_error("inter-device bridge exceeds host or pinned budget");
     const WeightIndex index(m,req.context>cuda::qsa_dense_limit);
     const auto table=m.find("per_layer_token_embd.weight").bytes;
-    auto candidate=[&](Cuts cuts,bool reverse) {
+    auto candidate=[&](StageCuts cuts,bool reverse) {
         ExecutionPlan result;
         // A cheaper pipeline can start on the smaller GPU. Keep the FP32
         // reduction contract tied to the user's first GPU across those cuts.
@@ -705,7 +725,7 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
         }
         return std::pair{penalty+peak+0.5*total,std::move(result)};
     };
-    if (depth==1 || req.split) return candidate({0,depth==1?blocks:int(req.split),blocks},false).second;
+    if (fixed) return candidate(*fixed,false).second;
     // Default to fill/drain plus two waves. The phase policy can target
     // latency or steady state. Dual GPU plans may reverse the link.
     // With three or more stages the selected order is part of the contract.
@@ -741,7 +761,7 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
         for (bool reverse:{false,true}) select(reverse,0);
     }
     if (!best_chain.ends.empty()) {
-        Cuts cuts{};
+        StageCuts cuts{};
         std::copy(best_chain.ends.begin(),best_chain.ends.end(),cuts.begin()+1);
         return candidate(cuts,swap).second;
     }

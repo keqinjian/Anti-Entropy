@@ -103,6 +103,7 @@ void run_option(qwen::Request& r,const std::string& key,const std::string& v) {
     }
     else if (key=="--window") r.window=number(v);
     else if (key=="--split") r.split=number(v);
+    else if (key=="--stage-cut") r.stage_cuts.push_back(number(v));
     else if (key=="--stream-owner") r.stream_owner=number(v);
     else if (key=="--prefill-cut") r.prefill_cuts.push_back(number(v));
     else if (key=="--cpu-experts") r.cpu_experts=number(v);
@@ -653,7 +654,7 @@ int run(const std::vector<std::string>& args) {
         std::cout << "ae devices [--gpu N ...] (with explicit devices: probe available memory)\n"
 #ifdef AE_SERVER
                      "ae control status|requests|stats|totals|cancel ID|drain|resume|unload|load|reload [--port 8080] [--wait 30]\n"
-                     "ae serve DIR (--gpu ID [--gpu ID ...] | --cpu) [--prefill-helper [--prefill-cut N ...] | --flash-profile FILE] [--plan] [--port 8080] [--parallel 1..8] [--kv-pool-tokens N] [--batch-decode|--no-batch-decode] [--batch-verify] [--prefill-slice 64] [--model ALIAS] [--no-prefix-cache|--no-prefix-share] (requires AE_API_KEY)\n"
+                     "ae serve DIR (--gpu ID [--gpu ID ...] | --cpu) [--stage-cut N ... | --prefill-helper [--prefill-cut N ...] | --flash-profile FILE] [--plan] [--port 8080] [--parallel 1..8] [--kv-pool-tokens N] [--batch-decode|--no-batch-decode] [--batch-verify] [--prefill-slice 64] [--model ALIAS] [--no-prefix-cache|--no-prefix-share] (requires AE_API_KEY)\n"
                      "  [--bunny-state DIR | --bunny-trial default|compact|wide|wide-cache|no-draft|primary|primary-cache|prefill-helper|codec-residency|codec-representation|codec-joint] (1-2 GPUs, Qwen4, strict)\n"
                      "  [--bunny-trial v2[:key=value,...]] (bunny-service-v2: --plan lists actions; Qwen4 strict/boost, Flash Next strict or SM89 + SM89/SM70 RT boost, Bonsai strict)\n"
                      "  In Bunny v2, --kv-format fit|fit-i8|prefix8|adaptive permits the matching kv action. Omit kv for the f32 control.\n"
@@ -670,7 +671,8 @@ int run(const std::vector<std::string>& args) {
                      "  [--flash-turn-cache] (Flash, opt-in final tile split for chat, requires --graph and checkpoints)\n"
                      "  [--flash-checkpoint-mib N] (Flash Next CUDA, requires prefix cache, one paused prefix within --ram-mib, default 0)\n"
 #endif
-                     "ae run DIR --gpu ID [--gpu ID ...] [--flash-checkpoint-mib N] [--split N] [--prefill-helper [--prefill-cut N ...]] [--serial-attention] [--serial-experts] [--sgemm|--no-sgemm] [--projection-cache-mib auto|N] [--plan | --prompt TEXT | --prompt-file FILE | --tokens 123,456] [--plain]\n"
+                     "ae run DIR --gpu ID [--gpu ID ...] [--flash-checkpoint-mib N] [--split N | --stage-cut N ...] [--prefill-helper [--prefill-cut N ...]] [--serial-attention] [--serial-experts] [--sgemm|--no-sgemm] [--projection-cache-mib auto|N] [--plan | --prompt TEXT | --prompt-file FILE | --tokens 123,456] [--plain]\n"
+                     "  Qwen4 run/serve: repeat --stage-cut 2..39 in increasing order, once per GPU except the last (2..4 GPUs in --gpu order, no prefill helpers).\n"
                      "  [--goal balanced|decode|prefill|ttft|throughput]\n"
                      "  [--matmul strict|boost] (default strict. Qwen4: guarded or staged. Flash Next: flash-iq. See ae --help-matmul)\n"
                      "  [--kv-format f32|f16|i8|prefix8|fit|fit-i8|adaptive] (default f32; alternatives allow lossy KV; fit targets expert residency)\n"

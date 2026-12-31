@@ -24,14 +24,16 @@ const nxDeploy = (() => {
     const savedBoost = s => clean(s) && s.task?.action === 'load_config' && s.task.status === 'done' ? s.task.result?.saved_boost : null;
 
     function edit(change, {adapt = true} = {}) {
-        const s = nx.state;
-        if (!draft) draft = structuredClone(s.config);
+        // A recommendation can already have changed the card order before its first quote.
+        const s = nx.state, before = base(s);
+        draft = structuredClone(before);
         change(draft);
         if (adapt) {
             const policy = draft.codec_policy;
-            note = nxOpt.adapt(draft, s.config, s) || note;
+            note = nxOpt.adapt(draft, before, s) || note;
             if (policy !== draft.codec_policy) policyReset = draft.codec_policy === 'baseline';
-            if (nxOpt.helperOn(s.config) && nxOpt.mixed(s.config) && !nxOpt.mixed(draft)) note ||= '分段设置已变，计算档已恢复日用。';
+            if (nxOpt.helperOn(before) && nxOpt.mixed(before) && !nxOpt.mixed(draft)) note ||= '分段设置已变，计算档已恢复日用。';
+            if (before.weights === draft.weights && before.inference?.stage_cuts && !draft.inference?.stage_cuts) review = '';
         }
         lastError = '';
         prior = null;
@@ -66,6 +68,7 @@ const nxDeploy = (() => {
             c.inference = mtp === 'engine' && lookup == null ? {} : plain;
             return;
         }
+        if (c.inference?.stage_cuts) note = '已启用长文分段预填，固定分层已关闭。';
         const field = root.querySelector('#dp-helper-split'), math = c.inference?.matmul;
         const split = c.gpus.length === 2 && field?.value ? field.valueAsNumber : null;
         c.inference = {...plain, prefill_helper:true, window:Number(root.querySelector('#dp-helper-window')?.value) || null, split};
@@ -98,6 +101,7 @@ const nxDeploy = (() => {
                     <p class="note" style="margin:-6px 0 4px">勾选参与的显卡，第一张为主卡。上限按 MiB 计，竖线为探测时扣除预留后的可用量。</p>
                     <div id="dp-devices"></div>
                 </section>
+                <section class="hw-readout" id="dp-hardware" aria-label="本机测速" hidden></section>
                 <section class="p" id="dp-budget">
                     <div class="ph"><span class="pi">03</span><h2>容量上限</h2><span class="en">CAPACITY</span>
                         <div class="tools"><span class="lab" id="dp-host"></span></div></div>
@@ -107,6 +111,7 @@ const nxDeploy = (() => {
                         <button type="button" data-cap="8192" title="将已选显卡的上限各自收紧到 8 GiB 以内">每卡 ≤ 8 GiB</button>
                     </div>
                     <div class="fields">${['cores','ram_mib','context','parallel'].map(field)}</div>
+                    <div id="dp-stages"></div>
                     <details class="fold" id="dp-adv" style="margin-top:8px"><summary id="dp-adv-label">输出、共享 KV 池、内存预留、历史精度与端口</summary>
                         <div class="fields">${['max_tokens','kv_pool_tokens','pinned_mib','reserve_mib','port'].map(field)}
                             <label class="f" id="dp-kv-wrap"><span>历史精度</span><select id="dp-kv"></select></label></div>
@@ -182,6 +187,7 @@ const nxDeploy = (() => {
             });
             if (b.id === 'dp-download') nxDownload.open();
             if (b.id === 'dp-recommend') recommend();
+            if (b.id === 'dp-calibrate') calibrate();
             if (b.id === 'dp-probe') nx.act('refresh');
             if (b.id === 'dp-library') library();
             if (b.id === 'dp-quote') quote();
@@ -220,6 +226,10 @@ const nxDeploy = (() => {
             cuts:() => nxOpt.cutDialog(s, c, s.prefill_advice, canPlan(s, c), cuts),
             'cut-suggest':() => cuts(s.prefill_advice?.candidates[0]?.cuts),
             'cut-auto':() => cuts(null),
+            'stage-auto':() => edit(d => {
+                nxOpt.clearStageCuts(d);
+                note = '已改回自动分层，请重新预览。';
+            }),
             daily:() => compute(false),
             fast:() => compute(true),
             'restore-policy':() => quote(nxOpt.policySettings(c, devices)),
@@ -270,19 +280,108 @@ const nxDeploy = (() => {
         }
         return true;
     }
+    // The setup guide and the full form share the same selection, including card order.
+    const measured = (hw, c) => hw?.source === 'local' && c.gpus.length > 0 &&
+        hw.gpus?.length === c.gpus.length && c.gpus.every((g,i) => hw.gpus[i] === g.gpu);
+    // Session history is for display only. The server checks the cache for each recommendation.
+    const history = new Map();
+    let inventory;
+    function remember(hw) {
+        if (hw?.source === 'local') history.set(hw.gpus.join(','),hw);
+    }
+    function observe(s) {
+        const id = s && JSON.stringify([s.capabilities.engine,s.host.cuda,s.host.driver,s.devices.map(d => [d.gpu,d.pci,d.name,d.sm,d.uuid])]);
+        if (id !== inventory) { inventory = id; history.clear(); }
+        remember(s?.hardware);
+    }
+    function hardwareFor(s, c) {
+        return measured(s.hardware,c) ? s.hardware : history.get(c.gpus.map(g => g.gpu).join(','));
+    }
+    const gpuOrder = ids => 'GPU ' + ids.join(' → ');
+    function calibrationIssue(s, c) {
+        if (!s.capabilities.calibrate) return '当前引擎不支持测量。';
+        if (active(s)) return '请先卸载模型或停止服务。';
+        if (!c.gpus.length) return '先选择要测量的显卡。';
+        if (c.gpus.some(g => !s.devices.some(d => d.gpu === g.gpu))) return '有显卡不可用，请重新选择。';
+        if (!(c.cores >= 2)) return '请在容量上限中分配至少 2 个 CPU 物理核。';
+        return '';
+    }
+    function needsMeasurement(s,c) {
+        return !hardwareFor(s,c) && !calibrationIssue(s,c) &&
+            !(s.task?.action === 'calibrate' && s.task.status === 'error');
+    }
+    function guideRecommendation() {
+        const s = nx.state, c = base(s);
+        if (!needsMeasurement(s,c)) return recommend();
+        if (!validForm()) return;
+        const before = key(c);
+        calibrate(() => {
+            if (nx.view !== 'deploy' || before !== key(base(nx.state))) return;
+            recommend();
+        });
+    }
+    function calibrate(next) {
+        const s = nx.state;
+        if (!s || nx.busy()) return;
+        const c = base(s), issue = calibrationIssue(s, c);
+        if (issue) return nx.notice(issue);
+        return nx.act('calibrate', {config:structuredClone(c)}, task => {
+            if (task.status === 'done') {
+                remember(task.result);
+                next?.();
+            }
+        });
+    }
+    function readings(hw) {
+        const metric = (name,value,unit = 'GB/s') => html`<div class="hw-metric"><span>${name}</span>
+            <b>${fmt.finite(value) ? html`${fmt.dec(value,1)} <small>${unit}</small>` : '—'}</b></div>`;
+        return html`<details class="fold hw-details"><summary>${hw.demo ? '查看模拟数据' : '查看每张卡的数据'}${fmt.finite(hw.elapsed_ms) ? ' · 耗时 ' + fmt.sec(hw.elapsed_ms) + ' 秒' : ''}</summary>
+            ${hw.rows.map(r => html`<div class="hw-result">
+                <b>GPU ${r.gpu}</b>${metric('显存读取',r.device_gbps)}${metric('FP32 计算',r.fp32_tflops,'TFLOPS')}
+                ${metric('内存传到显卡',r.copy_gbps)}${metric('显卡直读内存',r.mapped_gbps)}</div>`)}
+        </details>`;
+    }
+    function hardwarePanel(s, c) {
+        const task = s.task?.action === 'calibrate' ? s.task : null;
+        const hw = hardwareFor(s,c), running = task?.status === 'running';
+        const issue = calibrationIssue(s,c), order = c.gpus.map(g => g.gpu);
+        const title = hw?.demo ? '模拟测量' : !hw ? '显卡测速' : hw === s.hardware ? '本机实测' : '本次会话实测';
+        const hint = running ? task.events?.at(-1)?.message || task.message || '正在测量显卡的计算和传输速度…' :
+            issue || (window.nxDemo?.active ? '演示模式使用模拟数据，不会调用本机显卡。' :
+                hw ? '比较推荐方案时会核对这些数据和本次预算。' :
+                s.hardware?.source === 'local' ? `上次测量的是 ${gpuOrder(s.hardware.gpus)}，与所选显卡或顺序不符。可重新测量，或比较方案时查找已有记录。` :
+                '短暂使用所选显卡，测量计算和传输速度，供推荐时参考。无需加载模型。');
+        return html`<div class="hw-head">
+            <div class="hw-info" role="status"><div class="row">
+                <b>${running ? '测量中' : title}</b>
+                ${order.length ? html`<span class="lab">${gpuOrder(order)}</span>` : ''}</div>
+                <div class="small muted" id="dp-hw-hint">${hint}</div></div>
+            <button type="button" class="b" id="dp-calibrate" aria-describedby="dp-hw-hint" ${attr('disabled', !!issue || nx.busy())}>
+                ${running ? html`<i class="spin"></i>` : ic('runtime')}${running ? '正在测量' : hw ? '重新测量' : '测量本机'}</button>
+        </div>${hw && !running ? readings(hw) : ''}`;
+    }
+    // Tuning can request a full baseline before the deployment form is mounted.
+    function preview(config) {
+        const s = nx.state;
+        if (!s || nx.busy() || !clean(s)) return;
+        draft = prior = null;
+        return nx.act('plan', {config:structuredClone(config)});
+    }
     function offerCard({kind,title,reason,ok,config:c,plan,error}) {
         const heading = html`<div class="ph"><span class="pi">${kind.toUpperCase()}</span><h2>${title}</h2></div>`;
         if (!ok) return html`<section class="p">${heading}<span class="tag" data-tone="warn">未通过</span>
             <p class="note">${error?.message || reason}</p></section>`;
         const grants = c.gpus.map(g => fmt.mibGiB(g.vram_mib)).join(' + ');
-        return html`<section class="p" style="display:flex;flex-direction:column">${heading}
+        return html`<section class="p" data-kind="${kind}">${heading}
             <dl class="kv">
+                ${c.gpus.length > 1 ? html`<dt>显卡顺序</dt><dd>${gpuOrder(c.gpus.map(g => g.gpu))}</dd>` : ''}
                 <dt>显存上限</dt><dd>${grants} GiB</dd>
                 <dt>计划显存</dt><dd>${fmt.mem(plan.vram_bytes)}</dd>
                 <dt>CPU</dt><dd>${c.cores} 核</dd>
                 <dt>内存上限</dt><dd>${fmt.mibGiB(c.ram_mib)} GiB</dd>
                 <dt>其中锁页</dt><dd>${fmt.mem(c.pinned_mib * 2**20)}</dd>
                 <dt>上下文</dt><dd>${fmt.tokens(c.context)}</dd>
+                ${c.inference?.stage_cuts ? html`<dt>分层切点</dt><dd>${c.inference.stage_cuts.join(' / ')}</dd>` : ''}
             </dl>
             <p class="note" style="flex:1;margin-bottom:14px">${reason}</p>
             <button type="button" class="b ${kind === 'balanced' ? 'pri' : ''}" data-offer="${kind}">填入${title} ${ic('arrow')}</button>
@@ -296,10 +395,14 @@ const nxDeploy = (() => {
         nx.act('recommend', {config}, task => {
             if (task.status !== 'done' || nx.view !== 'deploy') return;
             if (!unchanged()) return retry();
-            const rows = task.result.recommendations;
-            const dialog = nx.modal({title:'Qwen4 · 三档推荐', sec:'PRTS', wide:true, body:html`
-                <div class="fields" style="grid-template-columns:repeat(auto-fit,minmax(min(100%,218px),1fr))">${rows.map(offerCard)}</div>
-                <p class="note">三档均按单路、严格计算和 FP32 历史核算。填入会替换表单里的高级设置，重新预览后才能启动。</p>`,
+            const {recommendations:rows, hardware:hw} = task.result;
+            remember(hw);
+            const dialog = nx.modal({title:rows.length === 3 ? 'Qwen4 · 三档推荐' : 'Qwen4 · 部署推荐', sec:'PRTS', wide:true, body:html`
+                ${hw ? html`<div class="hw-readout">${measured(hw,config) ? html`
+                    <div class="row"><b>${hw.demo ? '模拟数据' : '参考本机实测'}</b><span class="lab">${gpuOrder(hw.gpus)}</span></div>
+                    ${readings(hw)}` : '按所选显卡和资源上限核算，本次未使用匹配的本机测量数据。'}</div>` : ''}
+                <div class="dp-offer-grid">${rows.map(offerCard)}</div>
+                <p class="note">各方案按单路、严格计算和 FP32 历史核算。填入会替换表单里的高级设置，重新预览后才能启动。</p>`,
                 actions:[{label:'保留原设置'}]});
             $('nx-modal-body').onclick = event => {
                 const kind = event.target.closest('[data-offer]')?.dataset.offer;
@@ -310,6 +413,8 @@ const nxDeploy = (() => {
                 draft = structuredClone(row.config);
                 review = `已填入「${row.title}」，请预览预算。`;
                 lastError = note = '';
+                policyReset = kvReset = false;
+                prior = null;
                 render(nx.state);
                 if (!nxGuide.adopted(row.title, config.weights)) $('dp-quote').focus();
             };
@@ -593,6 +698,7 @@ const nxDeploy = (() => {
             const approved = !helperOn && s.plan?.prefill_helper && s.bunny?.trial;
             const hint = helperOn ? '主卡需常驻 40 层。' + (volta ? 'SM 70 副卡需分阶段驻留，高性能限前 20 层。' : '') +
                     (staging ? '跨卡中转用 ' + fmt.mem(staging) + ' 锁页。' : '每次跨卡交接用两块锁页中转区。') + (n > 2 ? '交换顺序后重新分段。' : '手选期间暂停 Bunny。') :
+                v.stage_cuts ? '长文分段预填与固定分层不能同时使用。勾选后会关闭固定分层。' :
                 volta ? '含 SM 70 副卡。勾选后使用分阶段驻留，窗口固定为 4,096 行。' :
                 approved ? 'Bunny 已启用辅助预填。勾选后改用手动设置。' : '副卡分担首次长文，生成留在主卡。上下移动显卡可交换顺序。';
             const tight = helperOn && !required && staging && staging >= c.pinned_mib * 2**20;
@@ -760,7 +866,7 @@ const nxDeploy = (() => {
         write('dp-offers', caps.recommend && (!id || id === nxOpt.QWEN) ? html`
             <div class="row between" style="margin-top:14px">
                 <button type="button" class="b sm" id="dp-recommend" ${attr('disabled', busy || !c.weights || !c.gpus.length)}>
-                    ${ic('deploy')} 比较三档推荐</button>
+                    ${ic('deploy')} ${c.gpus.length > 1 ? '比较推荐方案' : '比较三档推荐'}</button>
                 <span class="small muted">${!c.weights ? '请先选择 Qwen4 权重' : !c.gpus.length ? '请先选择显卡' : '均衡 · 速度优先 · 节省资源'}</span>
             </div>` : '');
         write(root.querySelector('#dp-goal'), replicas ? html`<button type="button" aria-pressed="true" disabled>多副本 · 手动</button>` :
@@ -769,6 +875,13 @@ const nxDeploy = (() => {
             v.wide_cache && v.batch_verify && c.parallel > 1 ? (c.goal === 'decode' ? '优先让正在写的请求连续生成，后到请求可能等待更久' :
                 '合并后到的请求，减少整体等待。想让首路更早写完，可选「连续生成」') : L.goalHelp[c.goal] || '');
         write(root.querySelector('#dp-devices'), devices(s, c));
+        $('dp-hardware').hidden = !caps.calibrate;
+        if (caps.calibrate) write('dp-hardware', hardwarePanel(s,c));
+        write('dp-stages', v.stage_cuts ? html`<div class="keep-note"><div>
+            <b>${nxOpt.summary(c)}</b>
+            <div class="row" style="margin-top:8px"><span>${gpuOrder(c.gpus.map(g => g.gpu))}</span>
+                <button type="button" class="b sm" data-opt="stage-auto" ${attr('disabled', busy)}>恢复自动分层</button>
+            </div></div></div>` : '');
         write(root.querySelector('#dp-host'), `${s.host.physical_cores ?? '—'} 核 · 可用 ${fmt.gib(s.host.available_bytes)} GiB`);
         const kvs = caps.kv_formats || ['f32'], kvReason = nxOpt.kvIssue(c, id, caps), adaptive = c.kv_format === 'adaptive';
         root.querySelector('#dp-kv-wrap').hidden = kvs.length < 2 && !adaptive;
@@ -804,7 +917,9 @@ const nxDeploy = (() => {
         if (nx.view === 'deploy') nxGuide.render(s);
     }
 
-    return {mount, render, picked, quote, start, current, launchable, clean, key, base, commands:s => !s ? [] : [
+    return {mount, render, observe, picked, quote, preview, calibrate, calibrationIssue, measured, readings, hardwareFor,
+        needsMeasurement, guideRecommendation,
+        start, current, launchable, clean, key, base, commands:s => !s ? [] : [
         {label:'预览预算', hint:'PLAN', keys:'plan preview budget', run:() => { location.hash = 'deploy'; setTimeout(quote); }, off:nx.busy()},
         {label:'启动服务', hint:'START', keys:'start launch', run:start, off:!launchable(s) || nx.busy()},
         {label:'打开配置库', hint:'LIBRARY', keys:'library preset config import export 导入 导出', run:() => { location.hash = 'deploy'; setTimeout(library); }},

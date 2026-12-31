@@ -12,8 +12,9 @@ else:
 
 
 LEGACY = "bunny-prior-v1"
-PREVIOUS = "bunny-prior-v2"
-FORMAT = "bunny-prior-v3"
+SECOND = "bunny-prior-v2"
+PREVIOUS = "bunny-prior-v3"
+FORMAT = "bunny-prior-v4"
 MAX_BYTES = 256 << 10
 FAMILIES = {"qwen4-35b-a3b": "qwen4", "qwen3.8-flash-next-q8g": "flash",
             "ternary-bonsai-2-2b": "bonsai2", "ternary-bonsai-2.5-27b": "bonsai27"}
@@ -29,8 +30,11 @@ V2 = dict(V1, draft=("native", "external"), first=("primary", "helper"),
           follow_panels=V1["panels"], **dict.fromkeys(BANDS, ("low", "mid", "high", "unknown")))
 COUNTS = ("win", "tie", "loss")
 EFFECTS = {k + "_effect": (*COUNTS, "unknown") for k in V1["goal"]}
-FIELDS = dict(V2, deep_share=V2["acceptance"], **EFFECTS)
-SCHEMAS = {LEGACY: V1, PREVIOUS: V2, FORMAT: FIELDS}
+V3 = dict(V2, deep_share=V2["acceptance"], **EFFECTS)
+FIELDS = dict(V3, baseline_mtp=("off", "one", "fixed", "adaptive", "cost", "unknown"),
+              headroom=V2["acceptance"], projection=("less", "same", "low", "mid", "high", "unknown"),
+              pressure_after=V1["pressure"])
+SCHEMAS = {LEGACY: V1, SECOND: V2, PREVIOUS: V3, FORMAT: FIELDS}
 # This export vocabulary describes observations, not the engine's capability menu.
 AXES = dict(window=("narrower", "wider"), slice=("smaller", "larger"), lookup=("less", "more"),
             split=("earlier", "later"), cache=("off", "auto"), sgemm=("off", "on"),
@@ -52,12 +56,29 @@ def _band(n, d, low=1/3, high=2/3):
     return "low" if n < low*d else "mid" if n < high*d else "high"
 
 
-def _measurements(report, anchor):
+def _transfer_rates(plan, devices):
+    # Cold bytes are capacity, not traffic. Use their fractions to weight
+    # the calibrated time per byte on each link, including helper-first plans.
+    cold = [(s["gpu"], s["cold_bytes"]) for s in plan.get("stages", ()) if s.get("cold_bytes")]
+    if not cold:
+        cold = [(0, 1)]
+    total = sum(size for _, size in cold)
+
+    def rate(key):
+        if any(i >= len(devices) or not devices[i].get(key) for i, _ in cold):
+            return 0
+        return total / sum(size / devices[i][key] for i, size in cold)
+
+    return rate("device_gbps"), rate("copy_gbps"), rate("mapped_gbps")
+
+
+def _measurements(report, anchor, version):
     # Ratios survive changes of units and avoid exporting raw timings or rates.
     devices = report.get("calibration", ())
     gpu = devices[0] if devices else {}
     helper = devices[1] if len(devices) == 2 else {}
-    memory, compute, copy = (gpu.get(k, 0) for k in ("device_gbps", "fp32_tflops", "copy_gbps"))
+    memory, compute = gpu.get("device_gbps", 0), gpu.get("fp32_tflops", 0)
+    bus_memory, copy, mapped = memory, gpu.get("copy_gbps", 0), gpu.get("mapped_gbps")
     turns = anchor.get("turns") or (anchor.get("session") or anchor.get("workflow", {})).get("steps", {}).values()
     prompt = sum(t.get("prompt_ms", 0) for t in turns)
     decode = sum(t.get("decode_ms", 0) for t in turns)
@@ -65,16 +86,28 @@ def _measurements(report, anchor):
     issued = activity.get("proposed", 0) - activity.get("lookup_proposed", 0)
     hits = activity.get("accepted", 0) - activity.get("lookup_accepted", 0)
     costs = [c for turn in turns for c in turn.get("draft_cost", ())]
+    deep = sum(c["batches"] for c in costs if c["depth"] > 1)
+    batches = sum(c["batches"] for c in costs)
+    if version == FORMAT:
+        base = report["plans"]["v2"]
+        bus_memory, copy, mapped = _transfer_rates(base, devices)
+        # Older reports counted drafts without a depth histogram. With
+        # only one- and two-token batches, each extra draft is a deep batch.
+        stats = anchor.get("verification") or activity
+        if not batches and base.get("mtp_max") == 2 and not stats.get("lookup_proposed"):
+            count = stats.get("batches", stats.get("verified_batches", 0))
+            drafted = stats.get("drafted", 0)
+            if count <= drafted <= 2 * count:
+                deep, batches = drafted - count, count
     # Compare ideal upload time to summed work. Transfers may overlap it.
     return dict(flops_per_byte=_band(1000*compute, memory, 24, 48),
-                bus_ratio=_band(memory, copy, 48, 96),
-                map_ratio=_band(gpu.get("mapped_gbps") or None, copy, .8, 1.25),
+                bus_ratio=_band(bus_memory, copy, 48, 96),
+                map_ratio=_band(mapped or None, copy, .8, 1.25),
                 relative_compute=_band(compute, helper.get("fp32_tflops"), .8, 1.25),
                 relative_memory=_band(memory, helper.get("device_gbps"), .8, 1.25),
                 prefill_share=_band(prompt, prompt + decode),
                 acceptance=_band(hits, issued),
-                deep_share=_band(sum(c["batches"] for c in costs if c["depth"] > 1),
-                                 sum(c["batches"] for c in costs)),
+                deep_share=_band(deep, batches),
                 upload_share=_band(activity.get("expert_h2d_bytes"), copy*1e6*(prompt + decode)))
 
 
@@ -82,7 +115,34 @@ def _anchor(report):
     return next((r for r in report["runs"] if r["case"] == 0 and r["profile"] == "v2"), None)
 
 
-def _context(report):
+def _pressure(plan):
+    # Backing files also exist on fully resident Flash deployments.
+    return ("mapped" if plan.get("mapped_expert_bytes") else
+            "resident" if not plan.get("max_expert_h2d_per_step") else
+            "disk" if plan.get("ssd_backing_bytes") else "ram")
+
+
+def _resources(scope, base):
+    limits = scope.get("limits", {})
+    budgets = [(limits.get(k) or 0) << 20 for k in ("vram_mib", "helper_vram_mib")]
+    stages = base.get("stages") or [dict(gpu=0, bytes=base.get("vram_bytes"))]
+    free = [1 - s["bytes"] / budgets[s["gpu"]] for s in stages if s.get("bytes") and budgets[s["gpu"]]]
+    depth = base.get("mtp_max")
+    mtp = ("unknown" if depth is None else "off" if not depth else "cost" if base.get("mtp_cost")
+           else "adaptive" if base.get("adaptive_mtp") else "one" if depth == 1 else "fixed")
+    return dict(baseline_mtp=mtp, headroom=_band(min(free) if len(free) == len(stages) else None, 1, .05, .2))
+
+
+def _placement(base, plan):
+    projection = "unknown"
+    if "projection_cache_bytes" in base and "projection_cache_bytes" in plan:
+        delta = plan["projection_cache_bytes"] - base["projection_cache_bytes"]
+        projection = ("less" if delta < 0 else "same" if not delta else
+                      _band(delta, base.get("vram_bytes"), .02, .1))
+    return dict(projection=projection, pressure_after=_pressure(plan))
+
+
+def _context(report, version=FORMAT):
     base = report["baseline"]["profile"]
     if base != "v2" or report.get("policy", {}).keys() & {"tasks_per_load", "workflow_first_ms"}:
         return None
@@ -97,18 +157,15 @@ def _context(report):
     turns = anchor.get("turns", ())
     added = turns[-1]["input_tokens"] - turns[-1].get("cached_tokens", 0) if len(turns) > 1 else 0
     window = plan["prefill_window"]
-    # Backing files also exist on fully resident Flash deployments.
-    pressure = ("mapped" if plan.get("mapped_expert_bytes") else
-                "resident" if not plan.get("max_expert_h2d_per_step") else
-                "disk" if plan.get("ssd_backing_bytes") else "ram")
     return dict(family=family, math=plan["matmul"], goal=report["goal"], workload=scope["workload"],
-                pressure=pressure, lanes=_size(plan["parallel"]), gpu=_arch(scope["device"]["sm"]),
+                pressure=_pressure(plan), lanes=_size(plan["parallel"]), gpu=_arch(scope["device"]["sm"]),
                 helper=_arch(scope["helper"]["sm"]) if "helper" in scope else "none",
                 first="helper" if plan.get("stages") and plan["stages"][0]["gpu"] else "primary",
                 draft="external" if scope.get("flash_draft") else "native",
                 panels=_size(n/window) if n else "unknown",
                 follow_panels=_size(added/window) if added else "unknown",
-                **_measurements(report, anchor))
+                **_measurements(report, anchor, version),
+                **(_resources(scope, plan) if version == FORMAT else {}))
 
 
 def _action(base, plan):
@@ -178,36 +235,57 @@ def _effects(pair):
             for goal in V1["goal"]}
 
 
+def _draft_vote(anchor, pair):
+    # On short decodes, a single verification batch can move the elapsed
+    # time across the 3% boundary. Only transfer a sign that clears both.
+    work = anchor.get("verification") or anchor.get("activity", {})
+    batches = work.get("batches", work.get("verified_batches", 0))
+    gain = pair.get("ratios", {}).get("decode")
+    if gain is None:
+        return "unknown"
+    if batches and not pair["regression"] and abs(gain - 1) < .03 + 1 / batches:
+        return "tie"
+    return _vote(gain, pair["regression"])
+
+
 def summarize(reports, *, version=FORMAT):
     # Fold repeated inputs before binning noisy measurements. A run with and
     # without calibration still supplies one vote. Never serialize task IDs.
     samples = defaultdict(list)
-    bands = (*BANDS, "deep_share") if version == FORMAT else BANDS
+    phased = version in (PREVIOUS, FORMAT)
+    bands = (*BANDS, "deep_share") if phased else BANDS
     for report in reports:
-        if report.get("aborted") or not (context := _context(report)):
+        if report.get("aborted") or not (context := _context(report, version)):
             continue
         if version == LEGACY and (context["draft"] != "native" or context["first"] != "primary"):
             continue
-        task = _anchor(report).get("input") or report["scenario"]
+        anchor = _anchor(report)
+        task = anchor.get("input") or report["scenario"]
         measured = {k: context.pop(k) for k in bands}
         context = {k: v for k, v in context.items() if k in SCHEMAS[version]}
-        if version == FORMAT:
+        if phased:
             # Re-scoring one conversation for a second objective is not a second vote.
             measured["goal"] = context.pop("goal")
         for name, pair in report["decision"]["screening"].items():
             if not pair["matched"] or pair.get("failures") or pair.get("inactive_mtp_cost"):
                 continue
-            action = _action(report["plans"]["v2"], report["plans"][name])
+            base, plan = report["plans"]["v2"], report["plans"][name]
+            action = _action(base, plan)
             if action:
-                key = json.dumps(dict(context, action=action), sort_keys=True)
+                placement = _placement(base, plan) if version == FORMAT else {}
+                key = json.dumps(dict(context, action=action, **placement), sort_keys=True)
                 outcome = _vote(pair["score"], pair["regression"])
-                effects = _effects(pair) if version == FORMAT else {}
+                effects = _effects(pair) if phased else {}
+                if version == FORMAT and action.keys() <= {"mtp", "lookup"}:
+                    effects["decode_effect"] = _draft_vote(anchor, pair)
+                    if report["goal"] == "decode" and effects["decode_effect"] != "unknown":
+                        outcome = effects["decode_effect"]
                 samples[key, task].append(dict(measured, outcome=outcome, **effects))
 
     cells = defaultdict(lambda: dict.fromkeys(COUNTS, 0))
     for (key, _), group in samples.items():
         row = json.loads(key)
-        if version == FORMAT:
+        if phased:
             row["goal"] = min(r["goal"] for r in group)
         for k in sorted(SCHEMAS[version].keys() - row.keys()):
             values = {r[k] for r in group} - {"unknown"}
@@ -226,6 +304,24 @@ def _similarity(row, target, same_arch):
     # A full two-bin difference halves the weight. Missing data carries a
     # one-bin penalty. Only compare channels relevant to the action.
     axes = ["flops_per_byte", "prefill_share"]
+    if "pressure_after" in row:
+        if row["pressure_after"] != target["pressure_after"]:
+            return 0.
+        if "mtp" in action and row["baseline_mtp"] != target["baseline_mtp"]:
+            return 0.
+        if ("mapped" in (row["pressure"], row["pressure_after"]) and
+                {row["map_ratio"], target["map_ratio"]} == {"low", "high"}):
+            return 0.
+        if action.keys() & {"window", "cache", "codec", "split"}:
+            for key in ("headroom", "projection"):
+                if row[key] != target[key]:
+                    axes.append(key)
+        # The follow-up metric only measures incremental prefill. Widening a
+        # window that already fits the whole turn removes no panel boundaries.
+        if "window" in action and target["goal"] == "prefill" and row["workload"] == "http-followup-v2":
+            sizes = {row["follow_panels"], target["follow_panels"]}
+            if "one" in sizes and sizes & {"few", "many"}:
+                return 0.
     if "window" in action or "cache" in action:
         if target["goal"] != "prefill" or row["workload"] != "http-followup-v2":
             axes.append("panels")
@@ -269,13 +365,15 @@ def _votes(row, goal):
 
 def hints(report, knowledge):
     """Only nudge locally admitted challengers. Never use current holdouts."""
-    if not knowledge or not (target := _context(report)):
+    if not knowledge or not (context := _context(report, knowledge["format"])):
         return {}
     scores = {}
+    base = report["plans"]["v2"]
     for name, plan in report["plans"].items():
-        action = _action(report["plans"]["v2"], plan)
+        action = _action(base, plan)
         if not action:
             continue
+        target = context | _placement(base, plan) if knowledge["format"] == FORMAT else context
         closest = (0., False)
         wins = losses = 0.
         support = 0
@@ -298,7 +396,7 @@ def hints(report, knowledge):
         if support:
             strength, same_arch = closest
             balance = wins - losses
-            if knowledge["format"] == FORMAT and wins and losses:
+            if knowledge["format"] in (PREVIOUS, FORMAT) and wins and losses:
                 balance *= abs(balance) / (wins + losses)
             scores[name] = dict(bias=round(balance/(support + 2), 4), support=support,
                                 match="exact" if strength == 1 else "adjacent" if same_arch else "cross_arch")

@@ -1,4 +1,5 @@
 """Choose the next experiment. Only selection runs may update this model."""
+from copy import copy
 import json
 import time
 
@@ -14,7 +15,13 @@ def probe_path(ae):
     return ae.resolve().with_name("ae_calibrate" + ae.suffix)
 
 
-def probe(session, report):
+def _matches(rows, scope):
+    devices = [scope[k] for k in ("device", "helper") if k in scope]
+    return (isinstance(rows, list) and len(rows) == len(devices) and
+            all(isinstance(row, dict) and row.get("sm") == card["sm"] for row, card in zip(rows, devices)))
+
+
+def _measure(session, report):
     a = session.a
     exe = probe_path(a.ae)
     limits = report["scope"]["limits"]
@@ -28,21 +35,66 @@ def probe(session, report):
     if base.get("expert_probe") and limits["cores"] >= 4 and a.ram_mib >= 128:
         command.extend([base["expert_probe"], str(limits["cores"])])
     rows = json.loads(session.invoke(command).stdout)
-    devices = [report["scope"][k] for k in ("device", "helper") if k in report["scope"]]
-    if [r["sm"] for r in rows] != [d["sm"] for d in devices]:
+    if not _matches(rows, report["scope"]):
         raise ValueError("calibration device order differs from the plan")
-    report.update(calibration=rows, probe_ms=1000*(time.monotonic()-started))
+    report.update(calibration=rows, calibration_source="probe", probe_ms=1000*(time.monotonic()-started))
+
+
+def probe(session, report):
+    if not getattr(session.a, "quick", False):
+        return _measure(session, report)
+
+    # Keep the owner's deadline for inference. Give this optional process at
+    # most 10% of the remaining time and protect any measured trial forecast.
+    started = time.monotonic()
+    remaining = session.end - started
+    forecast = report["selection"].get("estimated_seconds") or 0
+    seconds = min(10, remaining * .1, remaining - forecast)
+    if seconds < 2:
+        report.update(calibration_source="fallback", calibration_reason="time_budget", probe_ms=0)
+        return
+    short = copy(session)
+    short.end = started + seconds
+    # The controller imports this module before defining BudgetEnd.
+    if __package__:
+        from .bunny import BudgetEnd
+    else:
+        from bunny import BudgetEnd
+    try:
+        return _measure(short, report)
+    except BudgetEnd as exc:
+        if str(exc) != "timeout" or time.monotonic() >= session.end:
+            raise
+        reason = "timeout"
+    except (OSError, ValueError, RuntimeError):
+        reason = "probe_failed"
+    report.update(calibration_source="fallback", calibration_reason=reason,
+                  probe_ms=1000*(time.monotonic()-started))
 
 
 def features(report):
     """Decision fields suitable for a local UI or an external planner."""
-    return {k: report[k] for k in ("search", "reuse", "calibration", "probe_ms", "experiments",
+    return {k: report[k] for k in ("search", "reuse", "calibration", "calibration_source",
+                                   "calibration_reason", "probe_ms", "experiments",
                                    "stop_reason", "prior", "horizon", "paired_check", "paired_skip", "workload",
                                    "economy", "load_span") if k in report}
 
 
 def prepare(report, args):
     report["search"] = "fixed" if args.proposal else args.search
+    if report["search"] == "active" and hasattr(args, "calibration"):
+        # Studio already checked device identity. Recheck CUDA order after
+        # remapping and expose the same rows to workload prediction and rank.
+        rows = args.calibration
+        if rows and _matches(rows, report["scope"]):
+            # Studio's host microbenchmark is Q6. Its GPU measurements
+            # transfer to other formats, but its CPU throughput does not.
+            if report["plans"][report["baseline"]["profile"]].get("expert_probe") != "q6":
+                rows = [{k: v for k, v in row.items() if k != "expert_gbps"} for row in rows]
+            report.update(calibration=rows, calibration_source="cache", probe_ms=0)
+            args.probe = False
+        elif not args.probe and args.action == "trial":
+            report.update(calibration_source="fallback", calibration_reason="unavailable", probe_ms=0)
     if args.horizon:
         report["horizon"] = args.horizon
     if getattr(args, "load_span", None):

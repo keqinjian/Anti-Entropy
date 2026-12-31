@@ -50,16 +50,83 @@ class TransferTest(unittest.TestCase):
             r["runs"][0]["turns"][0]["draft_cost"] = [
                 dict(depth=1, batches=10-count), dict(depth=2, batches=count)]
             r["goal"] = "decode"
-        prior = transfer.summarize([src], version=transfer.PREVIOUS)
+        prior = transfer.summarize([src], version=transfer.SECOND)
         self.assertGreater(transfer.hints(target, prior)[WIDE]["bias"], 0)
         self.assertFalse(transfer.hints(target, transfer.summarize([src])))
 
     def test_conflicting_devices_shrink_the_hint(self):
         a, b, c = [calibrated(89, name, gain) for name,gain in (("a", 1.1), ("b", 1.1), ("c", .9))]
-        old = transfer.hints(a, transfer.summarize([a,b,c], version=transfer.PREVIOUS))
+        old = transfer.hints(a, transfer.summarize([a,b,c], version=transfer.SECOND))
         new = transfer.hints(a, transfer.summarize([a,b,c]))
         self.assertLess(0, new[WIDE]["bias"])
         self.assertLess(new[WIDE]["bias"], old[WIDE]["bias"])
+
+    def test_v4_separates_native_draft_policies_and_recovers_old_batch_depth(self):
+        source, target = calibrated(89, "a"), calibrated(70, "b")
+        for r, drafted in ((source, 180), (target, 110)):
+            r["goal"] = "decode"
+            r["plans"]["v2"].update(mtp_max=2, adaptive_mtp=True)
+            r["plans"][WIDE]["bunny_recipe"] = dict(mtp="2")
+            r["runs"][0]["verification"] = dict(batches=100, drafted=drafted)
+        old = transfer.summarize([source], version="bunny-prior-v3")
+        self.assertGreater(transfer.hints(target, old)[WIDE]["bias"], 0)
+        doc = transfer.summarize([source])
+        self.assertEqual(doc["rows"][0]["deep_share"], "high")
+        self.assertFalse(transfer.hints(target, doc))
+        target["runs"][0]["verification"]["drafted"] = 185
+        self.assertGreater(transfer.hints(target, doc)[WIDE]["bias"], 0)
+        target["plans"]["v2"].update(mtp_max=1, adaptive_mtp=False)
+        self.assertFalse(transfer.hints(target, doc))
+        source["runs"][0]["verification"]["lookup_proposed"] = 10
+        self.assertEqual(transfer.summarize([source])["rows"][0]["deep_share"], "unknown")
+
+    def test_short_draft_measurement_cannot_export_marginal_timing_as_loss(self):
+        source = calibrated(89, "a", .965)
+        source["goal"] = "decode"
+        source["plans"][WIDE]["bunny_recipe"] = dict(mtp="2")
+        pair = source["decision"]["screening"][WIDE]
+        pair["ratios"] = dict(decode=.965)
+        for count, expected in ((45, "tie"), (400, "loss")):
+            source["runs"][0]["verification"] = dict(batches=count)
+            row, = transfer.summarize([source])["rows"]
+            self.assertEqual((row["decode_effect"], row[expected]), (expected, 1))
+        source["runs"][0]["verification"]["batches"] = 45
+        pair["regression"] = True
+        self.assertEqual(transfer.summarize([source])["rows"][0]["decode_effect"], "loss")
+
+    def test_window_hints_use_allocated_projection_and_followup_shape(self):
+        source, target = calibrated(89, "a"), calibrated(89, "b")
+        for r in (source, target):
+            r["scope"]["limits"] = dict(vram_mib=45056)
+            r["plans"]["v2"].update(vram_bytes=30 << 30, projection_cache_bytes=0)
+            r["plans"][WIDE]["projection_cache_bytes"] = 6 << 30
+            r["runs"][0]["turns"].append(dict(input_tokens=5700, cached_tokens=4100, reason="stop"))
+            r["decision"]["screening"][WIDE]["ratios"] = dict(ttft=1.1, prefill=1.1)
+        doc = transfer.summarize([source])
+        same = transfer.hints(target, doc)[WIDE]["bias"]
+        target["scope"]["limits"]["vram_mib"] = 31744
+        target["plans"][WIDE]["projection_cache_bytes"] = 220 << 20
+        self.assertLess(transfer.hints(target, doc)[WIDE]["bias"], same)
+        target["runs"][0]["turns"][1]["input_tokens"] = 4400
+        self.assertFalse(transfer.hints(dict(target, goal="prefill"), doc))
+        self.assertGreater(transfer.hints(target, doc)[WIDE]["bias"], 0)
+        target["plans"][WIDE]["max_expert_h2d_per_step"] = 100
+        self.assertFalse(transfer.hints(target, doc))
+
+    def test_mapped_action_uses_cold_helper_link_and_tightest_budget(self):
+        source, target = calibrated(89, "a"), calibrated(89, "b")
+        for r, mapped in ((source, 20), (target, 3)):
+            r["scope"].update(helper=dict(sm=70), limits=dict(vram_mib=40960, helper_vram_mib=16384))
+            r["calibration"].append(dict(device_gbps=800, fp32_tflops=12, copy_gbps=10, mapped_gbps=mapped))
+            r["plans"]["v2"].update(max_expert_h2d_per_step=100, stages=[
+                dict(gpu=1, bytes=16200 << 20, cold_bytes=500), dict(gpu=0, bytes=20 << 30)])
+            r["plans"][WIDE].update(mapped_expert_bytes=500, bunny_recipe=dict(codec="mapped"))
+        doc = transfer.summarize([source])
+        row, = doc["rows"]
+        self.assertEqual((row["headroom"], row["map_ratio"], row["pressure_after"]), ("low", "high", "mapped"))
+        self.assertFalse(transfer.hints(target, doc))
+        target["calibration"][1]["mapped_gbps"] = 19
+        self.assertGreater(transfer.hints(target, doc)[WIDE]["bias"], 0)
 
     def test_pci_scope_and_reused_screening_material(self):
         def contest(task, prompt):

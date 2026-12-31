@@ -17,13 +17,16 @@ import webbrowser
 
 if __package__:
     from . import studio_runtime as native, studio_bunny as tuning, studio_presets as library
-    from . import doctor, studio_weights, studio_recommend
+    from . import doctor, studio_weights, studio_recommend, studio_calibration, studio_partition, studio_layout_trial
 else:
     import studio_runtime as native
     import studio_bunny as tuning
     import studio_presets as library
     import studio_weights
     import studio_recommend
+    import studio_calibration
+    import studio_partition
+    import studio_layout_trial
     import doctor
 
 
@@ -31,9 +34,10 @@ API = "/api/studio/v1"
 MAX_REQUEST_BYTES = 2 << 20
 PRESETS = {"save_config", "load_config", "delete_config", "import_config"}
 CHAT_OPTIONS = {"history", "incarnation", "reasoning_effort", "response_format", "temperature", "top_k", "top_p", "seed"}
-ACTIONS = PRESETS | {"refresh", "pick_weights", "check_weights", "recommend", "plan", "start", "drain", "resume", "unload", "load",
-                     "stop", "shutdown", "chat", "cancel", "learning", "trial_plan", "trial", "activate", "rollback"}
+ACTIONS = PRESETS | {"refresh", "pick_weights", "check_weights", "calibrate", "recommend", "plan", "start", "drain", "resume", "unload", "load",
+                     "stop", "shutdown", "chat", "cancel", "learning", "trial_plan", "trial", "layout_trial", "activate", "rollback"}
 EMPTY_BUNNY = dict(revision=0, profile="default", can_rollback=False, trials=[])
+NO_MEASUREMENT = dict(source="none", gpus=[], rows=[])
 STOPPED = dict(status="stopped", port=None, model=None, active=0, queued=0, config=None, plan=None, incarnation=None)
 LAYOUT = (*tuning.KV_FIELDS, "model_id", "matmul", "codec_policy", "context_per_lane", "kv_pool_tokens", "kv_pool_bytes",
           "prefill_window", "flash_prefill_split", "resident_expert_layers", "projection_cache_bytes", "vram_bytes",
@@ -84,6 +88,7 @@ class Studio:
         self.bunny = EMPTY_BUNNY
         self.store = library.Presets(state)
         self.download = studio_weights.Download(state)
+        self.calibration = studio_calibration.Calibration(state, ae)
         self.hints = []
         self.refresh(weights)
 
@@ -110,6 +115,7 @@ class Studio:
         server = "+server" in version.split()
         caps = dict(engine=version, server=server, bunny=False, model_id=None, pick_weights=native.PICKER,
                     recommend=server and bool(cards),
+                    calibrate=server and bool(cards) and self.calibration.available,
                     kv_formats=["f32"], trial_min_context=None,
                     bonsai_draft=False, has_nextn=None, draft_lookup_max=None, flash_options=False,
                     prefill_helper=False, prefill_cuts=False, flash_rt_context_max=0, flash_rt_max_proposals=1,
@@ -120,9 +126,9 @@ class Studio:
         with self.lock:
             if self.config and (self.config.get("kv_format") == "adaptive" or
                                 native.matmul(self.config) in native.BOOST_MODES or
-                                self.config["inference"].keys() & {"rt_chain", "replica_lanes"}):
+                                self.config["inference"].keys() & {"rt_chain", "replica_lanes", "stage_cuts"}):
                 def identity(devices):
-                    by_id = {d["gpu"]: (d.get("pci"), d.get("name")) for d in devices}
+                    by_id = {d["gpu"]: tuning.bunny.service.card_identity(d) for d in devices}
                     return [by_id.get(g["gpu"]) for g in self.config["gpus"]]
                 if identity(cards) != identity(self.devices):
                     self.config = dict(self.config, inference=self.config["inference"].copy())
@@ -135,6 +141,7 @@ class Studio:
                         messages.append("显卡已变化，已关闭多副本。请重新分组并预览。")
                     native.reset_matmul(self.config, messages)
                     native.reset_kv(self.config, messages)
+                    native.reset_stage_cuts(self.config, messages)
                     notes.append(dict(code="precision_reset", level="warning", message="".join(messages)))
             self.caps, self.devices, self.host, self.notes = caps, cards, host, notes
             available = {card["gpu"] for card in cards}
@@ -142,9 +149,13 @@ class Studio:
                 self.config = native.defaults(host, cards, weights)
             elif any(g["gpu"] not in available for g in self.config["gpus"]):
                 self.config = dict(self.config, gpus=[])
+            self.hardware = self.measurements(self.config)
             self.plan = self.trial_plan = self.codec_baseline = None
             self.engine_help = ""
             self.bunny = EMPTY_BUNNY
+
+    def measurements(self, config):
+        return self.calibration.read(self.host, self.devices, config) or NO_MEASUREMENT
 
     def requires_restart(self, svc):
         if svc.restart_required or svc.config != self.config:
@@ -218,7 +229,7 @@ class Studio:
         with self.lock:
             svc, adviser = self.service, self.adviser
             task = {**self.task, "events": list(self.task["events"])} if self.task else None
-            state = dict(version=1, csrf=self.csrf, capabilities=self.caps, host=self.host,
+            state = dict(version=1, csrf=self.csrf, capabilities=self.caps, host=self.host, hardware=self.hardware,
                          download=self.download.snapshot(),
                          devices=self.devices, config=self.config, plan=self.plan, trial_plan=self.trial_plan,
                          codec_baseline=self.codec_baseline, command=self.command if self.plan else None,
@@ -273,7 +284,7 @@ class Studio:
     def cancel(self, target):
         with self.lock:
             task = self.task
-            if task and task["id"] == target and task["action"] == "trial" and task["status"] == "running":
+            if task and task["id"] == target and task["action"] in ("trial", "layout_trial") and task["status"] == "running":
                 self.observer.cancel()
                 task["message"] = "正在结束本次校准"
                 return target
@@ -333,6 +344,9 @@ class Studio:
         handoff = None
         if capable and self.plan and (owner is None or not native.bunny_layout(self.config)):
             handoff = native.bunny_handoff(self.config, supports_ahead=supports_ahead)
+            if (handoff is None and math == "strict" and
+                    (model_id == native.QWEN or (count == 1 and model_id in (native.BONSAI27, "ternary-bonsai-2-2b")))):
+                handoff = dict(inference={}, codec_policy="baseline", goal="balanced")
         v2 = bool(capable and owner is not None and native.bunny_layout(self.config)
                   and (model_id != native.FLASH or owner or streamed_flash)
                   and (model_id in (native.QWEN, native.FLASH) or count == 1))
@@ -371,6 +385,8 @@ class Studio:
                          quick=studio_recommend.quick_cost() if v2 else None,
                          quick_min_context=None if self.cases else tuning.QUICK_INPUT + 2*self.config["max_tokens"],
                          single_profiles=profiles, bunny_handoff=handoff,
+                         layout_trial=bool(model_id == native.QWEN and "--stage-cut" in self.engine_help
+                                           and studio_partition.eligible(self.config, self.plan)),
                          draft_lookup_max=lookup, flash_options=model_id == native.FLASH,
                          performance_mode=recipe if self.supports_performance(recipe) else None,
                          cpu_gate_option=pair or (cpu and "mapped" in modes and count <= 2),
@@ -439,6 +455,7 @@ class Studio:
         notes.append("已填入部署页，请重新预览。正在运行的服务保持原配置。")
         with self.lock:
             self.config = cfg
+            self.hardware = self.measurements(cfg)
             self.select_model(None)
             self.plan = self.trial_plan = self.codec_baseline = None
             self.bunny = EMPTY_BUNNY
@@ -500,9 +517,16 @@ class Studio:
             return self.recommend(data.get("config"))
         if action == "start" and svc and svc.child.poll() is None:
             raise Error("already_started", "本机服务已启动。请先停止，或直接加载已卸载的模型。")
-        if action in ("trial", "trial_plan", "activate", "rollback") and svc:
+        if action in ("calibrate", "layout_trial", "trial", "trial_plan", "activate", "rollback") and svc:
             if svc.child.poll() is None and svc.call("/health")["status"] != "unloaded":
                 raise Error("model_loaded", "请先卸载模型或停止服务，再进行校准和切换。")
+        if action == "calibrate":
+            cfg = native.configuration(data.get("config"), self.host, self.devices, require_weights=False)
+            self.emit("正在测量显存、计算与主存传输速度")
+            profile = self.calibration.measure(self.host, self.devices, cfg)
+            with self.lock:
+                self.hardware, self.trial_plan = profile, None
+            return profile
         if action == "learning":
             if svc:
                 raise Error("stop_required", "请先停止服务再更改记录设置。")
@@ -521,11 +545,18 @@ class Studio:
                 self.plan = self.trial_plan = self.codec_baseline = None
         cfg = self.config if action in ("activate", "rollback") else data.get("config")
         cfg = native.configuration(cfg, self.host, self.devices)
-        if action in ("start", "trial_plan", "trial") and cfg != self.config:
+        if action in ("start", "layout_trial", "trial_plan", "trial") and cfg != self.config:
             # An older tab cannot replace the deployment preview just by trying to use it.
             if action == "start":
                 self.adviser = None
             raise Error("preview_required", "部署设置已变化，请按当前权重、显卡和预算重新预览。")
+        if action == "layout_trial":
+            if not self.caps.get("layout_trial") or not studio_partition.eligible(cfg, self.plan):
+                raise Error("preview_required", "请先预览三卡或四卡的 Qwen4 均衡方案。")
+            hardware = self.measurements(cfg)
+            if not hardware["rows"]:
+                raise Error("calibration_required", "请先标定本次选用的显卡。")
+            return studio_layout_trial.compare(self, cfg, hardware["rows"], changed_layout)
         workspace = tuning.Workspace(self.root, self.ae, cfg, self.devices, self.cases)
         current = workspace.read()
         with self.lock:
@@ -542,9 +573,10 @@ class Studio:
             elif current["revision"] != self.bunny["revision"]:
                 self.plan = self.trial_plan = self.codec_baseline = None
             self.config, self.bunny = cfg, current
+            self.hardware = self.measurements(cfg)
         if action in ("trial", "trial_plan", "activate", "rollback"):
             if len(cfg["gpus"]) > 2:
-                raise Error("unsupported_devices", "三、四卡预填可在部署页手动试用。Bunny 校准和晋级限一、两张卡。")
+                raise Error("unsupported_devices", "三、四卡可在部署页标定并比较分层。模型实测调优支持单卡和双卡。")
             rollback = action == "rollback"
             if rollback and not current["can_rollback"]:
                 raise Error("no_previous", "当前部署没有可撤回的策略。请核对权重、设备与历史精度。")
@@ -571,7 +603,10 @@ class Studio:
                     v2 = trial["baseline"]["profile"].partition(":")[0] == "v2"
             if not rollback and not v2 and not self.caps.get("bunny_named", False):
                 raise Error("invalid_candidate", "当前预算只接受原生组合校准。")
-            result = workspace.execute(action, data, self.observer, current["trials"], v2=v2)
+            opts = {}
+            if v2 and action in ("trial_plan", "trial") and self.hardware["rows"]:
+                opts["calibration"] = self.hardware["rows"]
+            result = workspace.execute(action, data, self.observer, current["trials"], v2=v2, **opts)
             updated = workspace.read() if action != "trial_plan" else current
             with self.lock:
                 self.bunny = updated
@@ -589,7 +624,9 @@ class Studio:
         if report["status"] != "ok":
             raise Error("invalid_weights", report["message"])
         probed = native.probe_selected(self.ae, config, self.devices, self.engine_help)
-        return probed, studio_recommend.recommend(self.host, probed[0], config)
+        hardware = self.measurements(config)
+        offers = studio_recommend.recommend(self.host, probed[0], config, calibration=hardware["rows"])
+        return probed, offers, hardware
 
     def preview_offer(self, offer, probed):
         if offer["config"] is None:
@@ -611,8 +648,8 @@ class Studio:
     def recommend(self, raw):
         config = native.configuration(raw, self.host, self.devices)
         self.emit("正在核对已选显卡的可用显存")
-        probed, offers = self.offers(config)
-        rows = []
+        probed, offers, hardware = self.offers(config)
+        rows, baseline = [], None
         for offer in offers:
             if self.closing:
                 raise Error("closing", "Studio 正在退出。")
@@ -627,9 +664,19 @@ class Studio:
                     raise err
                 row["error"] = dict(code=err.code, message=str(err))
             else:
+                if offer["kind"] == "measured" and not studio_partition.preserves(baseline, preview.plan):
+                    row.update(reason="分层后驻留容量、窗口或草稿规格变化，保留均衡方案。", estimate=None)
+                    continue
                 plan = {k: preview.plan[k] for k in PLAN_SUMMARY if k in preview.plan}
                 row.update(ok=True, config=preview.config, plan=plan)
-        return dict(config=config, recommendations=rows)
+                if (offer["kind"] == "balanced" and hardware["rows"] and len(config["gpus"]) > 1
+                        and "--stage-cut" in preview.engine_help and not preview.bunny["revision"]):
+                    baseline = preview.plan
+                    proposal = studio_partition.suggest(preview.config, baseline, probed[0], hardware["rows"])
+                    if proposal:
+                        offers.append(dict(kind="measured", title="标定分层", reason=proposal["reason"],
+                                           config=studio_partition.fixed(preview.config, proposal["cuts"]), estimate=proposal))
+        return dict(config=config, recommendations=rows, hardware=hardware)
 
     def prefill_recommendation(self, args):
         """Only an explicit quick trial adopts the freshly verified plan."""
@@ -647,13 +694,14 @@ class Studio:
         cfg["pinned_mib"] = min(args.pinned_mib or cfg["pinned_mib"], cfg["ram_mib"])
         cfg["cores"] = min(args.cores or cfg["cores"], self.host["physical_cores"])
         try:
-            probed, offers = self.offers(native.configuration(cfg, self.host, self.devices))
+            probed, offers, _ = self.offers(native.configuration(cfg, self.host, self.devices))
             offer = next(row for row in offers if row["kind"] == args.recommend)
             preview = self.preview_offer(offer, probed)
         except Exception as exc:
             message = f"未能应用推荐方案，已保留手动设置。{problem(exc)}"
         else:
             self.config, self.devices = preview.config, preview.devices
+            self.hardware = self.measurements(self.config)
             self.caps, self.engine_help = preview.caps, preview.engine_help
             grant = self.config["gpus"][0]
             detail = offer["reason"].rstrip("。")
@@ -707,6 +755,8 @@ class Studio:
             raise Error("batch_verify", "当前引擎未提供联合验证。请关闭此选项后重新预览。")
         if cfg["inference"].get("cuts") and "--prefill-cut" not in self.engine_help:
             raise Error("unsupported_cuts", "当前引擎未提供多卡分界选项。请恢复自动分层再预览。")
+        if cfg["inference"].get("stage_cuts") and "--stage-cut" not in self.engine_help:
+            raise Error("unsupported_cuts", "当前引擎不支持固定分层。请恢复自动分层再预览。")
         # Volta helpers cannot run a baseline layout. Staged helpers also require phase.
         required_phase = native.needs_phase(cfg, self.devices)
         if mode != "baseline" and not required_phase and not self.codec_baseline:

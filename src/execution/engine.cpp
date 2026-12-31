@@ -29,6 +29,8 @@ Family identify_request(const Model& m,const Request& r) {
     const auto family=identify(m);
     if (r.stream_owner && family!=Family::qwen4)
         throw std::invalid_argument("stream placement requires Qwen4");
+    if (!r.stage_cuts.empty() && family!=Family::qwen4)
+        throw std::invalid_argument("--stage-cut requires Qwen4");
     if (r.history_repair && (family!=Family::qwen4 || !r.prefix_cache))
         throw std::invalid_argument("history repair requires Qwen4 with prefix caching");
     if ((r.prefill_helper || !r.prefill_cuts.empty()) && family!=Family::qwen4)

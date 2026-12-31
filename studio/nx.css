@@ -686,6 +686,9 @@ dialog::backdrop { background: color-mix(in srgb, var(--rail) 55%, transparent);
 .tn-events li { display: grid; grid-template-columns: 30px minmax(0,1fr); counter-increment: ev }
 .tn-events li::before { content: counter(ev, decimal-leading-zero); color: var(--ink3) }
 .tn-events li:last-child { color: var(--ink) }
+.tn-layout { display: grid; gap: 8px; padding: 14px 0; border-bottom: 1px solid var(--line) }
+.tn-layout .row { flex-wrap: wrap; gap: 8px }
+.tn-layout .bar i { background: var(--accent) }
 .tn-proto { display: grid; gap: 10px; font-size: 12.5px; color: var(--ink2); counter-reset: st }
 .tn-proto li { display: grid; grid-template-columns: 28px minmax(0,1fr); counter-increment: st }
 .tn-proto li::before { content: counter(st, decimal-leading-zero); font: 700 11px/1.6 var(--f-mono); color: var(--ink3) }
@@ -938,6 +941,36 @@ dialog::backdrop { background: color-mix(in srgb, var(--rail) 55%, transparent);
     .ar-stats .num.xl { font-size: 48px }
     .deco-word, .ov-hero .deco-word { font-size: 64px; bottom: -8px }
 }
+/* Device readings shared by setup, deployment and tuning. */
+.hw-readout {
+    min-width: 0; border: 1px solid var(--line); border-left: 3px solid var(--accent);
+    background: linear-gradient(110deg, color-mix(in srgb, var(--accent) 6%, transparent), transparent 60%), var(--panel);
+    padding: 14px var(--pad); font-size: 13px; overflow-wrap: anywhere;
+}
+.hw-head { display: flex; flex-wrap: wrap; align-items: center; gap: 12px }
+.hw-info { flex: 1 1 230px; min-width: 0 }
+.hw-info b { font: 700 16px/1.3 var(--f-disp) }
+.hw-info .row { margin-bottom: 4px }
+.hw-readout .lab { color: var(--ink2) }
+.hw-readout .lab::before { content: ""; display: inline-block; width: 22px; height: 8px; margin-right: 8px; background: repeating-linear-gradient(-60deg,var(--accent) 0 3px,transparent 3px 5px) }
+#dp-calibrate { background: var(--ink); color: var(--panel); border-color: var(--ink) }
+#dp-calibrate:hover:enabled { background: var(--accent); color: var(--accent-ink); border-color: var(--accent) }
+details.hw-details:not([open]) > summary { padding-bottom: 0 }
+.hw-result { display: grid; grid-template-columns: auto repeat(4,minmax(0,1fr)); align-items: center; gap: 10px; padding: 10px 0; border-top: 1px solid var(--line) }
+.hw-result > b { font: 600 12px/1.4 var(--f-mono) }
+.hw-metric span, .hw-metric small { color: var(--ink2); font-size: 11px; font-weight: 400 }
+.hw-metric b { display: block; font: 600 14px/1.4 var(--f-mono) }
+.hw-readout + .dp-offer-grid { margin-top: 14px }
+.dp-offer-grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit,minmax(min(100%,218px),1fr)); overflow-wrap: anywhere }
+.dp-offer-grid:has(> :nth-child(4)) { grid-template-columns: repeat(auto-fit,minmax(min(100%,276px),1fr)) }
+.dp-offer-grid [data-kind] { display: flex; flex-direction: column }
+.dp-offer-grid [data-kind=measured] { border-top: 3px solid var(--accent) }
+@media (max-width: 680px) {
+    .hw-result { grid-template-columns: repeat(2,minmax(0,1fr)) }
+    .hw-result > b { grid-column: 1 / -1 }
+    #dp-calibrate { flex: 1 1 100% }
+}
+
 /* First deployment */
 #nx-help b { display: grid; place-items: center; width: 17px; height: 17px; border: 1px solid; font: 700 12px/1 var(--f-mono) }
 #nx-help[aria-expanded="true"] { color: var(--hi) }
@@ -978,6 +1011,7 @@ main[data-setup] #dp-form { display: block }
 main[data-setup] #dp-form > .sticky { position: static }
 main[data-setup]:not([data-setup=model]) #dp-model,
 main[data-setup]:not([data-setup=cards]) #dp-cards,
+main[data-setup]:not([data-setup=cards]):not([data-setup=budget]) #dp-hardware,
 main[data-setup]:not([data-setup=budget]) #dp-budget,
 main[data-setup]:not([data-setup=plan]) #dp-form > .sticky,
 main[data-setup] :is(#dp-model .divider, #dp-model .divider ~ *, #dp-opts-panel, #dp-plan .plan-actions, #dp-undo, .plan-dock .lab),

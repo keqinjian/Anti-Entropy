@@ -287,6 +287,12 @@ def defaults(host, devices, weights=""):
                 context=8192, max_tokens=512, parallel=1, goal="balanced", port=0, inference={}, **LEGACY_DEFAULTS)
 
 
+def valid_cuts(cuts, minimum):
+    return (isinstance(cuts, list) and minimum <= len(cuts) <= 3
+            and all(type(c) is int and 2 <= c < 40 for c in cuts)
+            and cuts == sorted(set(cuts)))
+
+
 def normalize(raw, *, portable=False):
     """Read pre-U2 Bonsai settings, then use one model-bound option object."""
     if not isinstance(raw, dict):
@@ -318,7 +324,7 @@ def normalize(raw, *, portable=False):
     draft_fields = {"model_id", "mtp", "lookup"}
     if model == QWEN:
         draft_fields.update(("matmul", "cpu_experts", "wide_cache", "batch_verify", "prefill_helper",
-                             "split", "window", "cuts"))
+                             "split", "window", "cuts", "stage_cuts"))
     if model in (QWEN, BONSAI27) and opts.keys() <= draft_fields:
         cpu = integer(opts.get("cpu_experts", 0), "CPU 协助预算", 0, 4)
         mtp, lookup = opts.get("mtp", "0" if cpu else "engine"), opts.get("lookup", 0 if cpu else None)
@@ -336,14 +342,27 @@ def normalize(raw, *, portable=False):
         if type(verify) is not bool or (verify and (helper or (mtp in ("engine", "0") and not lookup))):
             raise Error("batch_verify", "单卡联合验证需要明确开启 MTP 或原文查找，不能搭配辅助预填。")
         math = opts.get("matmul", "strict")
+        stage_cuts = opts.get("stage_cuts")
+        if "stage_cuts" in opts:
+            if portable:
+                raise Error("stage_cuts", "固定分层与本机显卡顺序绑定，请移除偏好中的切点并在本机重新预览。")
+            if helper or wide or verify or math != "strict":
+                raise Error("stage_cuts", "固定分层使用日用档，不能搭配辅助预填、单卡宽窗或联合验证。")
+            if not valid_cuts(stage_cuts, 1):
+                raise Error("stage_cuts", "固定分层需要 1–3 个严格递增的整数切点，范围为 2–39。")
+            grants = cfg.get("gpus")
+            if grants is not None and (not isinstance(grants, list) or len(grants) != len(stage_cuts) + 1):
+                raise Error("stage_cuts", "固定分层需要 2–4 张显卡，切点数应比显卡数少一。请核对显卡顺序。")
         if math not in ("strict", *MIXED) or (helper and math != "strict" and (window != 4096 or math != PERFORMANCE)):
             raise Error("invalid_matmul", "高性能档适用于单卡 Qwen4 或 4,096 行的辅助预填。")
         if cpu and cfg["codec_policy"] == "elastic" and (math != "strict" or wide or helper or verify or mtp != "0" or lookup != 0):
             raise Error("cpu_experts", "双路动态缓存需使用日用档，关闭 MTP、原文查找、大窗口、辅助预填和联合验证。")
         if cpu and (math != "strict" or wide or helper or verify or mtp not in ("0", "1", "2") or lookup != 0):
             raise Error("cpu_experts", "CPU 协助需用日用直取，关闭大窗口、辅助预填、联合验证和原文查找。MTP 可关闭或单路固定 1–2 步。")
-        custom = math != "strict" or wide or helper or verify or mtp != "engine" or lookup is not None
+        custom = math != "strict" or wide or helper or verify or stage_cuts is not None or mtp != "engine" or lookup is not None
         opts = dict(model_id=model, mtp=mtp, lookup=lookup) if custom else {}
+        if stage_cuts:
+            opts["stage_cuts"] = stage_cuts.copy()
         if cpu and not portable:
             opts["cpu_experts"] = cpu
         if math != "strict":
@@ -359,9 +378,7 @@ def normalize(raw, *, portable=False):
                 integer(window, "辅助预填窗口", 128, 4096)
             opts.update(prefill_helper=True, split=split, window=window)
             if cuts is not None:
-                if (split is not None or not isinstance(cuts, list) or len(cuts) not in (2, 3)
-                        or any(type(c) is not int or not 2 <= c <= 39 for c in cuts)
-                        or cuts != sorted(set(cuts))):
+                if split is not None or not valid_cuts(cuts, 2):
                     raise Error("helper_cuts", "分界需为 2–39 之间的递增整数，不能与双卡层数同时指定。")
                 opts["cuts"] = cuts.copy()
     elif model == FLASH and opts.keys() <= {
@@ -466,6 +483,13 @@ def reset_matmul(config, notes):
         opts = {k: v for k, v in config["inference"].items() if k != "matmul"}
         config["inference"] = normalize({"inference": opts})["inference"]
         notes.append("原配置使用高性能档，本次已回到日用。预览确认模型后，可手动重新选择高性能。")
+
+
+def reset_stage_cuts(config, notes):
+    if config["inference"].get("stage_cuts"):
+        options = {k: v for k, v in config["inference"].items() if k != "stage_cuts"}
+        config["inference"] = normalize({"inference": options})["inference"]
+        notes.append("显卡已变化，已清除固定分层。请按新显卡顺序重新预览。")
 
 
 def reset_kv(config, notes):
@@ -680,6 +704,19 @@ def check_kv_plan(config, plan):
         raise Error("kv_mismatch", "引擎返回的 KV 精度、层数或占用不完整或不一致。请升级引擎后重新预览。")
 
 
+def check_stage_cuts(config, plan):
+    stages = plan.get("stages") or []
+    grants = config["gpus"]
+    bounds = [0, *config["inference"]["stage_cuts"], 40]
+    if (plan.get("prefill_helper") or len(stages) != len(grants) or len(bounds) != len(stages) + 1
+            or (len(stages) >= 3 and plan.get("resident_expert_layers") != 40)
+            or any(stage.get("gpu") != grant["gpu"] or stage.get("begin") != bounds[i]
+                   or stage.get("end") != bounds[i+1] or not 0 < stage.get("bytes", 0) <= (grant["vram_mib"] << 20)
+                   for i, (stage, grant) in enumerate(zip(stages, grants)))
+            or plan.get("vram_bytes") != sum(stage["bytes"] for stage in stages)):
+        raise Error("stage_mismatch", "引擎未按指定显卡顺序、切点和显存预算分配 40 层。请重新预览。")
+
+
 def check_inference(config, plan, devices=()):
     """Inspect both the engine's preview and its actual startup plan."""
     check_kv_plan(config, plan)
@@ -756,6 +793,8 @@ def check_inference(config, plan, devices=()):
         return
     if plan.get("model_id") != opts["model_id"]:
         raise Error("inference_model", "推理选项与当前模型不匹配，请重置推理参数后再预览。")
+    if opts.get("stage_cuts"):
+        check_stage_cuts(config, plan)
     if opts.get("wide_cache") and plan.get("prefill_window") != 4096:
         raise Error("wide_cache_mismatch", "引擎未采用 4096 行预填窗口，请核对预算或关闭单卡宽窗。")
     if opts.get("batch_verify") and not plan.get("batch_verify"):
@@ -796,6 +835,8 @@ def check_inference(config, plan, devices=()):
         if math == PERFORMANCE:
             check_staged_helpers(config, plan, devices, chain)
     mtp, lookup = opts["mtp"], opts["lookup"]
+    if mtp == "engine" and lookup is None:
+        return
     actual = "auto" if plan["adaptive_mtp"] else str(plan["mtp_max"])
     if (mtp != "engine" and mtp != actual) or (lookup is not None and lookup != plan["lookup_max"]):
         raise Error("draft_mismatch", "引擎计划与手动指定的草稿参数不符，请核对权重及预算。")
@@ -808,13 +849,17 @@ def local_path(path):
     return Path(path).resolve()
 
 
-def configuration(source, host, devices):
+def configuration(source, host, devices, *, require_weights=True):
     raw = normalize(source)
+    if not require_weights:
+        raw.setdefault("weights", "")
     if set(raw) != {"weights", "gpus", "goal", "port", "inference", *LEGACY_DEFAULTS, *LIMITS}:
         raise Error("invalid_config", "请提交完整的设备、预算、目标和模型路径。")
-    model = local_path(raw["weights"])
-    if not (model.is_dir() or (model.suffix.lower() == ".gguf" and model.is_file())):
-        raise Error("invalid_weights", "权重路径不存在，或文件不是 GGUF。")
+    if require_weights:
+        model = local_path(raw["weights"])
+        if not (model.is_dir() or (model.suffix.lower() == ".gguf" and model.is_file())):
+            raise Error("invalid_weights", "权重路径不存在，或文件不是 GGUF。")
+        raw["weights"] = str(model)
     check_limits(raw, host)
     if not isinstance(raw["gpus"], list) or not 1 <= len(raw["gpus"]) <= 4:
         raise Error("invalid_gpu", "请选择 1 到 4 张可用显卡。")
@@ -879,7 +924,7 @@ def configuration(source, host, devices):
             raise Error("invalid_draft_dir", "请选择本机已存在的 Flash RT 草稿目录。")
         opts["draft_dir"] = str(directory)
     integer(raw["port"], "port", 0, 65535)
-    return {**raw, "weights": str(model)}
+    return raw
 
 
 def serve_args(ae, config, profile=None, model_id=None, *, supports_kv=True):
@@ -931,6 +976,8 @@ def serve_args(ae, config, profile=None, model_id=None, *, supports_kv=True):
             if config["goal"] not in ("balanced", "decode") and 1024 < config["context"] <= 16384:
                 args.extend(["--window", "1024"])
     elif opts:
+        for cut in opts.get("stage_cuts", ()):
+            args.extend(["--stage-cut", str(cut)])
         if expert_pair(config):
             args.extend(["--sgemm", "--window", "512", "--prefill-slice", "512", "--batch-decode", "--no-prefix-cache"])
         elif matmul(config) in MIXED or opts.get("wide_cache") or (mode == "phase" and opts.get("prefill_helper")):

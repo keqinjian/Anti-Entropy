@@ -167,7 +167,11 @@ python tools/bunny.py trial @owner @test --probe --prior prior.json
 python tools/bunny_transfer_eval.py --source $sourceState --target $fixedState
 ```
 
-默认导出 `bunny-prior-v3`，含草稿深度和分阶段收益方向。兼容读取 v1、v2，给旧版工具可用 `--format bunny-prior-v2`。离线评估以固定选拔结果为目标，按 PCI 位置和任务排除重复样本。`--probes` 可用同配置的物理标定记录补齐缺测，`--goal decode` 可按解码重新评分。确实来自两台主机时加 `--separate-hosts`，源主机标定单独传 `--source-probes`。
+默认导出 `bunny-prior-v4`。除草稿深度和分阶段收益方向，还比较基线草稿策略、各卡最小显存余量、投影缓存变化和候选的驻留路径。跨机只带分档和胜平负。目标机仍需本地选拔和复测。兼容 v1–v3，给旧工具可用 `--format bunny-prior-v3`。
+
+离线评估以固定选拔结果为目标，按 PCI 位置和任务排除重复样本。`--probes` 可用同配置的物理标定记录补齐缺测，`--goal decode` 可按解码重新评分。确实来自两台主机时加 `--separate-hosts`，源主机标定单独传 `--source-probes`。
+
+Studio 的[本机标定与分层对照](../docs/preview.md#tune)使用同一套探针。主动搜索会在报告中写入 `calibration_source`，分别以 `cache`、`probe` 和 `fallback` 标识复用记录、现场测量和跳过探测。快速试验优先保留推理时间，探测最多占剩余时间的 10%，上限 10 秒。更换引擎或设备后请重新测量。
 
 `economy.stages` 记录各阶段估算。`deferred` 表示暂缓，保留基线。`economy.realized` 用实付校准时长和留出测量推算未来净收益，是否允许应用仍看 `decision.status`。投机成本诊断可用 `python tools/bunny_draft.py 报告.json`，只分析配置可比的自动档和成本档。[实测及复算](../docs/tuning.md#m5ap)。
 

@@ -227,7 +227,7 @@ public:
             throw std::invalid_argument("replicas must partition --gpu and --parallel, with a core per group");
         if (features(model).id!="qwen4-35b-a3b" || base.matmul!=MatmulMode::strict ||
             !base.batch_verify || !base.batch_decode || base.kv_pool_tokens || base.cpu_experts ||
-            base.prefill_helper || !base.prefill_cuts.empty() || base.split)
+            base.prefill_helper || !base.prefill_cuts.empty() || base.split || !base.stage_cuts.empty())
             throw std::invalid_argument("replicas need strict Qwen4, --batch-verify and private KV");
 
         using detail::Json;

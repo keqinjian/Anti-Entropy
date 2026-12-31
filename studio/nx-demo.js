@@ -17,7 +17,7 @@ window.nxDemo = (() => {
         dual_profiles:['wide-cache','compact','prefill-helper','primary'], trial_min_context:8192, api_key:'local',
         codec_policies:['baseline','residency','representation','joint','phase','mapped'], cpu_gate_option:true, batch_verify_option:true,
         replica_option:true, triple_replica_option:false, prefill_helper:true, prefill_cuts:true, performance_mode:'staged', draft_lookup_max:30,
-        has_nextn:true, recommend:true, quick:{seconds:180, max_runs:6, goal:'complete'}, quick_min_context:8192};
+        has_nextn:true, recommend:true, calibrate:true, quick:{seconds:180, max_runs:6, goal:'complete'}, quick_min_context:8192};
     const RESIDENT = {baseline:28, residency:34, representation:31, joint:36, phase:40, mapped:26};
     const config = {weights:WEIGHTS, gpus:[{gpu:0, vram_mib:21504}, {gpu:1, vram_mib:14336}], ram_mib:49152, pinned_mib:4096, reserve_mib:512,
         cores:12, context:32768, max_tokens:8192, parallel:2, goal:'balanced', port:0, inference:{}, kv_pool_tokens:0, kv_format:'f32', codec_policy:'baseline'};
@@ -324,8 +324,19 @@ window.nxDemo = (() => {
             finish(t, {notes:[`原显存上限为 ${vram_mib.join(' / ')} MiB。请重新选择本机模型和显卡。`, '仅导入资源偏好，原设备的测量和激活记录不会迁移。']});
             return t;
         },
+        calibrate:({config:c}) => {
+            const t = begin('calibrate', '模拟硬件标定');
+            after(800, () => {
+                const rows = c.gpus.map(({gpu}) => ({gpu, sm:devices[gpu].sm, device_gbps:gpu ? 630 : 862,
+                    fp32_tflops:gpu ? 42 : 70, copy_gbps:gpu ? 12.4 : 23.2, mapped_gbps:gpu ? 11.5 : 20.8}));
+                state.hardware = {source:'local', demo:true, rows, cores:c.cores, gpus:rows.map(r => r.gpu),
+                    elapsed_ms:800, measured_unix:Date.now() / 1000, device_mib:64, pinned_mib:Math.min(c.pinned_mib, 64)};
+                finish(t, state.hardware, '模拟标定完成');
+            });
+            return t;
+        },
         recommend:({config:c}) => {
-            const t = begin('recommend', '比较三档');
+            const t = begin('recommend', '比较方案');
             after(900, () => {
                 const tier = (kind, title, reason, ram, ctx, scale) => {
                     const cfg = {...structuredClone(c), parallel:1, kv_format:'f32', inference:{}, codec_policy:'baseline', ram_mib:ram, context:ctx,
@@ -333,7 +344,7 @@ window.nxDemo = (() => {
                     try { return {kind, title, reason, ok:true, config:cfg, plan:planFor(cfg)}; }
                     catch (error) { return {kind, title, reason, ok:false, error:{message:error.message}}; }
                 };
-                finish(t, {recommendations:[tier('balanced', '均衡', '保留常用上下文与缓存，适合日常对话和代码。', 49152, 32768, 1),
+                finish(t, {config:c, hardware:state.hardware, recommendations:[tier('balanced', '均衡', '保留常用上下文与缓存，适合日常对话和代码。', 49152, 32768, 1),
                     tier('speed', '速度优先', '多留专家缓存与锁页内存，减少生成时的权重搬运。', 57344, 16384, 1),
                     tier('economy', '节省资源', '收紧显存与内存，给其他程序留出空间。', 32768, 8192, .78)]}, '比较完成');
             });

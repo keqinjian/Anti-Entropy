@@ -478,7 +478,7 @@ class Workspace:
                     argv += ["--recheck"]
                 if search == "fixed":
                     argv += ["--reload-each"]
-                elif not quick and bunny.search.probe_path(self.ae).is_file():
+                elif (not quick or action == "trial") and bunny.search.probe_path(self.ae).is_file():
                     argv += ["--probe"]
             name = data.get("candidate")
             if name not in (None, "", "auto"):
@@ -513,7 +513,7 @@ class Workspace:
             args.visible_devices = [visible[gpu] for gpu in self.cards]
         return args
 
-    def execute(self, action, data, observer, recent=(), *, v2=False):
+    def execute(self, action, data, observer, recent=(), *, v2=False, calibration=None):
         command = "plan" if action == "trial_plan" else action
         quick = data.get("quick", False)
         if type(quick) is not bool or (quick and command not in ("plan", "trial")):
@@ -525,6 +525,9 @@ class Workspace:
             args.recent_trials = [row["trial"] for row in recent if not row.get("aborted")]
             if v2 and command in ("plan", "trial"):
                 args.observations = self.history(self.active()["profile"])["buckets"]
+                if args.search == "active":
+                    args.quick = quick
+                    args.calibration = calibration
             try:
                 result = bunny.execute(args)
             except ValueError as exc:
@@ -542,6 +545,7 @@ class Workspace:
             base = result["baseline"]
             return dict(config=self.config, quick=quick, candidate=data.get("candidate") or "auto", plans=plans,
                         goal=args.goal, seconds=args.seconds, search=result.get("search"), probe=args.probe,
+                        calibration_source=result.get("calibration_source"),
                         recheck=args.recheck, workload=result.get("workload"), economy=result.get("economy"),
                         horizon=args.horizon, load_span=args.load_span,
                         max_runs=args.max_runs, baseline=dict(profile=base["profile"], revision=base["revision"]),

@@ -41,6 +41,22 @@ class RecommendApiTest(unittest.TestCase):
         self.check.assert_called_once_with(Path(self.app.config["weights"]), require_qwen4=True)
         probe.assert_not_called()
 
+    def test_measurement_is_weight_independent_and_does_not_replace_deployment(self):
+        app = self.app
+        empty = dict(app.config, weights="", cores=4)
+        result = dict(source="local", gpus=[1], rows=[dict(gpu=1, sm=89)])
+        approved = app.config
+        with patch.object(app.calibration, "measure", return_value=result) as measure:
+            self.assertEqual(self.submit("calibrate", config=empty)["result"], result)
+            self.assertEqual(app.snapshot()["hardware"], result)
+            self.assertIs(app.config, approved)
+            self.check.assert_not_called()
+            app.service = Mock()
+            app.service.child.poll.return_value = None
+            app.service.call.return_value = dict(status="busy")
+            self.assertEqual(self.submit("calibrate", config=empty)["code"], "model_loaded")
+            measure.assert_called_once()
+
     def test_candidates_are_native_previews_and_cannot_replace_a_deployment(self):
         live = dict(self.card, free_bytes=10 << 30)
         plan = dict(model_id=native.QWEN, matmul="strict", parallel=1, kv_format="f32",

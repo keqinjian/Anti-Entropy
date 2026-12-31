@@ -61,7 +61,7 @@ const L = {
         drain:'排空请求', resume:'恢复接单', trial_plan:'预览试验', trial:'运行试验', activate:'应用策略', rollback:'撤回策略',
         learning:'本地学习', chat:'发送请求', cancel:'取消任务', save_config:'保存配置', load_config:'载入配置',
         import_config:'导入偏好', delete_config:'删除配置', pick_weights:'选择权重',
-        check_weights:'核对权重', recommend:'比较三档'},
+        check_weights:'核对权重', calibrate:'硬件标定', recommend:'比较方案', layout_trial:'分层实测'},
     models: {'qwen4-35b-a3b':'Qwen4 35B A3B', 'ternary-bonsai-2.5-27b':'Bonsai 27B', 'ternary-bonsai-2-2b':'Bonsai 2B',
         'qwen3.8-flash-next-q8g':'Flash Next Q8G'},
     endings: {stop:'完成', length:'达到上限', cancelled:'已取消', canceled:'已取消', error:'失败', tool_calls:'工具调用'},
@@ -236,7 +236,7 @@ const nx = (() => {
         return html`<div class="ban" data-tone="${running ? 'busy' : failed ? 'err' : 'ok'}">
             ${running ? html`<i class="spin"></i>` : ic(failed ? 'alert' : 'check')}
             <div><b>${L.actions[t.action] || t.action} · ${running ? '进行中' : failed ? (t.code === 'cancelled' ? '已取消' : '失败') : '完成'}</b>${message ? html`　<span class="muted">${message}</span>` : ''}</div>
-            ${running && t.action === 'trial' ? html`<button class="b sm dan" data-cancel-task="${t.id}">取消试验</button>` : ''}
+            ${running && ['trial','layout_trial'].includes(t.action) ? html`<button class="b sm dan" data-cancel-task="${t.id}">取消试验</button>` : ''}
             ${running ? '' : html`<button class="nx-iconbtn" data-dismiss-task aria-label="收起">${ic('close')}</button>`}
         </div>`;
     }

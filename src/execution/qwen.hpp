@@ -92,6 +92,7 @@ struct Request {
     std::vector<unsigned> prefill_cuts; // Optional exclusive layer ends in helper order.
     bool park_refills=false; // Let a lone cached suffix yield between layer groups.
     bool flash_ahead=false; // Preview the next verified batch on the idle front stage.
+    std::vector<unsigned> stage_cuts; // Exclusive Qwen4 layer ends in GPU grant order, excluding the last stage.
 };
 
 struct Completion {

@@ -358,7 +358,43 @@ void check_residency() {
     if (!cache.contains(3)) throw std::runtime_error("lost migrated expert history");
 }
 
+void check_stage_cuts() {
+    using namespace ae::qwen;
+    Request r;
+    if (fixed_stages(r,3)) throw std::runtime_error("automatic partition disabled");
+    r.stage_cuts={2,21,39};
+    if (fixed_stages(r,4)!=StageCuts{0,2,21,39,40}) throw std::runtime_error("wrong four-stage cuts");
+    auto reject=[&](size_t count) {
+        try { fixed_stages(r,count); }
+        catch (const std::invalid_argument&) { return; }
+        throw std::runtime_error("invalid stage cuts accepted");
+    };
+    reject(3);
+    const std::vector<unsigned> invalid[]={{1,20},{20,40},{9,9},{13,12}};
+    for (const auto& cuts:invalid) {
+        r.stage_cuts=cuts;
+        reject(3);
+    }
+    r.stage_cuts={9,26};
+    if (fixed_stages(r,3)!=StageCuts{0,9,26,40}) throw std::runtime_error("wrong three-stage cuts");
+    r.prefill_helper=true;
+    reject(3);
+    r.prefill_cuts.swap(r.stage_cuts);
+    if (fixed_stages(r,3)!=StageCuts{0,40}) throw std::runtime_error("helper split the primary");
+    r=Request{};
+    r.stage_cuts={18};
+    const auto dual=fixed_stages(r,2);
+    r.stream_owner=1;
+    reject(2);
+    r.stream_owner=0;
+    r.split=18;
+    reject(2);
+    r.stage_cuts.clear();
+    if (dual!=StageCuts{0,18,40} || dual!=fixed_stages(r,2)) throw std::runtime_error("dual split mismatch");
+}
+
 int main() try {
+    check_stage_cuts();
     check_residency();
     host_tiers();
     exchange_batch();
