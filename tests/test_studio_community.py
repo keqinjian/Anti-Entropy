@@ -24,7 +24,7 @@ def sample(*passed):
 
 
 def catalog(*rows):
-    return json.dumps(dict(format="ae-catalog-v1", records=rows)).encode()
+    return json.dumps(dict(format=community.FORMAT, records=rows)).encode()
 
 
 class Reply(BytesIO):
@@ -59,7 +59,7 @@ class CommunityTest(unittest.TestCase):
         body = catalog(*rows, rows[1])
         self.fetch(body, **{"Content-Length": str(len(body))})
         self.connect.assert_called_once_with("keqinjian.github.io", timeout=community.TIMEOUT)
-        self.conn.request.assert_called_once_with("GET", "/Anti-Entropy-Observatory/data.json",
+        self.conn.request.assert_called_once_with("GET", "/Anti-Entropy-Observatory/data-v2.json",
                                                   headers={"Accept": "application/json"})
         self.assertCountEqual(self.store.records, [row["report"] for row in rows])
         restored = community.Community(self.root)
@@ -82,6 +82,17 @@ class CommunityTest(unittest.TestCase):
                 self.fetch(catalog(sample(True, True), bad))
             self.assertEqual(self.store.records, [sample()["report"]])
             self.assertEqual(self.store.path.read_bytes(), saved)
+
+    def test_old_cache_remains_available_without_a_download(self):
+        record = sample()
+        record["report"]["engine"] = observation.LEGACY_ENGINE
+        record["id"] = observation.digest(record["report"])
+        self.root.mkdir()
+        self.store.path.write_bytes(json.dumps(dict(format="ae-catalog-v1", records=[record])).encode())
+        restored = community.Community(self.root)
+        self.assertEqual(restored.records, [record["report"]])
+        self.assertIsNone(restored.prior())
+        self.connect.assert_not_called()
 
     def test_no_redirect_and_bounded_download(self):
         body = catalog()

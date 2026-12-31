@@ -1,6 +1,7 @@
 #include "codec/ple.hpp"
 #include "codec/sparse_views.hpp"
 #include "core/workers.hpp"
+#include "flash/grids.hpp"
 #include "model/qwen_text.hpp"
 #include <algorithm>
 #include <bit>
@@ -17,6 +18,27 @@
 namespace ae {
 namespace {
 constexpr auto name="per_layer_token_embd.weight";
+constexpr size_t iq4_bytes=4*18;
+
+// IQ4_NL already uses a half scale per 32 columns. Its signed codebook
+// values fit in Q8 exactly, so no floating point rescaling is necessary.
+void pack_row(const std::byte* src,size_t stride,Packed& dst) {
+    if (stride==sizeof(Packed)) {
+        std::memcpy(dst.data(),src,sizeof(Packed));
+        return;
+    }
+    for (int b=0;b<4;++b) {
+        const auto* block=reinterpret_cast<const unsigned char*>(src)+18*b;
+        auto* out=dst.data()+34*b;
+        std::memcpy(out,block,2);
+        for (int i=0;i<16;++i) {
+            const auto pair=block[2+i];
+            out[2+i]=static_cast<unsigned char>(flash::grid::iq4[pair&15]);
+            out[18+i]=static_cast<unsigned char>(flash::grid::iq4[pair>>4]);
+        }
+    }
+}
+
 float fp16(unsigned bits) {
     unsigned mag=bits&32767, exponent=mag>>10;
     if (!exponent) return float(int(mag)) * (bits&32768 ? -0x1p-24f : 0x1p-24f);
@@ -40,10 +62,16 @@ void expand(const Tile& tile,Expanded& dst) {
 
 PleTable::~PleTable()=default;
 
+size_t PleTable::source_stride(const Tensor& tensor) {
+    if (tensor.dims.size()!=2 || tensor.dims[0]!=128) return 0;
+    if (tensor.type=="Q8_0") return sizeof(Packed);
+    if (tensor.type=="IQ4_NL") return iq4_bytes;
+    return 0;
+}
+
 PleTable::PleTable(const Model& m,size_t slots,size_t mapping,unsigned readers)
-    : file_(m.owner(name).path), table_(m.find(name)), slots_(slots) {
-    if (table_.type!="Q8_0" || table_.dims.size()!=2 || table_.dims[0]!=128)
-        throw std::runtime_error("expected Q8_0 PLE rows of width 128");
+    : file_(m.owner(name).path), table_(m.find(name)), stride_(source_stride(table_)), slots_(slots) {
+    if (!stride_) throw std::runtime_error("expected Q8_0 or IQ4_NL PLE rows of width 128");
     if (mapping>=table_.bytes) view_=std::make_shared<ReadView>(file_,table_.offset,table_.bytes);
     else window_=mapping;
 #ifdef _WIN32
@@ -54,7 +82,8 @@ PleTable::PleTable(const Model& m,size_t slots,size_t mapping,unsigned readers)
 }
 
 PleTable::PleTable(const Model& m,const PleTable& source)
-    : file_(m.owner(name).path),view_(source.view_),table_(source.table_),slots_(source.slots_.size()) {}
+    : file_(m.owner(name).path),view_(source.view_),table_(source.table_),
+      stride_(source.stride_),slots_(source.slots_.size()) {}
 
 void PleTable::read(const RowIds& ids,Tile& dst) {
     for (int j=0;j<16;++j) {
@@ -65,10 +94,15 @@ void PleTable::read(const RowIds& ids,Tile& dst) {
             ++stats.hits;
             continue;
         }
-        auto offset=table_.offset+sizeof(Packed)*id;
-        if (view_) std::memcpy(dst[j].data(),view_->data()+sizeof(Packed)*id,sizeof(Packed));
-        else file_.read(offset,dst[j].data(),sizeof(Packed));
-        stats.page_spans+=1+((offset%4096+sizeof(Packed))>4096);
+        const auto offset=table_.offset+stride_*id;
+        if (view_) pack_row(view_->data()+stride_*id,stride_,dst[j]);
+        else if (stride_==sizeof(Packed)) file_.read(offset,dst[j].data(),sizeof(Packed));
+        else {
+            std::array<std::byte,iq4_bytes> raw;
+            file_.read(offset,raw.data(),raw.size());
+            pack_row(raw.data(),raw.size(),dst[j]);
+        }
+        stats.page_spans+=1+(offset%4096+stride_>4096);
         slots_.put(id,dst[j].data());
     }
 }
@@ -95,13 +129,13 @@ void PleTable::gather(const qwen::PleIndex& index,std::span<const int> history,s
                     if (unsigned(id)>=table_.dims[1] || slots_.contains(id)) continue;
                     size_t k=0;
                     while (k<i && block[k][j]!=id) ++k;
-                    if (k==i) misses[count++]=view_->data()+sizeof(Packed)*id;
+                    if (k==i) misses[count++]=view_->data()+stride_*id;
                 }
             }
             const unsigned team=std::min(readers_,(count+3)/4);
             auto prefetch=[&](unsigned lane) {
                 codec::RowHints hints;
-                for (unsigned i=lane;i<count;i+=team) hints.add(misses[i],sizeof(Packed));
+                for (unsigned i=lane;i<count;i+=team) hints.add(misses[i],stride_);
                 hints.flush();
             };
             if (team>1) {
@@ -133,7 +167,7 @@ void PleTable::gather(const qwen::PleIndex& index,std::span<const int> history,s
             for (size_t i=0;i<n;++i) {
                 block[i]=ids_at(lo+i);
                 for (int id:block[i]) if (unsigned(id)<table_.dims[1])
-                    hints.add(view_->data()+sizeof(Packed)*id,sizeof(Packed));
+                    hints.add(view_->data()+stride_*id,stride_);
             }
             hints.flush();
             for (size_t i=0;i<n;++i) read(block[i],dst[lo+i]);
@@ -158,13 +192,22 @@ void PleTable::gather(const qwen::PleIndex& index,std::span<const int> history,s
         }
     }
     std::ranges::sort(pending_,{},&Row::id);
-    codec::sparse_views(file_,table_.offset,table_.bytes,sizeof(Packed),std::span(pending_),window_/2,
+    // Every occurrence of a repeated n-gram missed the cache before this
+    // sweep. Decode its first occurrence once, in the destination tile.
+    Row previous{-1,0};
+    codec::sparse_views(file_,table_.offset,table_.bytes,stride_,std::span(pending_),window_/2,
         [&](Row r,const std::byte* src) {
-            auto* row=dst[r.offset/16][r.offset%16].data();
-            std::memcpy(row,src,sizeof(Packed));
-            slots_.put(r.id,row);
-            const auto off=table_.offset+uint64_t(r.id)*sizeof(Packed);
-            stats.page_spans+=1+(off%4096+sizeof(Packed)>4096);
+            auto& row=dst[r.offset/16][r.offset%16];
+            if (r.id==previous.id) {
+                row=dst[previous.offset/16][previous.offset%16];
+                ++stats.hits;
+                return;
+            }
+            previous=r;
+            pack_row(src,stride_,row);
+            slots_.put(r.id,row.data());
+            const auto off=table_.offset+uint64_t(r.id)*stride_;
+            stats.page_spans+=1+(off%4096+stride_>4096);
         });
 }
 
@@ -185,7 +228,7 @@ void bench_ple(const Host& host,const Limits& limits,const Model& model,std::spa
         auto us=elapsed(start);
         const auto n=table.stats.rows,hits=table.stats.hits,pages=table.stats.page_spans;
         std::cout << "{\"table_pass\":" << pass << ",\"rows\":" << n << ",\"hits\":" << hits
-                  << ",\"file_bytes\":" << (n-hits)*sizeof(Packed)
+                  << ",\"file_bytes\":" << (n-hits)*PleTable::source_stride(model.find(name))
                   << ",\"page_spans_4k\":" << pages << ",\"us\":" << us << "}\n";
     }
     std::vector<Expanded> ref(tokens.size());

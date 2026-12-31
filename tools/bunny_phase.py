@@ -10,6 +10,11 @@ from math import ceil, floor, isfinite
 from pathlib import Path
 from statistics import mean
 
+if __package__:
+    from .bunny_placement import resident_via_embedding
+else:
+    from bunny_placement import resident_via_embedding
+
 
 WARMUP_STEPS = 32
 LONG_PROBE = 96
@@ -101,10 +106,11 @@ def trial_options(common, name):
 
 def layout_applied(name, plan):
     policy, sep, goal = name.partition("@")
+    full = policy in ("elastic", "mapped") and resident_via_embedding(plan)
     return (plan["codec_policy"] == policy and (not sep or plan.get("goal") == goal)
             and "unchanged:" not in plan["codec_decision"]
-            and (policy != "elastic" or plan.get("elastic_slots", 0) > 0)
-            and (policy not in ("mapped", "adaptive") or plan.get("mapped_expert_bytes", 0) > 0)
+            and (policy != "elastic" or full or plan.get("elastic_slots", 0) > 0)
+            and (policy not in ("mapped", "adaptive") or full or plan.get("mapped_expert_bytes", 0) > 0)
             and (policy != "adaptive" or plan.get("adaptive_layers", 0) > 0))
 
 
@@ -172,7 +178,8 @@ def inadmissible(name, run, base, limits):
                     + plan.get("embedding_staging_bytes", 0) <= plan["pinned_bytes"] <= pinned <= limits["pinned"])
             or plan.get("embedding_staging_bytes", 0) < 0
             or not 0 <= plan.get("file_embedding_bytes", 0) <= plan.get("ssd_backing_bytes", 0)
-            or plan["host_weights"] + plan["ple_mapping_bytes"] + pinned > limits["ram"]):
+            or max(plan.get("peak_host_bytes", 0),
+                   plan["host_weights"] + plan["ple_mapping_bytes"] + pinned) > limits["ram"]):
         return "plan outside budget or not an independent stream"
     if not same_answer(base, run):
         return "output changed"

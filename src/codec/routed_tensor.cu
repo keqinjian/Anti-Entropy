@@ -1,4 +1,5 @@
 #include "codec/q6x4.detail.cuh"
+#include "codec/quant_k.detail.cuh"
 #include "codec/signed_digits.cuh"
 #include "codec/gated.cuh"
 #include "codec/dense.cuh"
@@ -15,8 +16,13 @@ using detail::q6x4::Tile;
 template<int limbs>
 struct Codes { int4 x[limbs][16]; };
 
-template<int K,int limbs>
-__global__ void compress(const float* x,Codes<limbs>* q,float* scales,const int* order) {
+// Q4_K has a second (subtractive) block scale. Cache the eight exact-input
+// group sums with each row so all 2048 output channels reuse them.
+template<class T> inline constexpr int scale_pitch=std::is_same_v<T,Q4> ? 9 : 1;
+
+template<int K,int limbs,bool native=false,bool affine=false>
+__global__ void compress(const float* x,Codes<limbs>* q,float* scales,const int* order,
+                         const Routes* top=nullptr,const int* slots=nullptr) {
     // Read the end of a 64 MiB hidden panel while those routes are still hot.
     // The first Down slice then starts on the most recently written codes.
     constexpr unsigned bytes_per_block=4*256*sizeof(float);
@@ -24,7 +30,13 @@ __global__ void compress(const float* x,Codes<limbs>* q,float* scales,const int*
     const int lane=threadIdx.x, id=4*(reverse?gridDim.x-1-blockIdx.x:blockIdx.x)+threadIdx.y;
     // Gate/up share a token across experts. Down consumes each routed row
     // once per output tile, so gather it once here in expert order.
-    const int source=K==512 ? 2*order[id/2]+id%2 : id;
+    const int route=K==512 ? order[id/2] : 0;
+    if constexpr (native && K==512) {
+        // A negative slot belongs to a CPU worker. Its activation never
+        // enters this buffer and its final contribution is joined later.
+        if (slots && slots[top[route/8].ids[route%8]]<0) return;
+    }
+    const int source=K==512 ? 2*route+id%2 : id;
     const auto* row=reinterpret_cast<const float4*>(x)+source*64;
     float4 f[2]={row[lane],row[32+lane]};
     float maximum=0;
@@ -36,7 +48,17 @@ __global__ void compress(const float* x,Codes<limbs>* q,float* scales,const int*
     #pragma unroll
     for (int i=16;i;i>>=1) maximum=fmaxf(maximum,__shfl_xor_sync(~0u,maximum,i));
     float scale=maximum/127.f;
-    if (!lane) scales[id]=scale;
+    if constexpr (affine) {
+        if (!lane) scales[9*id]=scale;
+        #pragma unroll
+        for (int j=0;j<2;++j) {
+            const auto v=f[j];
+            float sum=(v.x+v.y)+(v.z+v.w);
+            #pragma unroll
+            for (int k=4;k;k>>=1) sum+=__shfl_xor_sync(~0u,sum,k,8);
+            if (!(lane&7)) scales[9*id+1+4*j+lane/8]=sum;
+        }
+    } else if (!lane) scales[id]=scale;
     #pragma unroll
     for (int b=0;b<limbs;b++) {
         const float inv=scale==0 ? 0 : 1.f/scale;
@@ -99,6 +121,22 @@ struct Dot16 {
         accumulate(a.z,a.w,v);
     }
 
+    // IQ groups share one scale across all 32 columns. Apply it once to
+    // the exact integer dot instead of scaling the two K16 fragments.
+    __device__ __forceinline__ void add32(int4 a,Group16 u,Group16 v) {
+#if __CUDA_ARCH__ >= 800
+        int4 p;
+        asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+            "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%10,%10,%10};"
+            : "=r"(p.x),"=r"(p.y),"=r"(p.z),"=r"(p.w)
+            : "r"(a.x),"r"(a.y),"r"(a.z),"r"(a.w),"r"(u.bits),"r"(v.bits),"r"(0));
+        sum[0]+=p.x*u.even;
+        sum[1]+=p.y*u.odd;
+        sum[2]+=p.z*u.even;
+        sum[3]+=p.w*u.odd;
+#endif
+    }
+
     __device__ __forceinline__ float value(int j) const { return float(sum[j]); }
 };
 
@@ -135,20 +173,98 @@ __device__ __forceinline__ void copy_scale(T* dst,const T* src) {
     asm volatile("cp.async.ca.shared.global [%0],[%1],%2;" ::
                  "r"(ptr),"l"(src),"n"(bytes) : "memory");
 }
+#endif
 
-template<int K,int active,int N,int limbs,int groups>
+#if __CUDA_ARCH__ == 700 || __CUDA_ARCH__ >= 800
+// Q6_K blocks are 210 bytes, but both projection row pitches are even
+// multiples of 210. Odd sub-blocks straddle two aligned 32-bit words.
+// Read each warp's MMA fragment in place, keeping the slot in GGUF order.
+struct Q6Words {
+    const unsigned* data;
+    bool odd;
+    __device__ __forceinline__ Q6Words(const Q6* block,int sb)
+        : data(reinterpret_cast<const unsigned*>(reinterpret_cast<const u8*>(block)-2*(sb&1))),
+          odd(sb&1) {}
+    __device__ __forceinline__ unsigned operator[](int i) const {
+        const unsigned lo=data[i];
+        return odd ? __byte_perm(lo,data[i+1],0x5432) : lo;
+    }
+};
+#endif
+
+// IQ codebooks already hold signed-byte magnitudes and integer group gains.
+// Keep both in registers. A full 256-column dot stays below 2^28, including
+// the negative codes and signed gains of IQ4_XS.
+template<class T>
+inline constexpr bool indexed_bank=std::is_same_v<T,IQ3XXS> || std::is_same_v<T,IQ3S> ||
+                                   std::is_same_v<T,IQ4XS> || std::is_same_v<T,Q4>;
+
+template<class T>
+__device__ __forceinline__ float block_gain(const T& b) {
+    return __half2float(b.d)*(std::is_same_v<T,IQ3XXS> ? .25f : 1.f);
+}
+
+__device__ __forceinline__ int iq_scale(const Q4& b,int g) {
+    const auto* s=b.scales;
+    return g<4 ? s[g]&63 : (s[g+4]&15)+16*(s[g-4]>>6);
+}
+
+// Center the four-bit code around eight. The small affine remainder
+// multiplies the original FP32 group sum once per 32 inputs.
+__device__ __forceinline__ float affine_sum(const Q4& b,const float* sums) {
+    const auto* s=b.scales;
+    float z=0;
+    #pragma unroll
+    for (int g=0;g<8;++g) {
+        const int m=g<4 ? s[g+4]&63 : (s[g+4]>>4)+16*(s[g]>>6);
+        const float c=8.f*__half2float(b.d)*iq_scale(b,g)-__half2float(b.m)*m;
+        z=fmaf(c,sums[g],z);
+    }
+    return z;
+}
+
+template<class T>
+__device__ __forceinline__ int iq_scale(const T& b,int g) {
+    if constexpr (std::is_same_v<T,IQ3XXS>) return 1+2*(b.tags[2*g+1]>>12);
+    else if constexpr (std::is_same_v<T,IQ3S>) return 1+2*((b.scales[g/2]>>(4*(g&1)))&15);
+    else return ((b.low[g/2]>>(4*(g&1)))&15)+16*((b.high>>(2*g))&3)-32;
+}
+
+template<class T>
+__device__ __forceinline__ unsigned iq_codes(const T& b,int g,int q) {
+    if constexpr (std::is_same_v<T,Q4>) {
+        const auto bits=reinterpret_cast<const unsigned*>(b.qs)[8*(g/2)+q];
+        const auto lo=(bits>>(4*(g&1)))&0x0f0f0f0fu;
+        return (lo+0x78787878u)^0x80808080u;
+    } else if constexpr (std::is_same_v<T,IQ4XS>) {
+        unsigned bits=0;
+        #pragma unroll
+        for (int i=0;i<4;++i)
+            bits|=(unsigned(iq4_code(b.qs+16*g,4*q+i))&255)<<(8*i);
+        return bits;
+    } else {
+        float unused;
+        unsigned signs;
+        const unsigned bits=iq3_word(b,g,q,unused,signs);
+        const unsigned flip=((((signs&15)*0x10204080u)&0x80808080u)>>7)*255u;
+        return __vsub4(bits^flip,flip);
+    }
+}
+
+#if __CUDA_ARCH__ == 700
+#include "codec/routed_volta.cuh"
+#elif __CUDA_ARCH__ >= 800
+template<int K,int active,int N,int limbs,int groups,class Bank>
 __device__ __forceinline__ void joint_product(
-    const Tile* weights,int bank,const Codes<limbs>* x,const float* scales,const int* ids,int n,
+    const Bank* weights,int bank,const Codes<limbs>* x,const float* scales,const int* ids,int n,
     int4 (&codes)[limbs][N][16],float (&sum)[N/16][4],HalfTile* halves,Factors<N,groups>* factors) {
     constexpr bool eight=active==8;
     constexpr int height=eight?8:16, tiles=active/height;
     static_assert(active<=N && active%height==0 && N%32==0);
     constexpr int pitch=K/256;
+    constexpr bool native=!std::is_same_v<Bank,Tile>;
     const int lane=threadIdx.x, warp=threadIdx.y, group=lane/4, q=lane%4;
-    const int row=4*warp+lane/8, col=lane%8, part=lane/16, side=(lane/8)%2;
-    // A quartet starts at a multiple of pitch. All 2 or 8 blocks stay in one Tile.
-    const int base=bank+part*pitch;
-    const auto& tile=weights[base/8];
+    const int row=4*warp+lane/8, col=lane%8;
     // Reuse each source-row offset across all column blocks and both halves.
     int offset[(active+31)/32];
     #pragma unroll
@@ -162,8 +278,10 @@ __device__ __forceinline__ void joint_product(
             for (int i=0;i<active;i+=32) if (row+i<active)
                 q6x4::copy16(&factors->x[(row+i)*8+((4*col)^(row&4))],scales+offset[i/32]+4*col);
         }
-        if (lane%16<4)
-            q6x4::copy16(&factors->w[warp][part*8+2*col],&tile.factors[2*col]);
+        if constexpr (!native) if (lane%16<4) {
+            const int part=lane/16, base=bank+part*pitch;
+            q6x4::copy16(&factors->w[warp][part*8+2*col],&weights[base/8].factors[2*col]);
+        }
     }
     auto queue=[&](int sb,int h) {
         // Eight lanes cover a half-row. At 64 routes each lane stages
@@ -177,15 +295,20 @@ __device__ __forceinline__ void joint_product(
             #pragma unroll
             for (int d=0;d<limbs;d++)
                 q6x4::copy16(&codes[d][r][8*h+(col^(r%8))],&input.x[d][8*h+col]);
-            if (groups==1 && !h && !col) copy_scale(&factors[sb%2].x[r],scales+index);
+            if (groups==1 && !h && !col) copy_scale(&factors[sb%2].x[r],scales+scale_pitch<Bank>*index);
         }
 
-        auto& dst=halves[h];
-        const int g=base%8+sb;
-        stream_weight<limbs>(&dst.bits[warp][part][side][col],&tile.bits[g][2*h+side][2*col]);
-        if (!side) stream_weight<limbs>(&dst.bits[warp][part][2][col],&tile.bits[g][4+h][2*col]);
-        if (lane%16<2) stream_weight<limbs>(&dst.scales[warp][part][4*col],&tile.scales[g][8*h+4*col]);
-        if (groups==1 && !h && !col && !side) copy_scale(&factors[sb%2].w[warp][part],&tile.factors[g]);
+        if constexpr (!native) {
+            // Both the 2- and 8-block quartets fit within one Tile.
+            const int part=lane/16, side=(lane/8)%2, base=bank+part*pitch;
+            auto& dst=halves[h];
+            const auto& tile=weights[base/8];
+            const int g=base%8+sb;
+            stream_weight<limbs>(&dst.bits[warp][part][side][col],&tile.bits[g][2*h+side][2*col]);
+            if (!side) stream_weight<limbs>(&dst.bits[warp][part][2][col],&tile.bits[g][4+h][2*col]);
+            if (lane%16<2) stream_weight<limbs>(&dst.scales[warp][part][4*col],&tile.scales[g][8*h+4*col]);
+            if (groups==1 && !h && !col && !side) copy_scale(&factors[sb%2].w[warp][part],&tile.factors[g]);
+        }
         asm volatile("cp.async.commit_group;" ::: "memory");
     };
 
@@ -195,24 +318,52 @@ __device__ __forceinline__ void joint_product(
         Dot16<eight> dots[limbs][tiles];
         #pragma unroll
         for (int h=0;h<2;++h) {
+            unsigned packed[2][3];
+            [[maybe_unused]] unsigned even[2],odd[2];
+            if constexpr (std::is_same_v<Bank,Q6>) {
+                // A lane contributes four K values from one output channel
+                // and receives a pair of channels from MMA.
+                const auto* start=weights+4*bank+sb;
+                const Q6Words row(start+group*pitch,sb);
+                #pragma unroll
+                for (int k=0;k<2;++k) {
+                    packed[k][0]=row[16*h+4*k+q];
+                    packed[k][1]=row[16*h+4*k+q+8];
+                    packed[k][2]=row[32+8*h+4*k+q];
+                    even[k]=Q6Words(start+2*q*pitch,sb)[48+2*h+k];
+                    odd[k]=Q6Words(start+(2*q+1)*pitch,sb)[48+2*h+k];
+                }
+            }
             // Retire readers of the other half before queuing its next write.
             q6x4::wait_tile();
             if (!h) queue(sb,1);
             else if (sb+1<pitch) queue(sb+1,0);
-            const auto& src=halves[h];
-            unsigned packed[2][3];
-            #pragma unroll
-            for (int k=0;k<2;++k) {
+            if constexpr (!native) {
                 #pragma unroll
-                for (int u=0;u<3;++u)
-                    packed[k][u]=transpose4(src.bits[warp][group/4][u][4*k+q],group%4);
+                for (int k=0;k<2;++k) {
+                    #pragma unroll
+                    for (int u=0;u<3;++u)
+                        packed[k][u]=transpose4(halves[h].bits[warp][group/4][u][4*k+q],group%4);
+                }
             }
             #pragma unroll
             for (int j=0;j<8;j+=2) {
                 auto decode=[&](int k) {
+                    if constexpr (indexed_bank<Bank>) {
+                        const int g=4*h+j/2;
+                        const auto* start=weights+4*bank+sb;
+                        return Group16{iq_codes(start[group*pitch],g,q+4*k),
+                                       iq_scale(start[2*q*pitch],g),iq_scale(start[(2*q+1)*pitch],g)};
+                    }
                     const unsigned raw=q6x4::codes(packed[k][j/2%2],packed[k][2],j/2);
-                    const auto s=reinterpret_cast<const char2*>(&src.scales[warp][q/2][j+k])[q%2];
-                    return Group16{(raw+0x60606060u)^0x80808080u,s.x,s.y};
+                    const auto bits=(raw+0x60606060u)^0x80808080u;
+                    if constexpr (native) {
+                        const int shift=8*((j+k)%4);
+                        return Group16{bits,i8(even[j/4]>>shift),i8(odd[j/4]>>shift)};
+                    } else {
+                        const auto s=reinterpret_cast<const char2*>(&halves[h].scales[warp][q/2][j+k])[q%2];
+                        return Group16{bits,s.x,s.y};
+                    }
                 };
                 const auto u=decode(0),v=decode(1);
                 #pragma unroll
@@ -222,15 +373,25 @@ __device__ __forceinline__ void joint_product(
                         // x2 reads the first eight rows of both K groups.
                         const int a=lane%height+height*i;
                         const int p=(8*h+j+(lane/height)%2)^(lane%8);
-                        dots[d][i].add(fragments<eight>(&codes[d][a][p]),u,v);
+                        auto& dot=dots[d][i];
+                        const auto a4=fragments<eight>(&codes[d][a][p]);
+                        if constexpr (indexed_bank<Bank> && !eight) dot.add32(a4,u,v);
+                        else dot.add(a4,u,v);
                     }
                 }
             }
         }
         const auto& f=factors[groups==8?0:sb%2];
-        const auto* pair=reinterpret_cast<const unsigned short*>(&f.w[warp][(q/2)*groups+sb%groups])+2*(q%2);
-        const float d0=__half2float(__ushort_as_half(pair[0]));
-        const float d1=__half2float(__ushort_as_half(pair[1]));
+        float d0,d1;
+        if constexpr (native) {
+            const auto* pair=weights+4*bank+2*q*pitch+sb;
+            d0=block_gain(pair[0]);
+            d1=block_gain(pair[pitch]);
+        } else {
+            const auto* pair=reinterpret_cast<const unsigned short*>(&f.w[warp][(q/2)*groups+sb%groups])+2*(q%2);
+            d0=__half2float(__ushort_as_half(pair[0]));
+            d1=__half2float(__ushort_as_half(pair[1]));
+        }
         #pragma unroll
         for (int i=0;i<tiles;++i) {
             #pragma unroll
@@ -240,21 +401,31 @@ __device__ __forceinline__ void joint_product(
                 for (int d=limbs-2;d>=0;--d) v=fmaf(v,inverse_radix,dots[d][i].value(j));
                 const int r=group+16*i+(j>=2?8:0);
                 const float a=f.x[groups==8?r*8+(sb^(group&4)):r];
+                if constexpr (std::is_same_v<Bank,Q4>) {
+                    const auto& b=weights[4*bank+(2*q+j%2)*pitch+sb];
+                    const int ix=min(r,n-1)*pitch+sb;
+                    sum[i][j]+=affine_sum(b,scales+scale_pitch<Bank>*ix+1);
+                }
                 sum[i][j]=fmaf(v,(j%2?d1:d0)*a,sum[i][j]);
             }
         }
     }
     // The gate/up exchange writes into both halves of the activation tile.
-    if constexpr (K==2048) __syncthreads();
+    if constexpr (!native && K==2048) __syncthreads();
 }
 #endif
 
-template<int K,int N,int W,int limbs>
+template<int K,int N,int W,int limbs,class Bank=Tile>
 __global__ __launch_bounds__(32*W,2) void grouped_int8(
-    const Tile* weights,const Tile* up,const Codes<limbs>* x,const float* scales,float* y,
-    const int* offsets,const int* order,bool reverse=false) {
-#if __CUDA_ARCH__ >= 800
+    const Bank* weights,const Tile* up,const Codes<limbs>* x,const float* scales,float* y,
+    const int* offsets,const int* order,bool reverse=false,const int* slots=nullptr,bool activate=false,
+    int slot_stride=0) {
+#if __CUDA_ARCH__ == 700
+    if constexpr (limbs==2 || limbs==3)
+        volta::grouped<K,N,W>(weights,up,x,scales,y,offsets,order,slots,activate,slot_stride);
+#elif __CUDA_ARCH__ >= 800
     constexpr int rows=2048*512/K, pitch=K/256;
+    constexpr bool native=!std::is_same_v<Bank,Tile>;
     const int lane=threadIdx.x, warp=threadIdx.y;
     const int key=K==512 && reverse ? gridDim.y-1-blockIdx.y : blockIdx.y;
     const int expert=bucket<true,N>(offsets,key);
@@ -262,10 +433,12 @@ __global__ __launch_bounds__(32*W,2) void grouped_int8(
     const int first=begin+N*(key-expert-begin/N);
     const int n=offsets[expert+1]-first;
     if (n<=0) return;
+    const int slot=native && slots ? slots[expert] : expert;
+    if (slot<0) return;
     order+=first;
-    constexpr int span=K==2048 ? W/2 : W;
+    constexpr int span=K==2048 && !native ? W/2 : W;
     const int row=8*(span*blockIdx.x+warp%span);
-    if (warp>=span) weights=up;
+    if constexpr (!native) if (warp>=span) weights=up;
     const int group=lane/4, q=lane%4;
     constexpr int copies=N/16;
     __shared__ int4 codes[limbs][N][16];
@@ -281,11 +454,13 @@ __global__ __launch_bounds__(32*W,2) void grouped_int8(
     if constexpr (K==512) {
         // Down needs ids only when scattering results, after the tile barriers.
         x+=first*pitch;
-        scales+=first*pitch;
+        scales+=first*pitch*scale_pitch<Bank>;
     }
     // A warp covers eight adjacent outputs. q selects an output
     // pair for the accumulator and a group of four inputs for MMA.
-    const int bank=(expert*rows+row)/4*pitch;
+    if constexpr (indexed_bank<Bank>)
+        weights=reinterpret_cast<const Bank*>(reinterpret_cast<const char*>(weights)+size_t(slot)*slot_stride);
+    const int bank=((indexed_bank<Bank> ? 0 : slot*rows)+row)/4*pitch;
     float sum[copies][4]={};
     // Keep an expert together on one grid. Tail widths are decided after
     // reading its offsets, without reloading hot weights on a second grid.
@@ -298,7 +473,7 @@ __global__ __launch_bounds__(32*W,2) void grouped_int8(
     else if (n<=N/2) joint_product<K,N/2>(weights,bank,x,scales,ids,n,codes,sum,halves,factors);
     else joint_product<K,N>(weights,bank,x,scales,ids,n,codes,sum,halves,factors);
     // Recycle the last activation block as the gate/up exchange.
-    if constexpr (K==2048) {
+    if constexpr (K==2048 && !native) {
         auto* tmp=reinterpret_cast<float2*>(codes);
         static_assert(sizeof(codes)>=sizeof(float2)*N*span*4);
         if (warp>=span) {
@@ -323,7 +498,15 @@ __global__ __launch_bounds__(32*W,2) void grouped_int8(
     for (int i=0;i<N/8;i++) {
         const int j=8*i+group;
         float* a=sum[i/2]+(i%2)*2;
-        if (j<n) *reinterpret_cast<float2*>(y+ids[j]*stride+row+2*q)=make_float2(a[0],a[1]);
+        if (j<n) {
+            auto* dst=reinterpret_cast<float2*>(y+ids[j]*stride+row+2*q);
+            if constexpr (native && K==2048) if (activate) {
+                const float2 g=*dst;
+                a[0]*=g.x*(1.f/(1.f+expf(-g.x)));
+                a[1]*=g.y*(1.f/(1.f+expf(-g.y)));
+            }
+            *dst=make_float2(a[0],a[1]);
+        }
     }
 #endif
 }
@@ -359,18 +542,78 @@ auto projection(RoutedMath math,int n) {
     if (math==RoutedMath::i8x4) return project<K,4>;
     return project<K,3>;
 }
+
+// A cache uploads the three projections independently. Let Gate compute
+// while Up is in flight, then reuse the packed input and fuse SwiGLU into
+// Up's scatter. No slot conversion, extra projection slab or cache rewrite.
+template<int K,int limbs>
+void project_slots(const void* w,const float* x,float* y,void* scratch,int n,bool activate,
+                   const Routes* top,const int* offsets,const int* order,const int* slots,cudaStream_t s) {
+    constexpr int blocks=K==2048 ? 8 : 16;
+    constexpr int N=limbs==2 ? 64 : 32;
+    static_assert((sizeof(Codes<limbs>)+sizeof(float))*blocks*4096<=Dense::max_elements*sizeof(float));
+    auto* a=static_cast<Codes<limbs>*>(scratch);
+    auto* scales=reinterpret_cast<float*>(a+n*blocks);
+    if (!activate)
+        compress<K,limbs,true><<<n*blocks/4,dim3(32,4),0,s>>>(x,a,scales,order,top,slots);
+    const dim3 grid(2048*512/K/64,256+n*8/N);
+    grouped_int8<K,N,8,limbs,Q6><<<grid,dim3(32,8),0,s>>>(
+        static_cast<const Q6*>(w),nullptr,a,scales,y,offsets,order,false,slots,activate);
+}
 }
 
-bool routed_tensor_supported() {
+void ExpertPath::iq_projection(Encoding type,int p,const void* w,const float* x,float* y,int n,
+                               const int* offsets,const int* order,const int* slots,int stride,cudaStream_t s) const {
+    // Gate and Up read the same activation digits. Follow the model's
+    // precision schedule, including the three-digit sensitive prefix.
+    auto launch=[&](auto cols,auto format,auto digits) {
+        constexpr int limbs=decltype(digits)::value;
+        constexpr int K=decltype(cols)::value;
+        using Bank=decltype(format);
+        constexpr int blocks=K==2048 ? 8 : 16;
+        constexpr int N=32;
+        static_assert((sizeof(Codes<limbs>)+scale_pitch<Bank>*sizeof(float))*blocks*4096<=Dense::max_elements*sizeof(float));
+        auto* a=static_cast<Codes<limbs>*>(scratch);
+        auto* scales=reinterpret_cast<float*>(a+n*blocks);
+        if (p!=1) compress<K,limbs,false,std::is_same_v<Bank,Q4>>
+            <<<n*blocks/4,dim3(32,4),0,s>>>(x,a,scales,order);
+        const dim3 grid(2048*512/K/64,256+n*8/N);
+        grouped_int8<K,N,8,limbs,Bank><<<grid,dim3(32,8),0,s>>>(
+            static_cast<const Bank*>(w),nullptr,a,scales,y,offsets,order,false,slots,p==1,
+            stride ? stride : int(4096*sizeof(Bank)));
+        check(cudaGetLastError());
+    };
+    auto run=[&](auto cols,auto format) {
+        if (math==RoutedMath::i8x2) launch(cols,format,std::integral_constant<int,2>{});
+        else launch(cols,format,std::integral_constant<int,3>{});
+    };
+    if (p==2) {
+        if (type==Encoding::Q4_K) return run(std::integral_constant<int,512>{},Q4{});
+        if (type==Encoding::IQ4_XS) return run(std::integral_constant<int,512>{},IQ4XS{});
+        return run(std::integral_constant<int,512>{},IQ3S{});
+    }
+    if (type==Encoding::IQ3_XXS) return run(std::integral_constant<int,2048>{},IQ3XXS{});
+    run(std::integral_constant<int,2048>{},IQ3S{});
+}
+
+void ExpertPath::slot_projection(int p,const void* w,const float* x,float* y,int n,const Routes* top,
+                                 const int* off,const int* order,const int* slots,cudaStream_t s) const {
+    const auto run=math==RoutedMath::i8x2
+        ? (p==2 ? project_slots<512,2> : project_slots<2048,2>)
+        : (p==2 ? project_slots<512,3> : project_slots<2048,3>);
+    run(w,x,y,scratch,n,p==1,top,off,order,slots,s);
+}
+
+int routed_tensor_target() {
     cudaFuncAttributes a{};
     check(cudaFuncGetAttributes(&a,grouped_int8<2048,32,8,3>));
-    return a.ptxVersion>=80;
+    return a.ptxVersion;
 }
 
 void ExpertPath::gate(const void* g,const void* u,const float* x,float* h,float* tmp,int n,
                       const Routes* top,const int* off,const int* order,cudaStream_t s) const {
     if (math==RoutedMath::fp32 && !off && (n==2 || n==3)) {
-        detail::q6x4::split_gate<<<dim3(64,n*8),dim3(32,4),0,s>>>(
+        detail::q6x4::short_routes<2048,false><<<dim3(64,n*8),dim3(32,4),0,s>>>(
             static_cast<const Tile*>(g),static_cast<const Tile*>(u),x,h,top);
         return;
     }

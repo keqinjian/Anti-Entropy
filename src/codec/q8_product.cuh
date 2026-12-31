@@ -1,4 +1,5 @@
 #pragma once
+#include "backends/memory.hpp"
 #include "matrix_path.cuh"
 #include "matvec.detail.cuh"
 #include "signed_digits.cuh"
@@ -24,6 +25,44 @@ __global__ void pack(const Q8x4* src,Weight* w,float2* scales,int k) {
     w[offset].q[lane]=make_int4(transpose4(l[q],f),transpose4(h[q],f),transpose4(l[q+4],f),transpose4(h[q+4],f));
     if (!q) scales[offset*8+threadIdx.y]=make_float2(__half2float(lo.scale[4*(g%16)+f]),
                                                       __half2float(hi.scale[4*(g%16)+f]));
+}
+
+// Each 32-value group has both a gain and an offset. Use the same
+// signed-byte MMA layout as Q8, plus a second scale plane. Centering
+// the code at 16 keeps the FP32 group correction small.
+__global__ void pack_affine5(const Q5* src,Weight* w,float2* scales,float2* offsets) {
+    const int g=threadIdx.y,lane=threadIdx.x;
+    const int r=blockIdx.y*16+lane/4;
+    const int p=(blockIdx.y*8+blockIdx.x)*8+g;
+    auto row=[&](int channel,int& a,int& b) {
+        const auto& block=src[channel*8+blockIdx.x];
+        auto four=[&](int j) {
+            const auto* data=reinterpret_cast<const unsigned*>(block.qs);
+            const unsigned lo=(data[8+8*(g/2)+j]>>(4*(g&1)))&0x0f0f0f0fu;
+            const unsigned hi=((data[j]>>g)&0x01010101u)<<4;
+            return int(((lo|hi)+0x70707070u)^0x80808080u);
+        };
+        a=four(lane%4);
+        b=four(lane%4+4);
+        const auto* s=block.scales;
+        const int gain=g<4 ? s[g]&63 : (s[g+4]&15)+16*(s[g-4]>>6);
+        const int bias=g<4 ? s[g+4]&63 : (s[g+4]>>4)+16*(s[g]>>6);
+        const float d=__half2float(block.d)*gain;
+        return make_float2(d,16.f*d-__half2float(block.m)*bias);
+    };
+    int4 v;
+    const auto a=row(r,v.x,v.z),b=row(r+8,v.y,v.w);
+    w[p].q[lane]=v;
+    if (!(lane%4)) {
+        scales[8*p+lane/4]=make_float2(a.x,b.x);
+        offsets[8*p+lane/4]=make_float2(a.y,b.y);
+    }
+}
+
+inline void prepare_affine5(const void* src,void* dest,int m,cudaStream_t s) {
+    auto* w=static_cast<Weight*>(dest);
+    auto* scales=reinterpret_cast<float2*>(w+m*4);
+    pack_affine5<<<dim3(8,m/16),dim3(32,8),0,s>>>(static_cast<const Q5*>(src),w,scales,scales+m*32);
 }
 
 __device__ __forceinline__ void encode(Activation& out,int slot,float4 a,float4 b,float s) {
@@ -312,5 +351,63 @@ inline void execute(const void* src,const void* view,const float* x,float* y,voi
                 w,in+full/8*groups,sw,sx+full,y+full*pitch,pitch,groups,tail);
         } else mul<4,Q8Kernel::mask><<<grid,block,0,stream>>>(w,in,sw,sx,y,pitch,groups,n);
     }
+}
+
+// One tile through the native packer, activation split, GEMM and pitched
+// store. Compare with three coefficients from the original Q8x4. Both
+// operands require the low plane in FP16 and the third activation digit
+// contributes to the INT8 result.
+namespace probe {
+constexpr int k=2048,m=128,n=64,pitch=m+16;
+constexpr float second=2.000732421875f,third=.4375f;
+constexpr std::size_t pair_bytes=(m+n)*k*sizeof(float);
+static_assert(q8_scratch(k,m,n,false,Q8Kernel::block32)<=pair_bytes);
+constexpr std::size_t bytes=m*sizeof(Q8x4)+n*(k+pitch)*sizeof(float)+
+    pair_bytes+sizeof(unsigned);
+
+__global__ void inputs(Q8x4* w,float* x) {
+    const int r=blockIdx.x,l=threadIdx.x;
+    for (int j=l;j<512;j+=256) {
+        const int v=(r*41+j*97+(r^j)*3)%253-126;
+        w[r].code[j/32][j%32]=make_char4(v,-v,v/2,v/3);
+    }
+    if (l<64) w[r].scale[l]=__float2half((1.f+((7*l+13*r)%31)*0x1p-10f)/(1<<((l+r)%4)));
+    if (r<n) for (int j=l;j<k;j+=256) {
+        const int i=(j+k-r*29)%k;
+        x[r*k+j]=r==0 ? 0.f : i==0 ? -4.f : i==729 ? second : i==1765 ? third : 0.f;
+    }
+}
+
+__global__ void verify(const Q8x4* w,const float* y,unsigned* bad) {
+    const int t=blockIdx.x,r=threadIdx.x;
+    const float got=y[t*pitch+r];
+    if (r>=m) {
+        if (__float_as_uint(got)!=0xffffffffu) atomicExch(bad,1u);
+        return;
+    }
+    auto at=[&](int i) { return value(w,r*k+(t*29+i)%k); };
+    const float expected=t ? -4*at(0)+second*at(729)+third*at(1765) : 0.f;
+    // Allow for final digit rounding and FP32 additions, but reject a
+    // missing low limb.
+    if (!(fabsf(got-expected)<=0x1p-12f)) atomicExch(bad,1u);
+}
+
+template<class Project>
+inline bool qualify(std::byte* tile,cudaStream_t s,Project project) {
+    auto* w=reinterpret_cast<Q8x4*>(tile);
+    auto* x=reinterpret_cast<float*>(w+m);
+    auto* y=x+n*k;
+    auto* workspace=y+n*pitch;
+    auto* bad=reinterpret_cast<unsigned*>(tile+bytes-sizeof(unsigned));
+    inputs<<<m,256,0,s>>>(w,x);
+    check(cudaMemsetAsync(y,0xff,n*pitch*sizeof(float),s));
+    check(cudaMemsetAsync(bad,0,sizeof(unsigned),s));
+    if (!project(w,x,y,workspace)) return false;
+    verify<<<n,pitch,0,s>>>(w,y,bad);
+    unsigned failed;
+    check(cudaMemcpyAsync(&failed,bad,sizeof(failed),cudaMemcpyDeviceToHost,s));
+    check(cudaStreamSynchronize(s));
+    return !failed;
+}
 }
 }

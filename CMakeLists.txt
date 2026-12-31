@@ -77,7 +77,7 @@ if(AE_CUDA)
   set(CMAKE_CUDA_RUNTIME_LIBRARY Static)
   # The operator probe and inference executable share these exact kernel objects.
   set(op_key "${PROJECT_VERSION}|${CMAKE_CUDA_COMPILER_VERSION}|${CMAKE_CUDA_ARCHITECTURES}|${CMAKE_CUDA_FLAGS}|${CMAKE_BUILD_TYPE}|${AE_CUBLAS}")
-  foreach(source IN ITEMS matvec.cu matvec.detail.cuh hc_packed.cuh verify_hc.cuh verify_output.cuh
+  foreach(source IN ITEMS matvec.cu matvec.detail.cuh quant_k.detail.cuh ../flash/grids.hpp hc_packed.cuh verify_hc.cuh verify_output.cuh
                           dense.cu matrix_path.cuh q8_product.cuh winner.cu winner.cuh winner.detail.cuh winner_filter.cuh
                           ../flash/head_screen.cuh ../flash/draft_ops.cu ../flash/kernels.cu ../flash/stripe.cuh
                           bunny_ops.cpp bunny_ops.hpp ../backends/warp.cuh ../../tools/bunny_local/hc.cuh)
@@ -198,6 +198,9 @@ if(BUILD_TESTING)
     add_executable(ae_expert_slots_test tests/expert_slots.cpp)
     target_link_libraries(ae_expert_slots_test PRIVATE ae_core)
     add_test(NAME expert_slots COMMAND ae_expert_slots_test)
+    add_executable(ae_iq3xxs_test tests/iq3xxs.cpp)
+    target_link_libraries(ae_iq3xxs_test PRIVATE ae_core)
+    add_test(NAME iq3xxs COMMAND ae_iq3xxs_test)
     add_executable(ae_ds_expert_test tests/ds_expert.cpp)
     target_link_libraries(ae_ds_expert_test PRIVATE ae_core)
     foreach(name IN ITEMS attention qwen_ops greedy)
@@ -240,6 +243,7 @@ if(BUILD_TESTING)
     set_target_properties(ae_pagebench PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
     add_executable(ae_opbench EXCLUDE_FROM_ALL tools/opbench.cpp)
     target_link_libraries(ae_opbench PRIVATE ae_core)
+    install(TARGETS ae_opbench RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}" OPTIONAL)
     if(AE_SERVER)
       target_link_libraries(ae_opbench PRIVATE ae_server)
       target_compile_definitions(ae_opbench PRIVATE AE_SERVER)

@@ -9,7 +9,7 @@ from tools import observation as obs
 
 CARD = dict(name="RTX 4090", sm=89, vram_mib=49152, device_gbps=870.1,
             fp32_tflops=55.4, copy_gbps=25.1, mapped_gbps=24.3)
-HARDWARE = dict(format="ae-observation-v1", kind="hardware", engine="0.1.0-preview.5",
+HARDWARE = dict(format="ae-observation-v1", kind="hardware", engine=obs.ENGINE,
                 platform="windows", cores=4, gpus=[CARD])
 BENCHMARK = dict(HARDWARE, kind="benchmark", benchmark=dict(
     suite="qwen4-code-v1", model="qwen4-35b-a3b", weights="ud-q6-k-xl-85a51187",
@@ -22,6 +22,11 @@ BENCHMARK = dict(HARDWARE, kind="benchmark", benchmark=dict(
 
 
 class ObservationTest(unittest.TestCase):
+    def test_legacy_release_remains_readable(self):
+        old = dict(BENCHMARK, engine="0.1.0-preview.5")
+        self.assertEqual(obs.loads(obs.canonical(old)), old)
+        self.assertEqual(obs.metrics(BENCHMARK), obs.metrics(old))
+
     def test_gpu_names_are_full_matches_with_no_private_suffix(self):
         for raw, name in [
             ("NVIDIA GeForce RTX 4090", "RTX 4090"),

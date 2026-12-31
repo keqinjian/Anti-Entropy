@@ -132,7 +132,7 @@ void verify(const Model& model, Matrix input, Matrix output, int context, int st
             throw std::runtime_error("queued MTP proposal lost the next hidden state");
     }
     std::cout << "bit-exact MTP history ctx=" << context << " pos=" << last
-              << " top=" << top << " bytes=" << Mtp::bytes(context) << '\n';
+              << " top=" << top << " bytes=" << Mtp::weight_bytes(model)+Mtp::workspace_bytes(context) << '\n';
 }
 }
 

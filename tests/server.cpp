@@ -226,6 +226,9 @@ void observations() {
     r.note_verification(3);
     r.expert_bytes = 1ULL << 33;
     r.expert_prefill = 256;
+    r.host_experts.experts = 11;
+    r.host_experts.rows = 20;
+    r.host_experts.wire = 1ULL << 32;
     for (auto reason : {"cancelled", "error"}) {
         r.reason = reason;
         totals.add(r);
@@ -256,7 +259,8 @@ void observations() {
           report.at("follow_long").at("loads") == 0, "first usable request follows the account across buckets");
     check(b.at("proposed") == 2 && b.at("accepted") == 1 && b.at("lookup_proposed") == 1 &&
           b.at("lookup_accepted") == 0 && b.at("verified_batches") == 1 && b.at("verified_rows") == 3 &&
-          b.at("expert_h2d_bytes") == (1ULL << 33) && b.at("expert_prefill_bytes") == 256,
+          b.at("expert_h2d_bytes") == (1ULL << 33) && b.at("expert_prefill_bytes") == 256 &&
+          b.at("expert_cpu_prefill") == 11 && b.at("expert_cpu_wire_bytes") == (1ULL << 32),
           "verification and expert observations");
 }
 
@@ -325,6 +329,27 @@ void bunny_recipes() {
     check(solo.mtp_cost && solo.adaptive_mtp && solo.mtp==2, "cost recipe ignored");
     apply_recipe(parse_recipe("v2:codec=mapped,cpu_experts=4,lookup=0,mtp=0",axes),solo,tune);
     check(solo.cpu_experts==4 && !solo.mtp && !solo.lookup, "host assist recipe ignored");
+    for (auto math:{ae::MatmulMode::guarded,ae::MatmulMode::staged}) {
+        ae::Request boost;
+        boost.matmul=math;
+        auto cards=host;
+        if (math==ae::MatmulMode::staged) cards.devices.front().sm=70;
+        else cards.devices.push_back({1,70});
+        auto menu=capabilities(m,cards,limits,boost);
+        check(menu.contains("stream_owner")==(cards.devices.size()==2), "Boost streamed owner menu");
+        apply_recipe(parse_recipe("v2:codec=mapped,cpu_experts=4,lookup=0,mtp=2",menu),boost,tune);
+        check(boost.cpu_experts==4 && boost.mtp==2 && !boost.lookup &&
+              boost.matmul==math && !boost.adaptive_mtp, "Boost host control changed verification or precision");
+        apply_recipe(parse_recipe("v2:codec=mapped,cpu_experts=4,lookup=0,mtp=auto",menu),boost,tune);
+        check(boost.cpu_experts==4 && boost.mtp==2 && boost.adaptive_mtp && !boost.mtp_cost &&
+              !boost.lookup && !tune.mtp && !tune.lookup, "Boost host control lost adaptive verification");
+        for (auto bad:{"v2:codec=mapped,cpu_experts=4,lookup=7,mtp=auto",
+                       "v2:codec=mapped,cpu_experts=4,lookup=0,mtp=cost"}) {
+            try { apply_recipe(parse_recipe(bad,menu),boost,tune); }
+            catch (const std::invalid_argument&) { continue; }
+            throw std::runtime_error(bad);
+        }
+    }
     ae::Request grant;
     grant.context=8192;
     for (auto raw:{ae::qwen::KvFormat::i8,ae::qwen::KvFormat::f16}) {
@@ -819,6 +844,7 @@ int main(int argc, char** argv) try {
     httplib::Client admin("127.0.0.1", port);
     admin.set_bearer_token_auth(options.control_key);
     body(client.Post("/v1/admin/unload"), 401);
+    body(client.Post("/v1/admin/try-unload"), 401);
     body(admin.Get("/v1/models"), 401);
     const auto listed = Json::parse(body(client.Get("/v1/models")))["data"][0];
     const auto model = listed["id"];
@@ -917,6 +943,8 @@ int main(int argc, char** argv) try {
     auto queued = std::async(std::launch::async, waiting);
     auto third = where(3);
     body(admin.Post("/v1/admin/unload"), 409);
+    const auto quiet = Json::parse(body(admin.Post("/v1/admin/try-unload")));
+    check(quiet["acquired"] == false && quiet["status"] == "ok", "idle maintenance drained a busy model");
     body(admin.Post("/v1/admin/drain"));
     post(Json{{"model",model},{"input","test"}}, 503);
     check(where(3) == third, "drain discarded active work");

@@ -3,14 +3,17 @@
 #include "core/binary_file.hpp"
 #include "execution/qwen.hpp"
 #include "codec/batch.cuh"
+#include "codec/q6_rows.cuh"
 #include "codec/winner.cuh"
 #include "codec/dense.cuh"
 #include "planner/inspect.hpp"
 #include <array>
+#include <cstdlib>
 #include <exception>
 #include <functional>
 #include <memory>
 #include <span>
+#include <string_view>
 
 namespace ae::qwen {
 inline constexpr uint64_t host_reserve=256*MiB; // tokenizer, row cache, staging, logits and sampler
@@ -33,10 +36,43 @@ inline unsigned cpu_decode_slots(const Request& req) {
     return req.mtp && req.codec_policy==CodecPolicy::mapped ? 0 : req.cpu_experts;
 }
 
+// These schedules keep the same native Q6_K slot and decode contracts.
+constexpr bool stream_boost(MatmulMode mode) {
+    return mode==MatmulMode::guarded || mode==MatmulMode::staged;
+}
+constexpr bool stream_math(MatmulMode mode) { return mode==MatmulMode::strict || stream_boost(mode); }
+
+// Independent A/B controls for a streamed Boost run. Resolve once during
+// planning or stage creation, never in the launch loop.
+inline bool stream_boost(MatmulMode mode,const char* option) {
+    if (!stream_boost(mode)) return false;
+    const auto* value=std::getenv(option);
+    return !value || std::string_view(value)!="0";
+}
+
+// Applied only to a single streamed device. A fully resident stage keeps
+// its native layout unless moving the input table itself enables the fit.
+inline CodecPolicy stream_codec(const Request& req) {
+    if (req.auto_codec && stream_boost(req.matmul) && req.codec_policy==CodecPolicy::baseline && req.window>=32 &&
+        req.parallel==1 && !req.prefill_helper && req.residency==Residency::automatic)
+        return CodecPolicy::elastic;
+    return req.codec_policy;
+}
+
+inline bool sparse_input_boost(const Request& req) {
+    if (req.parallel!=1 || req.prefill_helper || req.residency!=Residency::automatic) return false;
+    const auto policy=stream_codec(req);
+    return stream_boost(req.matmul) && (policy==CodecPolicy::elastic || policy==CodecPolicy::mapped);
+}
+
 struct Layout {
     Segment segment;
+    bool mixed=false;
+    uint64_t expert_total=0;
+    uint64_t pitch=expert_bytes;
+    uint64_t slot_bytes() const { return pitch; }
     int resident=blocks;  // first layer requiring streaming
-    unsigned slots=0,upload_slots=0,file_readers=1;
+    unsigned slots=0,upload_slots=0,file_readers=1,load_readers=1;
     unsigned work_slots=0,down_slots=0; // full experts, then individual Down projections
     unsigned host_slots=0,gate_slots=0; // CPU quota and transient decode slots on the owning stage
     unsigned staging_workers=0; // Dedicated readers share the expert worker budget.
@@ -44,22 +80,27 @@ struct Layout {
     bool borrows_workspace() const { return work_slots || down_slots; }
     unsigned preload=0;  // complete Q6_K layers initially in reusable slots
     unsigned adaptive=0; // number of reusable per-layer panels
+    unsigned seed_per_layer=0;
     // The final panels revert to native order on their own.
     // Spread the persistent slots over the other layers to avoid duplicates.
     int seed_end() const { return segment.end-int(adaptive); }
-    unsigned seed_per_layer() const {
-        const int depth=seed_end()-resident;
-        return adaptive && depth>0 ? (slots-256*adaptive)/depth : 0;
-    }
     bool elastic=false, overlap=false;
-    uint64_t input_tile=0,input_backing=0; // optional file-backed token input
+    uint64_t input_tile=0,input_backing=0,host_input=0; // staged from file or ordinary RAM
     uint64_t map_bytes=0,mapped_input=0; // pinned, not part of the expert payload
     bool indexed=false, input=false;
     uint64_t disk_weights=0,load_pinned=0;
-    uint64_t cache_bytes() const { return slots*3*expert_bytes; }
+    uint64_t cache_bytes() const { return slots*3*slot_bytes(); }
     uint64_t weights=0, host_weights=0, workspace=0, transfer=0, pinned=0;
+    uint64_t locked_experts() const { return map_bytes ? host_weights : 0; }
+    uint64_t locked_payload() const { return locked_experts()+input_tile+mapped_input; }
     uint64_t device_total() const { return weights+workspace+transfer+cache_bytes()+projection_bytes; }
     bool q6x4=false;
+    bool volta_decode(int sm) const {
+        return sm==70 && (q6x4 || mixed) && !slots && resident==segment.end;
+    }
+    bool volta_stream(int sm,MatmulMode mode,const char* option) const {
+        return sm==70 && slots && stream_boost(mode,option);
+    }
     uint64_t projection_bytes=0;
     struct Projection { const Tensor* tensor; uint64_t bytes; bool short_fp32=false; };
     std::vector<Projection> projections;
@@ -79,11 +120,14 @@ struct Layout {
 // the layer sums because the final stage may also need draft embeddings.
 class WeightIndex {
     std::array<uint64_t,blocks+1> prefix{};
+    std::array<uint64_t,blocks> expert_layers{};
+    std::array<uint64_t,blocks> max_projection{};
     uint64_t embedding=0,tail=0;
     bool indexed;
 public:
     WeightIndex(const Model&,bool indexed);
-    unsigned map_input(Layout&,uint64_t cap,uint64_t host_budget) const;
+    bool mixed=false;
+    unsigned map_input(Layout&,const Request&,uint64_t cap,uint64_t ram,uint64_t pinned,uint64_t table) const;
     uint64_t size(Segment seg,const Request& req) const {
         return prefix[seg.end]-prefix[seg.begin]+(seg.begin==0 || seg.drafts(req) ? embedding : 0)+
                (seg.end==blocks ? tail : 0);
@@ -161,16 +205,23 @@ struct Matrix {
         cuda::matmul(format,data,in,out,cols,rows,n,s);
     }
 };
-// Only the vocabulary head has a progressive representation. The rest
-// of the engine never sees a new quantization or another matrix mode.
+// Vocabulary layouts are shared with the MTP head, never with dense projections.
 struct Vocabulary : Matrix {
-    bool split=false;
+    enum class Layout { native, split_q8, packed_q6 };
+    Layout layout=Layout::native;
+    bool split() const { return layout==Layout::split_q8; }
+    bool guided() const {
+        return format==cuda::Encoding::Q8_0 || format==cuda::Encoding::Q8x4 || format==cuda::Encoding::Q6_K;
+    }
     void operator()(const float* x,float* y,cudaStream_t s,int n=1) const {
-        if (split) cuda::bounded::full(data,x,y,rows,n,s);
+        if (split()) cuda::bounded::full(data,x,y,rows,n,s);
+        else if (layout==Layout::packed_q6) cuda::q6_rows::project(data,x,y,rows,n,s);
         else Matrix::operator()(x,y,s,n);
     }
     void draft(const float* x,cuda::DraftGuides guides,float* y,int n,cudaStream_t s) const {
-        (split?cuda::draft_split_q8:cuda::draft_q8)(data,x,guides,y,rows,n,s);
+        if (split()) cuda::draft_split_q8(data,x,guides,y,rows,n,s);
+        else if (layout==Layout::packed_q6) cuda::q6_rows::draft(data,x,guides,y,rows,n,s);
+        else cuda::draft_projection(format,data,x,guides,y,rows,n,s);
     }
 };
 struct Mixer {
@@ -190,6 +241,10 @@ struct Layer {
     Qsa attention{};
     Matrix projection,router,shared_router;
     std::array<Matrix,3> experts,shared; // gate, up, down
+    size_t expert_stride(int p) const {
+        const auto& a=experts[p];
+        return cuda::row_bytes(a.format,a.cols)*a.rows;
+    }
 };
 struct Ple { Matrix k,v; const float *nk,*nq,*nc; const void* conv; };
 
@@ -203,11 +258,12 @@ class Weights {
     cuda::Pinned locked_;
     std::unique_ptr<std::byte[]> ram_;
     struct InputWindow {
-        BinaryFile file;
+        std::unique_ptr<BinaryFile> file;
+        const std::byte* rows;
         const uint64_t offset,stride;
         cuda::Event consumed;
         std::vector<int> order;
-        InputWindow(const std::filesystem::path&,const Tensor&,size_t bytes);
+        InputWindow(const std::filesystem::path&,const Tensor&,size_t bytes,const std::byte* rows);
     };
     std::unique_ptr<InputWindow> input_window_;
 public:
@@ -226,6 +282,6 @@ public:
         const char* what() const noexcept override { return "weight loading cancelled"; }
     };
     Weights(const Model&,const Layout&,int gpu,const std::function<bool()>& cancelled,
-            const cuda::Dense* dense=nullptr,MatmulMode mode=MatmulMode::strict);
+            const cuda::Dense* dense=nullptr,MatmulMode mode=MatmulMode::strict,bool tile_output=false);
 };
 }

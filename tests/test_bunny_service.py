@@ -26,6 +26,16 @@ def plan(name):
 
 
 class ServiceTest(unittest.TestCase):
+    def test_mapped_adaptive_requires_engine_support_before_planning(self):
+        session = object.__new__(bunny.Session)
+        session.command = ["ae", "serve"]
+        profile = "v2:codec=mapped,cpu_experts=4,lookup=0,mtp=auto"
+        with patch.object(session, "invoke", return_value=SimpleNamespace(stdout=b"old engine")) as run:
+            with self.assertRaisesRegex(RuntimeError, "qwen-stream-boost"):
+                session.plan(profile)
+            self.assertFalse(session.stream_boost)
+            run.assert_called_once_with(["ae", "--help"])
+
     def test_studio_keeps_usage_separate_across_approval_and_rollback(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -172,6 +182,43 @@ class ServiceTest(unittest.TestCase):
                 call("plan", *options)
             self.assertEqual(call("plan")["screening_order"], ["v2:window=2048", "v2"])
             self.assertEqual(call("rollback", "--expect", "1")["profile"], "v2")
+
+    def test_initial_layout_is_the_measured_rollback_target(self):
+        phase = "v2:codec=phase,window=4096"
+        cache = "v2:cache=auto,codec=phase,window=4096"
+        with tempfile.TemporaryDirectory() as temp, patch.object(bunny, "Session") as ctor:
+            session = ctor.return_value
+            session.scope = dict(format="bunny-service-v2", limits=dict(gpu=0, vram_mib=30000),
+                                 device=dict(gpu=0, pci="local", sm=70, name="test", vram_bytes=32 << 30))
+            session.started = bunny.clock()
+            session.end = session.started + 60
+
+            def native(profile):
+                if profile == cache:
+                    raise RuntimeError('Bunny action not applied: cache resolved to "off"')
+                self.assertIn(profile, ("v2", phase))
+                return dict(model_id="qwen4-35b-a3b", bunny_profile=profile, matmul="staged", parallel=1,
+                            bunny_recipe={} if profile == "v2" else dict(codec="phase", window=4096),
+                            bunny_capabilities=dict(codec=["phase"], window=[4096]), stages=[],
+                            prefill_window=1024 if profile == "v2" else 4096)
+
+            def call(action, *options):
+                session.a = bunny.arguments([action, "--v2", "--initial-layout", cache, "--matmul", "boost",
+                                             "--state", temp, "--weights", temp, "--ae", "unused", "--gpu", "0",
+                                             "--vram-mib", "30000", "--ram-mib", "32768", "--cores", "4",
+                                             "--seconds", "60", "--goal", "complete", *options])
+                with redirect_stderr(io.StringIO()):
+                    return bunny.execute(session.a)
+
+            session.plan.side_effect = native
+            session.measure.side_effect = lambda name, path: dict(
+                trial_row("default" if name == phase else "wide", path), profile=name, plan=native(name))
+            self.assertEqual(call("describe")["profile"], phase)
+            result = call("trial", "--search", "fixed")
+            self.assertEqual(result["screening_order"], [phase, "v2"])
+            active = call("activate", "--trial", result["trial"], "--expect", "0")
+            self.assertEqual(active["profile"], "v2")
+            self.assertEqual(call("rollback", "--expect", "1")["profile"], phase)
 
     def test_verification_counts_work_not_only_accepted_drafts(self):
         # A final standalone Flash proposal is not a verification row.

@@ -1,4 +1,5 @@
 #include "verify_input.cuh"
+#include "backends/memory.hpp"
 #include "backends/warp.cuh"
 #include "codec/short_panels.cuh"
 
@@ -96,18 +97,45 @@ __global__ void joined(Weights w, const float* x, Outputs y) {
 }
 
 template<int N, bool qsa>
-void launch(Weights w, const float* x, Outputs y, cudaStream_t s) {
-    constexpr int aux = qsa ? 1664 : 64, rows = qsa ? 8192 : 12288;
-    constexpr bool pair = !qsa && N == 2;
-    constexpr int M = pair ? 1 : N == 2 ? 2 : 4, warps = pair || N >= 6 ? 8 : 4;
-    static_assert(aux % warps == 0); // A shared panel always gets a complete CTA.
-    joined<N, M, qsa><<<(aux + rows / M) / warps, dim3(32, warps), 0, s>>>(w, x, y);
+struct Tile {
+    static constexpr bool pair = !qsa && N == 2;
+    static constexpr int M = pair ? 1 : N == 2 ? 2 : 4, warps = pair || N >= 6 ? 8 : 4;
+
+    static void launch(Weights w, const float* x, Outputs y, cudaStream_t s) {
+        constexpr int aux = qsa ? 1664 : 64, rows = qsa ? 8192 : 12288;
+        static_assert(aux % warps == 0); // A shared panel always gets a complete CTA.
+        joined<N, M, qsa><<<(aux + rows / M) / warps, dim3(32, warps), 0, s>>>(w, x, y);
+    }
+
+    static unsigned eligible(int sm) {
+        constexpr unsigned bit = 1u << N;
+        if (sm == 89) return bit;
+        if (sm == 70) return N == 3 || (qsa && N == 2) ? bit : 0;
+        if (sm < 80) return 0;
+        // A wide register tile is useful only while the compiler keeps
+        // its sums on chip and a second block can hide the load latency.
+        cudaFuncAttributes attr{};
+        check(cudaFuncGetAttributes(&attr, joined<N, M, qsa>));
+        if (attr.ptxVersion < 80 || attr.localSizeBytes) return 0;
+        int blocks;
+        check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, joined<N, M, qsa>, 32 * warps, 0));
+        return blocks >= 2 ? bit : 0;
+    }
+};
+
+template<bool qsa>
+unsigned eligible_rows(int sm) {
+    return Tile<2, qsa>::eligible(sm) | Tile<3, qsa>::eligible(sm) | Tile<4, qsa>::eligible(sm) |
+           Tile<6, qsa>::eligible(sm) | Tile<8, qsa>::eligible(sm) | Tile<12, qsa>::eligible(sm);
 }
+
 template<int N>
 void route(Weights w, const float* x, Outputs y, cudaStream_t s) {
-    (w.v ? launch<N,true> : launch<N,false>)(w, x, y, s);
+    (w.v ? Tile<N,true>::launch : Tile<N,false>::launch)(w, x, y, s);
 }
 }
+
+Plan plan(int sm) { return {eligible_rows<true>(sm), eligible_rows<false>(sm)}; }
 
 bool project(Weights w, const float* x, Outputs y, int n, cudaStream_t s) {
     auto emit = n == 2 ? route<2> : n == 3 ? route<3> :

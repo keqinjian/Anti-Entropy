@@ -22,6 +22,18 @@ def trial(first=1.022, second=1.045):
 
 
 class ValidationTest(unittest.TestCase):
+    def test_mapped_auto_must_change_draft_or_verification_work(self):
+        plan = dict(codec_policy="mapped", cpu_gate_workers=4, lookup_max=0, mtp_max=2, adaptive_mtp=False)
+        work = dict(batches=20, drafted=40, proposed=40, rows=60)
+        a = run(0, "fixed", plan=plan, verification=work)
+        b = run(0, "auto", 1.2, plan=dict(plan, adaptive_mtp=True), verification=work)
+        report = dict(goal="ttft", baseline=dict(profile="fixed"), runs=[a, b])
+        self.assertNotIn("challenger", bunny.review(report))
+        b["verification"] = dict(work, proposed=35, rows=55)
+        self.assertEqual(bunny.review(report)["challenger"], "auto")
+        b.update(verification=work, plan=dict(b["plan"], cpu_gate_workers=6))
+        self.assertEqual(bunny.review(report)["challenger"], "auto")
+
     def test_inactive_cost_control_cannot_displace_a_real_lookup_change(self):
         plan = dict(adaptive_mtp=True, mtp_cost=False, lookup_max=7)
         plans = dict(auto=plan, cost=dict(plan, mtp_cost=True), lookup=dict(plan, lookup_max=15))

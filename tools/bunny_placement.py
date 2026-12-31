@@ -15,6 +15,13 @@ def resident(plan):
                 and plan.get("resident_expert_layers") == max(s["end"] for s in stages))
 
 
+def resident_via_embedding(plan):
+    """The mapped input table can free the last few MiB needed by the experts."""
+    return (plan.get("model_id") == "qwen4-35b-a3b" and plan.get("matmul") in ("guarded", "staged")
+            and plan.get("mapped_embedding_bytes", 0) > 0 and not plan.get("cpu_gate_slots")
+            and len(plan.get("stages", ())) == 1 and resident(plan))
+
+
 def decode_slots(plan):
     """Upper bound at empty history. The KV loan shrinks as the history fills."""
     return (plan.get("expert_cache_slots", 0) + plan.get("decode_extra_slots", 0)
@@ -83,6 +90,87 @@ def _links(plan, devices):
     return links
 
 
+def _slot_bytes(plan):
+    """Price reusable slots only; permanently resident layers have no misses."""
+    slots = sum(s.get("slots", 0) for s in plan["stages"])
+    if not slots:
+        return 0.
+    layers = sum(s["end"] - s["begin"] for s in plan["stages"])
+    full = plan.get("expert_full_bytes", 0)
+    fixed = full * plan.get("resident_expert_layers", 0) / layers
+    return max(0, plan.get("expert_cache_bytes", 0) - fixed) / slots
+
+
+def _decode_links(plan, devices):
+    links = _links(plan, devices)
+    if not links:
+        return []
+    stages = {s["gpu"]: s for s in plan["stages"]}
+    slot = _slot_bytes(plan)
+    result = []
+    for gpu, cold, device in links:
+        stage = stages[gpu]
+        # Flash allocates one expert stripe over the stage. Qwen4 shares a
+        # single directory across layers, each slot holds one expert.
+        size = slot
+        if plan.get("expert_probe") == "iq3" and plan.get("expert_full_bytes") and stage.get("slots"):
+            full = plan["expert_full_bytes"]
+            layers = sum(s["end"] - s["begin"] for s in stages.values())
+            size = max(0, full * (stage["end"] - stage["begin"]) / layers - cold) / stage["slots"]
+        rate = device["copy_gbps"]
+        if plan.get("mapped_expert_bytes") and device.get("mapped_gbps"):
+            rate = device["mapped_gbps"]
+        result.append((gpu, cold, size * stage.get("decode_extra_slots", 0),
+                       size * stage.get("kv_loan_slots", 0), rate * 1e6))
+    return result
+
+
+def decode_transfer(base, plan, turns, devices):
+    """Redistribute measured decode misses over each layout's own links.
+
+    Two cuts with identical cold bytes may quote very different worst-case
+    bytes per step. Only the observed misses are on the wire. Price each
+    turn near its midpoint as KV growth reclaims temporary cache slots.
+    """
+    if not devices or not base.get("expert_probe"):
+        return
+    old, new = (_decode_links(p, devices) for p in (base, plan))
+    if not old or not new:
+        return
+    context = base.get("context_per_lane", 0)
+    wire = saved = traffic = elapsed = 0.
+    for turn in turns:
+        total = turn.get("decode_ms", 0)
+        if not total or "expert_prefill_bytes" not in turn:
+            continue
+        moved = turn.get("expert_h2d_bytes", 0) - turn["expert_prefill_bytes"]
+        if moved <= 0:
+            continue
+        used = turn.get("input_tokens", 0) + turn.get("output_tokens", 0) / 2
+        free = max(0., 1 - used / context) if context and used else 0.
+
+        def price(links):
+            gap = time = 0.
+            for _, cold, work, loan, rate in links:
+                missing = max(0., cold - work - loan * free)
+                gap += missing
+                time += missing / rate
+            return gap, time
+
+        gap, before = price(old)
+        if not gap:
+            continue
+        after = price(new)[1]
+        scale = min(moved / gap, total / before)
+        wire += scale * before
+        saved += scale * (before - after)
+        traffic += moved
+        elapsed += total
+    if wire:
+        return dict(devices=[link[0] for link in new], observed_bytes=int(traffic),
+                    reference_dma_ms=wire, saved_ms=saved, exposure=wire/elapsed)
+
+
 def _service(dma_ms, bins, rates, link):
     """Feed cheapest measured host jobs up to the CPU/DMA intersection.
 
@@ -108,11 +196,14 @@ def estimate(base, plan, turns, devices, goal):
     if not old or new is None:
         return None
     capacity = sum(size for _, size, _ in old)
-    # Only count observed uploads. Mapped reads during decode are absent
-    # from H2D counters, so don't price them as free transfers.
+    # Prefill transfers use the copy link. Decode has its own mapped path.
     cost = sum(size / d["copy_gbps"] for _, size, d in old) / (1e6 * capacity)
     assisted = bool(plan.get("cpu_gate_slots")) and not base.get("cpu_gate_slots")
-    if not assisted and [(i, n) for i, n, _ in old] == [(i, n) for i, n, _ in new]:
+    # A deployment may already offload experts. Returning them to the GPU
+    # replaces activation traffic with one packed weight per expert window.
+    retired = (_slot_bytes(base) if base["expert_probe"] == "q6" and base.get("cpu_gate_slots")
+               and not plan.get("cpu_gate_slots") and any(t.get("expert_cpu_prefill") for t in turns) else 0.)
+    if not assisted and not retired and [(i, n) for i, n, _ in old] == [(i, n) for i, n, _ in new]:
         return None
 
     tier = sum(s.get("host_cache_bytes", 0) for s in plan.get("stages", ()))
@@ -123,6 +214,9 @@ def estimate(base, plan, turns, devices, goal):
         bins = turn.get("expert_demand_bytes", ())
         total = turn.get("prompt_ms", 0)
         before, after, offload = traffic * cost, 0., 0.
+        if retired:
+            before += turn.get("expert_cpu_wire_bytes", 0) * cost
+            traffic += turn.get("expert_cpu_prefill", 0) * retired
         for _, size, device in new:
             link = device["copy_gbps"]
             weight = size / capacity
@@ -158,6 +252,9 @@ def estimate(base, plan, turns, devices, goal):
         return sample[2] / max(1, sample[0])
     first, last = fraction(samples[0]), fraction(samples[-1])
     target = {"ttft": first, "prefill": last, "balanced": (first+last)/2}.get(goal, saved/prompt)
-    return dict(devices=[i for i, _, _ in new], reference_dma_ms=wire, saved_ms=saved,
-                cpu_ceiling_bytes=round(offload), exposure=wire/prompt,
-                prefill=saved/prompt, target=target)
+    price = dict(devices=[i for i, _, _ in new], reference_dma_ms=wire, saved_ms=saved,
+                 cpu_ceiling_bytes=round(offload), exposure=wire/prompt,
+                 prefill=saved/prompt, target=target)
+    if retired:
+        price["restored_weight_bytes"] = round(retired * sum(t.get("expert_cpu_prefill", 0) for t in turns))
+    return price

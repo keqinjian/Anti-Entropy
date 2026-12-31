@@ -88,6 +88,9 @@ class DownloadTest(unittest.TestCase):
             first.control(self.params)
             try:
                 self.assertTrue(opened.wait(2))
+                with self.assertRaisesRegex(ValueError, "下载任务已改变"):
+                    first.control(dict(mode="pause", variant="iq3_xxs"))
+                self.assertFalse(first.stop.is_set())
                 second.control(self.params)
                 second.worker.join(1)
                 self.assertEqual(second.snapshot()["status"], "error")

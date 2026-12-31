@@ -1,5 +1,6 @@
 #include "dense.cuh"
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
 #include <string_view>
@@ -24,7 +25,7 @@ namespace ae::cuda {
 // the retained panel, temporary packing and each individual projection.
 MatrixPolicy MatrixPolicy::resolve(MatrixProfile profile,int sm) {
     MatrixPolicy p{profile.dense,sm,profile.half_min_rows,profile.compressed_q8};
-    if (!p.compressed_q8 || sm!=89) return p;
+    if (!p.q8_candidate()) return p;
     if (profile.q8!=Q8Kernel::automatic) {
         p.q8=profile.q8;
         return p;
@@ -100,16 +101,39 @@ struct Recipe {
     int step=0, span=0;
     bool unsplit=false, transpose_input=false;
 
-    // Full-width half projections use TN storage and FP32 accumulation.
-    // Retain the 2048-row fallback if a single 128x128 tile plan is unavailable.
-    Recipe(cublasLtHandle_t h,int m,int k,int n,size_t capacity) {
+    // Join FP16 panels only when the GPU has an unsplit FP32 accumulation
+    // plan. Keep Ada's measured tile. Elsewhere ask the local planner for
+    // both widths and require the same implementation and tile.
+    Recipe(cublasLtHandle_t h,int m,int k,int n,size_t capacity,int sm) {
         blas(cublasLtMatmulDescInit(&op,CUBLAS_COMPUTE_32F,CUDA_R_32F));
         const auto left=CUBLAS_OP_T;
         blas(cublasLtMatmulDescSetAttribute(&op,CUBLASLT_MATMUL_DESC_TRANSA,&left,sizeof(left)));
         blas(cublasLtMatrixLayoutInit(&a,CUDA_R_16F,k,m,k));
-        blas(cublasLtMatrixLayoutInit(&b,CUDA_R_16F,k,n,k));
-        blas(cublasLtMatrixLayoutInit(&c,CUDA_R_32F,m,n,m));
-        if (single_tile(h,capacity,CUBLASLT_MATMUL_TILE_128x128)) step=n;
+        auto layout=[&](int width) {
+            blas(cublasLtMatrixLayoutInit(&b,CUDA_R_16F,k,width,k));
+            blas(cublasLtMatrixLayoutInit(&c,CUDA_R_32F,m,width,m));
+        };
+        if (sm==89) {
+            layout(n);
+            if (single_tile(h,capacity,CUBLASLT_MATMUL_TILE_128x128)) step=n;
+            return;
+        }
+        auto pref=preference(capacity);
+        auto native=[&](int width) {
+            layout(width);
+            cublasLtMatmulHeuristicResult_t r{};
+            int count=0;
+            if (cublasLtMatmulAlgoGetHeuristic(h,&op,&a,&b,&c,&c,&pref,1,&r,&count)!=CUBLAS_STATUS_SUCCESS ||
+                !count || r.state!=CUBLAS_STATUS_SUCCESS) return false;
+            algo=r.algo;
+            return setting(algo,CUBLASLT_ALGO_CONFIG_SPLITK_NUM)<=1 && fits(h,capacity,&a,&b);
+        };
+        if (!native(TensorTile::max_tokens)) return;
+        const auto narrow=algo;
+        if (!native(n)) return;
+        for (auto key:{CUBLASLT_ALGO_CONFIG_ID,CUBLASLT_ALGO_CONFIG_TILE_ID})
+            if (setting(narrow,key)!=setting(algo,key)) return;
+        step=n;
     }
 
     Recipe(cublasLtHandle_t h,int m,int k,int n,int pitch,size_t capacity,bool column) {
@@ -247,7 +271,7 @@ struct Recipe {
 
 // The packed layout interleaves four blocks at the same lane. A warp
 // reads each quartet once and writes four coalesced FP32 rows.
-template<class T>
+template<bool Pair=false,class T>
 __global__ void expand_quartets(const detail::Q8x4* weights,T* out) {
     const int first=blockIdx.x*blockDim.x+threadIdx.x;
     const int group=first/32%16, lane=first%32;
@@ -255,22 +279,46 @@ __global__ void expand_quartets(const detail::Q8x4* weights,T* out) {
     const char4 code=tile.code[group][lane];
     const auto* scale=tile.scale+group*4;
     T* row=out+first/32*128+lane;
-    row[0]=code.x*__half2float(scale[0]);
-    row[32]=code.y*__half2float(scale[1]);
-    row[64]=code.z*__half2float(scale[2]);
-    row[96]=code.w*__half2float(scale[3]);
+    auto write=[&](int j,float value) {
+        if constexpr (Pair) {
+            const auto hi=__float2half_rn(value);
+            row[j]=hi;
+            row[j+gridDim.x*1024]=__float2half_rn((value-__half2float(hi))*detail::residual_gain);
+        } else row[j]=value;
+    };
+    write(0,code.x*__half2float(scale[0]));
+    write(32,code.y*__half2float(scale[1]));
+    write(64,code.z*__half2float(scale[2]));
+    write(96,code.w*__half2float(scale[3]));
 }
 
 void pack_tensor(Encoding enc,const void* packed,__half* out,int count,bool pair,cudaStream_t s) {
-    if (!pair && enc==Encoding::Q8x4)
-        expand_quartets<<<count/1024,256,0,s>>>(static_cast<const detail::Q8x4*>(packed),out);
-    else detail::split_half(enc,packed,out,count,pair,s);
+    if (enc==Encoding::Q8x4) {
+        const auto* q=static_cast<const detail::Q8x4*>(packed);
+        if (pair) expand_quartets<true><<<count/1024,256,0,s>>>(q,out);
+        else expand_quartets<<<count/1024,256,0,s>>>(q,out);
+    } else detail::split_half(enc,packed,out,count,pair,s);
 }
 
-template<class T>
-__global__ void expand_weights(const T* packed,float* out,int count) {
-    int i=blockIdx.x*blockDim.x+threadIdx.x;
-    if (i<count) out[i]=detail::value(packed,i);
+bool qualify_q8(std::byte* tile,cudaStream_t stream,cublasHandle_t h,MatrixPolicy p) {
+    using namespace detail::q8_product;
+    using namespace probe;
+    if (!p.paired_q8()) {
+        cudaFuncAttributes a{};
+        check(cudaFuncGetAttributes(&a,mul_wide));
+        if (a.ptxVersion<80 || a.maxThreadsPerBlock<256) return false;
+    }
+    return qualify(tile,stream,[&](const detail::Q8x4* w,const float* x,float* y,float* scratch) {
+        if (p.paired_q8()) {
+            auto* a=reinterpret_cast<__half*>(scratch);
+            auto* b=a+2*n*k;
+            detail::split_half(Encoding::F32,x,a,n*k,true,stream);
+            pack_tensor(Encoding::Q8x4,w,b,m*k,true,stream);
+            return detail::tensor_dot(h,b,a,y,m,n,k,pitch,true)==CUBLAS_STATUS_SUCCESS;
+        }
+        execute(w,nullptr,x,y,scratch,k,m,n,pitch,stream,q8_resolve(p.q8,n));
+        return true;
+    });
 }
 
 // One CTA stages 32 weight rows. Transpose codes in shared memory;
@@ -330,7 +378,7 @@ void unpack(Encoding enc,const void* src,float* out,int cols,int rows,bool colum
     } else detail::dispatch(enc,[=](auto tag) {
         auto* p=static_cast<decltype(tag)>(src);
         if (column) columns<<<dim3(rows/32,cols/32),dim3(32,8),0,s>>>(p,out,cols,rows);
-        else expand_weights<<<(count+255)/256,256,0,s>>>(p,out,count);
+        else detail::expand<false>(p,out,count,s);
     });
 }
 }
@@ -338,13 +386,12 @@ void unpack(Encoding enc,const void* src,float* out,int cols,int rows,bool colum
 struct Dense::Backend {
     MatrixPolicy policy{};
     ExpertPolicy routed;
-    bool block_q8=false;
+    bool q8_ready=false,block_q8=false,trace_input=false;
     cublasHandle_t blas_handle=nullptr;
     cublasLtHandle_t lt=nullptr;
     cublasLtHandle_t planner=nullptr;
     int device=-1, reference=-1, l2=0;
     int join_from=0;
-    bool full_half=false;
     std::map<int,Recipe> wide;
     bool follow_ada=false;
     std::map<std::array<int,7>,Recipe> plans;
@@ -489,14 +536,30 @@ void Dense::init(MatrixProfile profile) {
     bunny::load();
     const int sm=arch(b.device);
     b.policy=MatrixPolicy::resolve(profile,sm);
-    // Restrict this unsplit plan to the Ada paths validated against the narrow panels.
-    b.full_half=sm==89 && profile.dense==MatmulMode::fast;
     half_mix_=sm>=80 && profile.dense==MatmulMode::fast && half_mix_supported();
     const bool needs_mma=profile.routed!=RoutedMath::fp32 || profile.compressed_q8;
     b.routed={sm,sm>=80 && needs_mma && routed_tensor_supported()};
+    if (sm==70 && needs_mma && routed_tensor_target()==70) {
+        const char* mode=std::getenv("AE_Q6_VOLTA_MMA");
+        const std::string_view option=mode ? mode : "";
+        b.routed.volta_min_rows=option=="0" ? 0 : option=="512" ? 512 : 1024;
+    }
+    if (b.policy.q8_candidate() || b.policy.paired_q8()) {
+        static_assert(detail::q8_product::probe::bytes<=tile);
+        b.q8_ready=(b.policy.paired_q8() || b.routed.integer_mma) &&
+            qualify_q8(storage_.data(),stream_,h,b.policy);
+        b.trace_input=std::getenv("AE_BUNNY_TRACE")!=nullptr;
+        if (b.trace_input)
+            std::fprintf(stderr,"ae.bunny device=%d sm=%d op=q8x4 math=%s status=%s\n",b.device,sm,
+                         b.policy.paired_q8() ? "fp16-pair" : "i8x3",
+                         b.q8_ready ? "verified" : "fallback-fp32");
+    }
     const int source_sm=reference>=0 ? arch(reference) : -1;
     b.follow_ada=sm==70 && source_sm==89 && profile.dense==MatmulMode::strict && profile.routed==RoutedMath::fp32;
-    if (sm<80 && !b.follow_ada) return;
+    if (sm<80 && !b.follow_ada) {
+        if (sm>=70 && profile.dense==MatmulMode::fast) blas(cublasLtCreate(&b.lt));
+        return;
+    }
     check(cudaDeviceGetAttribute(&b.l2,cudaDevAttrL2CacheSize,b.device));
     blas(cublasLtCreate(&b.lt));
     if (sm==89 && reference<0 && profile.dense==MatmulMode::strict) {
@@ -527,7 +590,7 @@ void Dense::enable_resident_tiles(Dense& prefix) {
     // join_from identifies the validated local SM89 reduction plan.
     // Respect an explicitly pinned Q8 kernel and the device's MMA coverage.
     if (!early.join_from || !early.policy.tune_q8 ||
-        !early.routed.integer_mma || !backend_->routed.integer_mma) return;
+        !early.q8_ready || !backend_->routed.integer_mma) return;
     const auto& up=early.recipe(8192,256,panel,8192,true);
     if (!up.step || !up.unsplit) return;
     early.block_q8=backend_->block_q8=true;
@@ -538,10 +601,12 @@ MatrixPath Dense::path(Encoding enc,int k,int m,int n,bool retained) const {
     if (!backend_) return {Layout::original,false};
     const auto& policy=backend_->policy;
     auto view=policy.select(enc,k,m,n,retained);
+    if (view.layout==Layout::pair && policy.paired_q8() && !backend_->q8_ready)
+        return {Layout::rows,false};
     if (backend_->block_q8 && !window_panel_)
         view=block_tail(view,enc,k,m,n,retained && policy.prepare(enc,k,m)==Layout::q8_digits);
     if (view.layout==Layout::q8_digits &&
-        (!backend_->routed.integer_mma || q8_scratch(k,m,n,view.retained,view.q8)>tile))
+        ((!backend_->q8_ready && !backend_->block_q8) || q8_scratch(k,m,n,view.retained,view.q8)>tile))
         return {Layout::columns,false};
     return view;
 }
@@ -576,7 +641,9 @@ void Dense::retain(Encoding enc,const void* src,void* out,int cols,int rows,cuda
         const int m=grid.count(start);
         const auto* packed=static_cast<const std::byte*>(src)+start*stride;
         const auto layout=policy.prepare(enc,cols,m);
-        if (layout==Layout::q8_digits)
+        if (layout==Layout::q8_digits && enc==Encoding::Q5_K)
+            detail::q8_product::prepare_affine5(packed,dest,m,s);
+        else if (layout==Layout::q8_digits)
             detail::q8_product::prepare(packed,dest,cols,m,s);
         else if (layout==Layout::half || layout==Layout::pair)
             pack_tensor(enc,packed,reinterpret_cast<__half*>(dest),cols*m,layout==Layout::pair,s);
@@ -669,27 +736,34 @@ Dense::Block32 Dense::block32(int m,int n,bool affine,void* wide) const {
 }
 
 namespace {
+template<int K>
 __global__ __launch_bounds__(256,2)
 void affine32(const detail::q8_product::Weight* w,const detail::q8_product::Activation* x,
               const float2* sw,const float* sx,float* y,int pitch,int n,const float2* offsets) {
-    const auto* sums=reinterpret_cast<const float2*>(sx+gridDim.y*64*(2560/32));
-    detail::q8_product::product<2,4,Q8Kernel::block32,1,true>(w,x,sw,sx,y,pitch,2560/32,n,offsets,sums);
+    const auto* sums=reinterpret_cast<const float2*>(sx+gridDim.y*64*(K/32));
+    detail::q8_product::product<2,4,Q8Kernel::block32,1,true>(w,x,sw,sx,y,pitch,K/32,n,offsets,sums);
+}
+
+template<int K>
+void project_groups(const void* codes,const float2* scales,const float2* offsets,void* input,
+                    const float* x,float* y,int m,int n,int pitch,cudaStream_t stream) {
+    using namespace detail::q8_product;
+    const int padded=q8_padded(n);
+    auto* a=static_cast<Activation*>(input);
+    auto* sx=reinterpret_cast<float*>(a+padded*(K/256));
+    const auto* w=static_cast<const Weight*>(codes);
+    const dim3 threads(32,8),grid(m/128,padded/64);
+    if (x) detail::q8_product::block32::split<K,false,true><<<dim3(K/256,padded/8),threads,0,stream>>>(
+        reinterpret_cast<const float4*>(x),a,sx,n);
+    if (offsets)
+        affine32<K><<<grid,threads,0,stream>>>(w,a,scales,sx,y,pitch,n,offsets);
+    else
+        mul_block32<K><<<grid,threads,0,stream>>>(w,a,scales,sx,y,pitch,n);
 }
 }
 
 void Dense::product32(Block32 panel,const float* x,float* y,int m,int n,int pitch) const {
-    using namespace detail::q8_product;
-    const int padded=q8_padded(n);
-    auto* a=static_cast<Activation*>(panel.input);
-    auto* sx=reinterpret_cast<float*>(a+padded*(2560/256));
-    const auto* w=reinterpret_cast<const Weight*>(panel.codes);
-    const dim3 threads(32,8),grid(m/128,padded/64);
-    if (x) detail::q8_product::block32::split<2560,false,true><<<dim3(10,padded/8),threads,0,stream_>>>(
-        reinterpret_cast<const float4*>(x),a,sx,n);
-    if (panel.offsets)
-        affine32<<<grid,threads,0,stream_>>>(w,a,panel.scales,sx,y,pitch,n,panel.offsets);
-    else
-        mul_block32<2560><<<grid,threads,0,stream_>>>(w,a,panel.scales,sx,y,pitch,n);
+    project_groups<2560>(panel.codes,panel.scales,panel.offsets,panel.input,x,y,m,n,pitch,stream_);
 }
 
 bool Dense::multiply(Encoding enc,const void* src,const float* x,float* y,int cols,int rows,int n,
@@ -708,11 +782,26 @@ bool Dense::multiply(Encoding enc,const void* src,const float* x,float* y,int co
         const int kernel=bunny::q8(rows,n,view.retained,tile,stream_);
         if (kernel>=0) view.q8=q8_resolve(static_cast<Q8Kernel>(kernel),n);
     }
+    if (lib.trace_input && cols==2048 && (view.layout==Layout::q8_digits || view.layout==Layout::pair)) {
+        std::fprintf(stderr,"ae.bunny device=%d sm=%d op=q8x4-input kernel=%s n=%d m=%d retained=%d\n",
+                     lib.device,lib.policy.sm,view.layout==Layout::pair ? "fp16-pair" : q8_name(view.q8),
+                     n,rows,int(view.retained));
+        lib.trace_input=false;
+    }
 #ifdef AE_LAYER_TIMING
     last_projection=view;
 #endif
     if (view.layout==Layout::q8_digits) {
-        detail::q8_product::execute(src,retained,x,y,storage_.data(),cols,rows,n,pitch,stream_,view.q8);
+        if (enc==Encoding::Q5_K) {
+            constexpr int k=2048;
+            constexpr auto bytes=k*12288*5/4;
+            static_assert(bytes+4096*(3*k+k/32*2*sizeof(float))<=tile);
+            auto* data=storage_.data();
+            if (!retained) detail::q8_product::prepare_affine5(src,data,rows,stream_);
+            const void* w=retained ? retained : data;
+            const auto* sw=reinterpret_cast<const float2*>(static_cast<const std::byte*>(w)+rows*k);
+            project_groups<k>(w,sw,sw+rows*k/64,retained ? data : data+bytes,x,y,rows,n,pitch,stream_);
+        } else detail::q8_product::execute(src,retained,x,y,storage_.data(),cols,rows,n,pitch,stream_,view.q8);
         return true;
     }
     using Mix=detail::ProjectionSlices<false>;
@@ -760,11 +849,14 @@ bool Dense::multiply(Encoding enc,const void* src,const float* x,float* y,int co
             const bool pair=plan.layout==Layout::pair;
             const int planes=pair?2:1;
             auto* a=storage_.data<__half>();
-            // The two large attention projections share K and N. Keep
-            // K-split reductions on the original path on both Ada devices.
-            const bool full=lib.full_half && !pair && n==4*panel && pitch==m;
+            // The two large attention projections share K and N.
+            const bool full=lib.lt && !pair && n==4*panel && pitch==m;
             if (full && cols==2048 && (m==8192 || m==12288)) {
-                auto& wide=lib.wide.try_emplace(m,lib.lt,m,cols,n,work).first->second;
+                auto [pos,inserted]=lib.wide.try_emplace(m,lib.lt,m,cols,n,work,lib.policy.sm);
+                auto& wide=pos->second;
+                if (inserted && std::getenv("AE_BUNNY_TRACE"))
+                    std::fprintf(stderr,"ae.bunny device=%d sm=%d op=fp16-panel channels=%d rows=%d\n",
+                                 lib.device,lib.policy.sm,m,wide.step ? wide.step : TensorTile::max_tokens);
                 if (wide.step) {
                     detail::split_half(Encoding::F32,x,a,n*cols,false,stream_);
                     const void* weights=cache ? cache : borrow_half(enc,packed,m*cols,n*cols);
@@ -773,8 +865,12 @@ bool Dense::multiply(Encoding enc,const void* src,const float* x,float* y,int co
                     continue;
                 }
             }
-            const auto fit=TensorTile::fit(enc,plan.layout,cols,m,n,cache!=nullptr,tile);
-            const int width=full && cols==512 && m==2048 ? n : fit.tokens;
+            // A Q8 pair can fill the whole window. When W and X together
+            // exceed the slab, stripe W once instead of repacking it for
+            // every input panel.
+            const int limit=pair && lib.policy.paired_q8() ? 4*panel : TensorTile::max_tokens;
+            const auto fit=TensorTile::fit(enc,plan.layout,cols,m,n,cache!=nullptr,tile,limit);
+            const int width=full && lib.policy.sm==89 && cols==512 && m==2048 ? n : fit.tokens;
             auto* b=a+width*cols*planes;
             const auto* direct=cache ? reinterpret_cast<const __half*>(cache) :
                                fit.direct ? reinterpret_cast<const __half*>(packed) : nullptr;

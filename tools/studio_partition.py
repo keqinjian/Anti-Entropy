@@ -29,14 +29,19 @@ def preserves(base, candidate):
     def cold(plan):
         return sum(s.get("cold_bytes", 0) for s in plan["stages"])
 
-    return (candidate["resident_expert_layers"] >= base["resident_expert_layers"]
+    return (candidate.get("matmul", "strict") == base.get("matmul", "strict")
+            and candidate.get("codec_policy", "baseline") == base.get("codec_policy", "baseline")
+            and candidate["resident_expert_layers"] >= base["resident_expert_layers"]
             and candidate["prefill_window"] >= base["prefill_window"]
             and candidate.get("mtp_max") == base.get("mtp_max")
+            and candidate.get("lookup_max") == base.get("lookup_max")
+            and candidate.get("ssd_backing_bytes", 0) <= base.get("ssd_backing_bytes", 0)
             and cold(candidate) <= cold(base))
 
 
 def fixed(config, cuts):
-    return dict(config, inference=dict(model_id=native.QWEN, mtp="engine", lookup=None, stage_cuts=cuts))
+    opts = dict(model_id=native.QWEN, mtp="engine", lookup=None) | config.get("inference", {})
+    return dict(config, inference=dict(opts, stage_cuts=cuts))
 
 
 def _cards(config, devices, measurements):
@@ -110,13 +115,44 @@ def _cost(config, plan, cards):
     return score, workload.get(goal, f"输入 {tiles * window:,}、输出 {config['max_tokens']:,} 个词元的请求")
 
 
+def _estimate(order, cuts, before, after, workload, min_gain):
+    gain = 1 - after / before
+    if not cuts or gain < min_gain:
+        return
+    routes = "、".join(f"GPU {gpu} 分配 {b - a} 层"
+                      for gpu, a, b in zip(order, (0, *cuts), (*cuts, LAYERS)))
+    return dict(cuts=list(cuts), gpu_order=order, gain=gain, before_ms=before, after_ms=after,
+                reason=f"{routes}。按本机实测算力和带宽估算，{workload}耗时可缩短约 {gain:.0%}。")
+
+
+def reprice(config, plan, candidate, devices, measurements, *, min_gain=.05):
+    """Replace projected cache capacities with per-stage native allocations."""
+    cards = _cards(config, devices, measurements)
+    if not cards or not preserves(plan, candidate):
+        return
+    score, workload = _cost(config, plan, cards)
+
+    def quote(stages):
+        return score([s["gpu"] for s in stages], [s["end"] for s in stages],
+                     [s.get("cold_bytes", 0) for s in stages])
+
+    actual = candidate["stages"]
+    return _estimate([s["gpu"] for s in actual], [s["end"] for s in actual[:-1]],
+                     quote(plan["stages"]), quote(actual), workload, min_gain)
+
+
 def suggest(config, plan, devices, measurements, *, min_gain=.05):
     """Propose one split in grant order. The engine must recheck its actual layout."""
     stages = plan.get("stages", [])
     n = len(stages)
+    math = plan.get("matmul", "strict")
+    boost = n == 2 and math in native.MIXED and native.matmul(config) == math
+    policy = plan.get("codec_policy", "baseline")
+    allowed = ("baseline", "phase") if boost else ("baseline",)
     if (plan.get("model_id") != native.QWEN or not 2 <= n <= 4 or len(config["gpus"]) != n
             or plan.get("prefill_helper") or plan.get("replicas") or config["parallel"] != 1
-            or plan.get("matmul", "strict") != "strict" or plan.get("codec_policy", "baseline") != "baseline"
+            or (math != "strict" and not boost) or policy not in allowed
+            or config.get("codec_policy", "baseline") != policy
             or config.get("inference", {}).get("stage_cuts") or not plan.get("prefill_window")):
         return
     cards = _cards(config, devices, measurements)
@@ -162,7 +198,9 @@ def suggest(config, plan, devices, measurements, *, min_gain=.05):
         if prior == order and target == ends:
             continue
         gaps = [deficit(i, a, b) for i, (a, b) in enumerate(zip((0, *cuts), target))]
-        if None in gaps:
+        # A faster link can hide lost cache in the timing estimate. Exclude
+        # cuts the native comparison would reject so the next cut can win.
+        if None in gaps or sum(gaps) > sum(cold):
             continue
         # Each streamed segment needs its whole backing, including cached experts.
         host = sum((b - a) * EXPERT_LAYER for a, b, gap in zip((0, *cuts), target, gaps) if gap)
@@ -172,10 +210,4 @@ def suggest(config, plan, devices, measurements, *, min_gain=.05):
         if cost < best:
             best, chosen = cost, cuts
 
-    gain = 1 - best / before
-    if not chosen or gain < min_gain:
-        return
-    routes = "、".join(f"GPU {gpu} 分配 {b - a} 层"
-                      for gpu, a, b in zip(order, (0, *chosen), (*chosen, LAYERS)))
-    return dict(cuts=list(chosen), gpu_order=order, gain=gain, before_ms=before, after_ms=best,
-                reason=f"{routes}。按本机实测算力和带宽估算，{workload}耗时可缩短约 {gain:.0%}。")
+    return _estimate(order, chosen, before, best, workload, min_gain)

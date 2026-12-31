@@ -12,7 +12,8 @@ import re
 
 PREFILL = ('cold', 'service', 'warm', 'clients', 'execution', 'lookup/checkpoint', 'tool/refill')
 HISTORY = ('review', 'follow', 'fill')
-GPU = re.compile(r'(?:NVIDIA (?:GeForce )?)?(?:RTX \d{4}(?: Ti)?(?: SUPER)?|Tesla V100-SXM2-32GB)')
+GPU = re.compile(r'(?:NVIDIA (?:GeForce )?)?(?:RTX \d{4}(?: Ti)?(?: SUPER)?|'
+                 r'(?:Tesla )?V100S?(?:-(?:PCIE|PCIe|SXM[23]|DGXS))?-(?:16|32)GB)')
 CLOCKS = ('queue_ms', 'handoff_ms', 'decode_ms')
 COUNTS = ('verified_rows', 'verified_batches', 'proposed', 'accepted', 'flash_iq_down_rows', 'qsa_interval_rows')
 PLAN = ('parallel', 'prefill_window', 'vram_bytes', 'projection_cache_bytes')

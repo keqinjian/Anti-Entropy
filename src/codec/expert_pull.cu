@@ -46,7 +46,7 @@ __device__ unsigned index_down(PullMap map,int base,int* tags) {
 // batch and all current hits are protected. At most 24 of 32 can be busy.
 template<bool gates>
 __global__ void lookup(PullMap map,int capacity,int base,int per_layer,const int* ids,int stride,
-                       int rows,int* slots,bool final_layer) {
+                       int rows,int* slots,bool final_layer,unsigned payload=0) {
     const int j=threadIdx.x/32, lane=threadIdx.x%32;
     int epoch=map.state->rows;
     for (int t=0;t<rows;++t,ids+=stride) {
@@ -107,6 +107,7 @@ __global__ void lookup(PullMap map,int capacity,int base,int per_layer,const int
             exchanges(*map.state,map.shadow,tags+map.state->down_slots,base,8*rows):0;
         c.swaps+=swaps;
         c.loads+=loads-swaps;
+        if constexpr (!gates) c.packed_bytes+=uint64_t(loads-swaps)*payload;
         if constexpr (gates) {
             c.loads+=__popc(map.state->gate_mask);
             if (map.state->down_slots) c.down_hits+=index_down(map,base,tags);
@@ -146,6 +147,18 @@ __device__ uint4* down_address(const PullBank& bank,int slot) {
 }
 
 // PCIe reads are contiguous and stay in the source encoding. Repeated
+// Each DMA-sized read is also the layout conversion. Keep the source in
+// the native codec with no page padding or secondary copies in locked RAM.
+__global__ void gather_packed(PullMap map,int base,PullBank bank) {
+    const int id=map.state->pending[blockIdx.y];
+    if (id<0) return;
+    const int slot=map.entries[base+id].slot,p=blockIdx.z;
+    const int width=bank.packed[p]/sizeof(uint4);
+    const auto* src=static_cast<const uint4*>(p==0?bank.gate:p==1?bank.up:bank.down)+size_t(id)*width;
+    auto* dst=static_cast<uint4*>(bank.memory)+(size_t(p)*bank.capacity+slot)*(bank.span/sizeof(uint4));
+    for (int i=threadIdx.x+blockIdx.x*blockDim.x;i<width;i+=blockDim.x*gridDim.x) dst[i]=src[i];
+}
+
 // IDs across speculative rows require one fill before any row can read.
 template<bool gates>
 __global__ void gather(PullMap map,int base,PullBank bank,const int* slots) {
@@ -316,8 +329,11 @@ void move_experts(PullBank bank,SlotMoves moves,int count,cudaStream_t stream) {
 void pull_experts(PullMap map,PullBank bank,int layer,int per_layer,const int* ids,int stride,
                   int rows,int* slots,bool final_layer,cudaStream_t stream) {
     int base=layer*per_layer;
-    lookup<false><<<1,256,0,stream>>>(map,bank.capacity-bank.transient,base,per_layer,ids,stride,rows,slots,final_layer);
-    gather<false><<<dim3(24,8*rows,3),256,0,stream>>>(map,base,bank,nullptr);
+    const unsigned payload=bank.packed[0]+bank.packed[1]+bank.packed[2];
+    lookup<false><<<1,256,0,stream>>>(map,bank.capacity-bank.transient,base,per_layer,ids,stride,rows,slots,final_layer,payload);
+    const dim3 tiles(24,8*rows,3);
+    if (payload) gather_packed<<<tiles,256,0,stream>>>(map,base,bank);
+    else gather<false><<<tiles,256,0,stream>>>(map,base,bank,nullptr);
     cuda::check(cudaGetLastError());
 }
 }

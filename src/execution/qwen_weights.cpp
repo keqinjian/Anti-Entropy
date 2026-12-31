@@ -1,4 +1,5 @@
 #include "execution/qwen_weights.hpp"
+#include "execution/sweep_space.hpp"
 #include "codec/matvec.cuh"
 #include "codec/ple.hpp"
 #include "codec/expert_pull.hpp"
@@ -8,6 +9,7 @@
 #include "backends/upload_timing.hpp"
 #include "planner/expert_quote.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <numeric>
 #include "core/binary_file.hpp"
@@ -24,17 +26,36 @@ constexpr uint64_t chunk=8*MiB;
 // Read independent MiB ranges directly into the free upload slab. Gather
 // includes the submitting thread and joins the helpers before DMA starts.
 class WeightSource {
+    using Clock=std::chrono::steady_clock;
     BinaryFile file_;
     std::vector<std::unique_ptr<BinaryFile>> helpers_;
     std::unique_ptr<cpu::ExpertPool> pool_;
+    unsigned trials_;
+    Clock::duration cost_{};
 public:
-    WeightSource(const std::filesystem::path& path,unsigned readers):file_(path) {
+    WeightSource(const std::filesystem::path& path,unsigned readers,bool compare)
+        : file_(path),trials_(compare ? 8 : 0) {
         if (readers<=1) return;
         for (unsigned i=1;i<readers;++i) helpers_.push_back(std::make_unique<BinaryFile>(path));
         pool_=std::make_unique<cpu::ExpertPool>(readers-1);
     }
     void read(uint64_t offset,std::byte* dst,size_t bytes) {
         if (!pool_ || bytes<2*MiB || bytes%MiB) return file_.read(offset,dst,bytes);
+        // Sample eight real reads in ABBA order. Reread nothing, and
+        // retire the helpers if the file system prefers sequential I/O.
+        const bool sample=trials_ && bytes==chunk;
+        const auto start=sample ? Clock::now() : Clock::time_point{};
+        const bool single=sample && (trials_&2)==0;
+        if (single) file_.read(offset,dst,bytes);
+        else gather(offset,dst,bytes);
+        if (sample) {
+            const auto elapsed=Clock::now()-start;
+            cost_+=single ? -elapsed : elapsed;
+            if (--trials_==0 && cost_>=Clock::duration::zero()) pool_.reset();
+        }
+    }
+private:
+    void gather(uint64_t offset,std::byte* dst,size_t bytes) {
         static constexpr auto parts=[] {
             std::array<int,chunk/MiB> ids{};
             std::iota(ids.begin(),ids.end(),0);
@@ -63,10 +84,11 @@ public:
     }
     ~WeightUpload() { cudaStreamSynchronize(stream_); }
 
-    void copy(WeightSource& file,uint64_t offset,std::byte* dst,size_t size) {
+    void copy(WeightSource& file,uint64_t offset,std::byte* dst,size_t size,std::byte* mirror=nullptr) {
         if (plain_) {
             file.read(offset,plain_.get(),size);
             cuda::check(cudaMemcpy(dst,plain_.get(),size,cudaMemcpyHostToDevice));
+            if (mirror) std::memcpy(mirror,plain_.get(),size);
             return;
         }
         auto src=pinned_.data()+slot_*chunk;
@@ -76,6 +98,9 @@ public:
             cuda::check(cudaMemcpyAsync(dst,src,size,cudaMemcpyHostToDevice,stream_));
         });
         done_[slot_].record(stream_);
+        // A pageable expert mirror and DMA consume the same read-only
+        // slab. The done event fences the next overwrite of this half.
+        if (mirror) std::memcpy(mirror,src,size);
         slot_^=1;
     }
     // Reorder once on the upload stream, after the last chunk and before
@@ -134,7 +159,7 @@ public:
         return view;
     }
     Matrix matrix(const std::string& name,uint64_t in,uint64_t out,bool experts=false) const {
-        auto v=experts ? get(name+".weight",{in,out,256},"Q6_K")
+        auto v=experts ? get(name+".weight",{in,out,256})
                        : get(name+".weight",{in,out});
         const auto type=!v.tiled ? cuda::encoding(v.t->type)
                                 : experts ? cuda::Encoding::Q6x4 : cuda::Encoding::Q8x4;
@@ -178,7 +203,8 @@ void Layout::retain_projections(const Model& m,uint64_t room,const Request& req,
     const codec::WindowDemand demand{req.window,32,req.ids.size()};
     for (const auto& part:m.parts) for (const auto& t:part.tensors) {
         if (t.dims.size()!=2 || !t.name.starts_with("blk.") || !needed(t.name,*this)) continue;
-        if (t.type!="Q8_0" && t.type!="BF16" && t.type!="F16") continue;
+        if (t.type!="Q8_0" && t.type!="BF16" && t.type!="F16" &&
+            t.type!="Q4_K" && t.type!="Q5_K" && t.type!="Q6_K") continue;
         // Retain only single-panel weights usable within this stage's maximum window.
         if (t.dims[0]<32 || t.dims[0]*t.dims[1]>cuda::Dense::max_elements) continue;
         const int k=int(t.dims[0]),rows=int(t.dims[1]);
@@ -260,34 +286,45 @@ void Layout::promote_experts(unsigned count) {
 }
 
 std::string Layout::select_codec(const Model& model,const Request& req,int sm,uint64_t cap,unsigned cores) {
-    if (req.residency!=Residency::automatic || req.parallel!=1 || req.matmul!=MatmulMode::strict)
-        return "unchanged: requires a single automatic strict stream";
-    const bool phase=phase_policy(req.codec_policy);
+    const auto policy=stream_codec(req);
+    const bool phase=phase_policy(policy);
+    if (req.residency!=Residency::automatic || req.parallel!=1 ||
+        !(phase ? stream_math(req.matmul) : req.matmul==MatmulMode::strict))
+        return "unchanged: requires one automatic stream and a compatible matrix schedule";
     if ((phase ? sm<70 : sm!=89) || req.window<32)
         return "unchanged: no streaming calibration for this device or window";
-    const bool observe=req.codec_policy==CodecPolicy::observe;
-    const bool place=observe || codec::changes_residency(req.codec_policy);
-    const bool represent=observe || codec::changes_layout(req.codec_policy);
+    const bool observe=policy==CodecPolicy::observe;
+    const bool place=observe || codec::changes_residency(policy);
+    const bool represent=observe || codec::changes_layout(policy);
     const auto layers=unsigned(segment.end-resident);
-    const unsigned reserve=reserve_slots(slots,req);
+    const bool elastic=policy==CodecPolicy::elastic;
+    const bool mirror=elastic && req.matmul!=MatmulMode::strict;
+    const unsigned need=unsigned((disk_weights+layer_bytes-1)/layer_bytes);
+    unsigned reserve=reserve_slots(slots,req);
+    // A long context need not be filled in one sweep. Trade surplus
+    // scratch for an entirely memory-backed model, keeping an 8K sweep
+    // even when no idle KV pages remain to borrow.
+    if (mirror && need) {
+        const auto sweep=SweepSpace::slots_for(std::min(req.context,8192u),req.window);
+        if (slots>=need*256+sweep) reserve=std::min(reserve,sweep);
+    }
     // P90 distinct experts per layer at the decode horizon, from the
     // three 191-step Q6 traces. A miss beyond this working set still has
     // a recoverable source. This is a ranking hint, never a memory limit.
     const unsigned hot=req.max_tokens<=32 ? 80 : req.max_tokens<=64 ? 122 :
                        req.max_tokens<=128 ? 151 : 184;
     const codec::ExpertBank bank{layers,256,slots,reserve};
-    const unsigned need=unsigned((disk_weights+layer_bytes-1)/layer_bytes);
-    // A long sweep reads almost every expert. On a prefill budget keep
-    // one complete route per layer for the first decode, unless the
-    // last file-backed layer also fits. Never shrink the sweep itself.
+    // With a complete RAM mirror, any miss can be serviced without
+    // touching the file. For elastic Boost, retire the smallest prefix
+    // that buys this property before maximizing the estimated hot set.
+    // The reserved sweep still fits at the original window size.
     const bool prefill=phase && req.goal==Goal::prefill && req.window>=512;
-    const bool close_disk=prefill && need && bank.promote(0,need)==need;
+    const bool close_disk=(mirror || prefill) && need && bank.promote(0,need)==need;
     const unsigned keep=close_disk ? 0 : prefill ? 8 : hot;
-    const bool elastic=req.codec_policy==CodecPolicy::elastic;
     // A whole sweep protects the current and next layer. Cold-start
     // preload has a separate budget and must still amortize file reads.
     const bool overlap=elastic && !req.cpu_experts && req.window>=512 && slots>=512;
-    const bool prepare=overlap && prefill && slots>=layers*128 &&
+    const bool prepare=overlap && prefill && !mirror && slots>=layers*128 &&
                        reserve+256u<=slots && bank.promote(0,need)==need;
     const codec::ExpertBank rolling{layers,256,slots,reserve+256};
     const unsigned promote=prepare ? rolling.promote(8,layers) : place ? bank.promote(keep,need) : 0;
@@ -296,15 +333,16 @@ std::string Layout::select_codec(const Model& model,const Request& req,int sm,ui
     // A single-stage sweep consumes the loaded prefix in order. Leave
     // those slots reclaimable unless fixing them eliminates file reads.
     candidate.elastic=elastic;
-    candidate.overlap=overlap;
     if (elastic && (prepare || promote<need)) {
         candidate.preload=promote;
         candidate.host_weights=std::min(candidate.host_weights,(layers-promote)*layer_bytes);
         candidate.disk_weights=layers*layer_bytes-candidate.host_weights;
     } else {
         candidate.promote_experts(promote);
-        candidate.q6x4=represent && promote && (!phase || req.goal==Goal::prefill);
+        candidate.q6x4=represent && promote &&
+                       (!phase || req.goal==Goal::prefill || (mirror && (sm==70 || sm>=80)));
     }
+    candidate.overlap=overlap && candidate.slots>=512;
     // The submitting thread joins the existing upload pool. Each reader
     // owns its file position and fills a separate part of the same stripe.
     if (place && candidate.disk_weights && !req.cpu_experts && cores>=3 && upload_slots>=4)
@@ -319,7 +357,7 @@ std::string Layout::select_codec(const Model& model,const Request& req,int sm,ui
     // A known short prompt cannot amortize a retained view. For an open
     // service with an explicit cache allowance use the two-visit crossover.
     const auto reads=req.ids.empty() ? 2u : unsigned(req.ids.size()/req.window+(req.ids.size()%req.window>=32));
-    if (represent && req.sgemm && req.projection_cache && room && reads>1 &&
+    if (represent && req.sgemm && req.matmul==MatmulMode::strict && req.projection_cache && room && reads>1 &&
         (!phase || (sm==89 && req.goal!=Goal::decode && !candidate.disk_weights))) {
         candidate.retain_projections(model,std::min(room,req.projection_cache),req,sm,reads);
         const uint64_t free=cap-device_total();
@@ -338,10 +376,10 @@ std::string Layout::select_codec(const Model& model,const Request& req,int sm,ui
     else if (!place) reason+=", placement fixed";
     else if (!need) reason+=", expert backing fits RAM";
     else reason+=", below sweep plus "+std::to_string(keep)+" hot slots/layer";
-    if (overlap) reason+=", double-buffered prompt layers";
+    if (candidate.overlap) reason+=", double-buffered prompt layers";
     if (candidate.disk_weights)
         reason+=(candidate.elastic ? ", file readers " : ", prefill file readers ")+std::to_string(candidate.file_readers);
-    if (represent && req.sgemm && req.projection_cache)
+    if (represent && req.sgemm && req.matmul==MatmulMode::strict && req.projection_cache)
         reason+=", "+std::to_string(reads)+" estimated panel visits";
     if (!observe) *this=std::move(candidate);
     return reason;
@@ -368,6 +406,11 @@ WeightIndex::WeightIndex(const Model& m,bool use_index):indexed(use_index) {
     Layout all;
     all.input=true;
     all.indexed=indexed;
+    // Vocabulary panels are packed during upload, before Matrix binding.
+    const auto& head=m.find("output.weight");
+    if (head.dims.size()!=2 || head.dims[0]!=width || head.dims[1]!=vocab)
+        throw std::runtime_error("unexpected Qwen4 vocabulary shape");
+    mixed=m.find("per_layer_token_embd.weight").type=="IQ4_NL";
     std::array<int,blocks> expert_sets{};
     for (const auto& p:m.parts) for (const auto& t:p.tensors) {
         if (!needed(t.name,all)) continue;
@@ -378,8 +421,12 @@ WeightIndex::WeightIndex(const Model& m,bool use_index):indexed(use_index) {
             const int i=std::stoi(t.name.substr(4));
             prefix[i+1]+=n;
             if (t.name.ends_with("_exps.weight")) {
-                if (t.type!="Q6_K" || t.bytes!=expert_bytes*256)
-                    throw std::runtime_error("expected 256 Q6_K projections: "+t.name);
+                const bool supported=mixed ? (t.type=="IQ3_S" || t.type=="IQ3_XXS" ||
+                                               t.type=="IQ4_XS" || t.type=="Q4_K") : t.type=="Q6_K";
+                if (!supported || t.dims.size()!=3 || t.dims[2]!=256 || t.dims[0]*t.dims[1]!=2048*512)
+                    throw std::runtime_error("unexpected Qwen4 expert projection: "+t.name);
+                expert_layers[i]+=n;
+                max_projection[i]=std::max(max_projection[i],t.bytes/256);
                 ++expert_sets[i];
             }
         }
@@ -393,29 +440,39 @@ WeightIndex::WeightIndex(const Model& m,bool use_index):indexed(use_index) {
 // The token embedding is sparse, unlike the vocabulary output projection.
 // Its existing decoder can read the selected Q8 rows from pinned memory.
 // Charge both directory mirrors and the temporary loader before committing.
-unsigned WeightIndex::map_input(Layout& mem,uint64_t cap,uint64_t host_budget) const {
-    if (!mem.input || !mem.map_bytes || !embedding) return 0;
+unsigned WeightIndex::map_input(Layout& mem,const Request& req,uint64_t cap,uint64_t ram,
+                               uint64_t pinned,uint64_t table) const {
+    if (!mem.input || mem.mapped_input || !embedding) return 0;
+    // A mapped expert bank is already counted in pinned. A pageable
+    // one must keep its separate RAM grant. Preserve the PLE read path.
+    const auto room=ram-host_reserve-(mem.map_bytes ? 0 : mem.host_weights);
+    const auto spare=room-mem.pinned;
+    const auto view=req.ple_source==PleSource::file ? 0 :
+                    spare>=table ? table :
+                    req.compact && req.window>=256 ? std::min<uint64_t>(spare,256*MiB) : 0;
     const auto free=cap-mem.device_total()+embedding;
     const auto missing=unsigned(mem.segment.end-mem.resident)*256-mem.slots;
     const auto extra=std::min(missing,unsigned(free/(3*expert_bytes+sizeof(int))));
-    const auto maps=codec::PullMap::bytes(blocks*256,mem.slots+extra);
+    const auto maps=mem.map_bytes ? codec::PullMap::bytes(blocks*256,mem.slots+extra) : 0;
     const auto growth=maps-mem.map_bytes;
-    const auto peak=std::max(mem.pinned+growth,mem.load_pinned+mem.host_weights)+embedding;
-    if (!extra || peak>host_budget) return 0;
+    const auto peak=std::max(mem.pinned+growth,mem.load_pinned+mem.locked_experts())+embedding;
+    if (!extra || peak>std::min(pinned,room-view)) return 0;
     mem.weights-=embedding;
     mem.mapped_input=embedding;
     mem.slots+=extra;
     mem.workspace+=growth;
     mem.pinned+=growth+embedding;
     mem.map_bytes=maps;
-    mem.overlap=mem.slots>=512;
+    mem.overlap=mem.slots>=512 && (mem.map_bytes || (!req.cpu_experts && req.window>=512));
     return extra;
 }
 
-// Keep native Q8 rows in the original shard. A single window coexists
-// with the loader and with the two runtime expert upload stripes.
+// A host-supplied token ID only needs one row. Stage exact Q8 rows from
+// spare pageable RAM or, for a file-backed model, the original shard.
 unsigned Layout::stage_input(const Model& model,const Request& req,uint64_t cap,uint64_t ram,uint64_t pin) {
-    if (!elastic || !disk_weights || req.mtp || req.cpu_experts || req.prefill_helper) return 0;
+    if (!elastic || mapped_input || req.mtp || req.cpu_experts || req.prefill_helper) return 0;
+    const bool pageable=!disk_weights;
+    if (pageable && !sparse_input_boost(req)) return 0;
     const auto& t=model.find("token_embd.weight");
     if (t.type!="Q8_0") return 0;
     const auto tile=t.bytes/vocab*req.window;
@@ -429,16 +486,19 @@ unsigned Layout::stage_input(const Model& model,const Request& req,uint64_t cap,
     uint64_t view=0;
     if (req.ple_source!=PleSource::file) {
         if (req.ple_source==PleSource::map || room>=pinned+table) view=table;
-        else if (req.compact && req.window>=256 && room>=pinned+8*MiB) view=8*MiB;
+        else if (req.compact && req.window>=256 && room>=pinned+8*MiB)
+            view=pageable ? std::min<uint64_t>(room-pinned,256*MiB) : 8*MiB;
     }
-    if (peak+view>room) return 0;
+    if (peak+view+(pageable?t.bytes:0)>room) return 0;
     const auto extra=std::min(unsigned(segment.end-resident)*256-slots,
                               unsigned((cap-device_total()+bytes(t))/(3*expert_bytes)));
     if (!extra) return 0;
     weights-=bytes(t);
     slots+=extra;
+    if (pageable) overlap=req.window>=512 && slots>=512;
     input_tile=tile;
-    input_backing=t.bytes;
+    if (pageable) host_input=t.bytes;
+    else input_backing=t.bytes;
     pinned+=tile;
     return extra;
 }
@@ -452,12 +512,73 @@ Layout WeightIndex::layout(uint64_t cap,uint64_t ram,uint64_t pinned,uint64_t wo
     plan.input=segment.begin==0 || segment.drafts(req);
     plan.workspace=workspace;
     plan.weights=size(segment,req);
-    const auto experts=(segment.end-segment.begin)*layer_bytes;
+    plan.mixed=mixed;
+    const auto experts=std::accumulate(expert_layers.begin()+segment.begin,
+                                       expert_layers.begin()+segment.end,uint64_t{});
+    plan.expert_total=experts;
     if (segment.owns(1)) {
         plan.row_slab=req.window*(req.compact ? sizeof(Tile) : sizeof(Expanded));
         plan.pinned=plan.row_slab;
     }
+    if (pinned>=2*chunk) plan.load_pinned=2*chunk;
     require_budget("pinned RAM",plan.pinned,pinned);
+    if (mixed) {
+        // Retain whole layers in their native codecs. Only transient slots
+        // have a uniform pitch, sized for the widest projection in the mix.
+        if (plan.device_total()<=cap) return plan;
+        // Only input rows are sparse. The output projection stays on the GPU.
+        const bool mapped=req.codec_policy==CodecPolicy::mapped;
+        const auto overhead=std::max(plan.load_pinned,plan.pinned+2*MiB);
+        if (plan.input && sparse_input_boost(req) && overhead+embedding<=pinned &&
+            host_reserve+overhead+embedding<=ram && (mapped || plan.device_total()-embedding<=cap)) {
+            plan.mapped_input=embedding;
+            plan.weights-=embedding;
+            plan.pinned+=embedding;
+            if (plan.device_total()<=cap) return plan;
+        }
+        plan.pitch=0;
+        while (plan.device_total()+256*3*plan.pitch>cap && plan.resident>segment.begin) {
+            const auto n=expert_layers[--plan.resident];
+            plan.pitch=std::max(plan.pitch,max_projection[plan.resident]);
+            plan.weights-=n;
+            plan.host_weights+=n;
+        }
+        const auto slot=3*plan.pitch;
+        require_budget("VRAM",plan.device_total()+256*slot,cap);
+        plan.slots=unsigned(std::min<uint64_t>((cap-plan.device_total())/slot,256*(segment.end-plan.resident)));
+        plan.pinned+=req.window*sizeof(cuda::Routes)+256*sizeof(int);
+        if (mapped) {
+            const auto directory=codec::PullMap::bytes(blocks*256,plan.slots);
+            if (plan.device_total()+directory>cap) --plan.slots;
+            require_budget("VRAM",plan.weights+plan.workspace+256*slot+directory,cap);
+            plan.map_bytes=codec::PullMap::bytes(blocks*256,plan.slots);
+            plan.workspace+=plan.map_bytes;
+            plan.pinned+=plan.map_bytes+plan.host_weights;
+            const auto peak=std::max(plan.pinned,plan.load_pinned+plan.locked_payload());
+            require_budget("pinned RAM",peak,pinned);
+            require_budget("RAM",peak+host_reserve,ram);
+            return plan;
+        }
+        require_budget("pinned RAM",plan.pinned+2*slot,pinned);
+        plan.upload_slots=unsigned(std::min<uint64_t>(32,(pinned-plan.pinned)/(2*slot)));
+        plan.pinned+=2*slot*plan.upload_slots;
+        require_budget("RAM",plan.host_weights+host_reserve+plan.pinned,ram);
+        return plan;
+    }
+    constexpr uint64_t slot_bytes=3*expert_bytes;
+    const auto min_slots=std::min(256u,req.window*8);
+    // Deal with both VRAM cliffs before lowering the placement:
+    // preserve full residency, or fit the very first expert bank.
+    // Ordinary streamed plans claim the embedding only after finding
+    // room for the expert backing and the preferred PLE read strategy.
+    if (plan.device_total()>cap && segment.begin==0 && segment.end==blocks &&
+        (plan.device_total()-embedding<=cap || plan.device_total()-experts+slot_bytes*min_slots>cap) &&
+        sparse_input_boost(req) && std::max(plan.pinned,plan.load_pinned)+embedding<=pinned &&
+        host_reserve+std::max(plan.pinned,plan.load_pinned)+embedding<=ram) {
+        plan.mapped_input=embedding;
+        plan.weights-=embedding;
+        plan.pinned+=embedding;
+    }
     if (plan.device_total()>cap) {
         if (req.residency==Residency::prefix) {
             plan.transfer=bundle_bytes;
@@ -472,14 +593,13 @@ Layout WeightIndex::layout(uint64_t cap,uint64_t ram,uint64_t pinned,uint64_t wo
             plan.resident=segment.begin;
             plan.pinned+=req.window*sizeof(cuda::Routes)+256*sizeof(int);
             if (cpu_decode_slots(req)) plan.pinned+=9*width*sizeof(float);
-            constexpr uint64_t slot_bytes=3*expert_bytes;
-            const auto min_slots=std::min(256u,req.window*8);
             require_budget("VRAM",plan.device_total()+slot_bytes*min_slots,cap);
             plan.slots=unsigned((cap-plan.device_total())/slot_bytes);
             require_budget("pinned RAM",plan.pinned+2*slot_bytes,pinned);
             plan.upload_slots=unsigned(std::min<uint64_t>(8,(pinned-plan.pinned)/(2*slot_bytes)));
             plan.pinned+=2*slot_bytes*plan.upload_slots;
-            auto available=ram>host_reserve+plan.pinned ? ram-host_reserve-plan.pinned : 0;
+            const auto fixed=host_reserve+std::max(plan.pinned,plan.load_pinned+plan.mapped_input);
+            const auto available=ram>fixed ? ram-fixed : 0;
             // The original read-only container remains the backing store. Keep
             // whole projections in RAM; never create a second disk image.
             plan.host_weights=std::min(experts,(available/(layer_bytes/3))*(layer_bytes/3));
@@ -489,12 +609,12 @@ Layout WeightIndex::layout(uint64_t cap,uint64_t ram,uint64_t pinned,uint64_t wo
     require_budget("VRAM",plan.device_total(),cap);
     require_budget("pinned RAM",plan.pinned,pinned);
     require_budget("RAM",plan.host_weights+host_reserve+plan.pinned,ram);
-    if (pinned>=2*chunk) plan.load_pinned=2*chunk;
     return plan;
 }
 
-Weights::InputWindow::InputWindow(const std::filesystem::path& path,const Tensor& t,size_t bytes)
-    : file(path),offset(t.offset),stride(t.bytes/vocab),order(bytes/stride) {
+Weights::InputWindow::InputWindow(const std::filesystem::path& path,const Tensor& t,size_t bytes,const std::byte* data)
+    : file(data ? nullptr : std::make_unique<BinaryFile>(path)),rows(data),
+      offset(t.offset),stride(t.bytes/vocab),order(bytes/stride) {
     std::iota(order.begin(),order.end(),0);
 }
 
@@ -503,8 +623,13 @@ Weights::InputWindow::InputWindow(const std::filesystem::path& path,const Tensor
 void Weights::read_input(std::span<const int> ids,float* dst,int* tokens,cudaStream_t stream) {
     auto& win=*input_window_;
     win.consumed.wait();
-    for (size_t i=0;i<ids.size();++i)
-        win.file.read(win.offset+win.stride*ids[i],locked_.data()+win.stride*i,win.stride);
+    for (size_t i=0;i<ids.size();++i) {
+        if (unsigned(ids[i])>=vocab) throw std::invalid_argument("token id out of range");
+        auto* out=locked_.data()+win.stride*i;
+        const auto at=win.stride*ids[i];
+        if (win.rows) std::memcpy(out,win.rows+at,win.stride);
+        else win.file->read(win.offset+at,out,win.stride);
+    }
     if (ids.size()==1) cuda::decode_row(input.format,input.data,dst,width,0,stream);
     else {
         cuda::check(cudaMemcpyAsync(tokens,win.order.data(),ids.size_bytes(),cudaMemcpyHostToDevice,stream));
@@ -536,9 +661,9 @@ void Weights::read(int i,int p,int id,std::byte* dst,unsigned lane) const {
 }
 
 Weights::Weights(const Model& m,const Layout& plan,int gpu,const std::function<bool()>& cancelled,
-                 const cuda::Dense* dense,MatmulMode mode)
-    : gpu_(plan.weights+plan.projection_bytes),locked_(plan.map_bytes?plan.host_weights+plan.mapped_input:plan.input_tile),
-      ram_(std::make_unique_for_overwrite<std::byte[]>(plan.map_bytes?0:plan.host_weights)),
+                 const cuda::Dense* dense,MatmulMode mode,bool tile_output)
+    : gpu_(plan.weights+plan.projection_bytes),locked_(plan.locked_payload()),
+      ram_(std::make_unique_for_overwrite<std::byte[]>((plan.map_bytes?0:plan.host_weights)+plan.host_input)),
       expert_bank(plan.cache_bytes()) {
     // The same layout backs resident layers and the streaming tail. Never
     // allocate an expanded copy of an expert matrix on either side.
@@ -554,29 +679,37 @@ Weights::Weights(const Model& m,const Layout& plan,int gpu,const std::function<b
             if (needed(t.name,plan)) progress.expect(t);
     for (const auto& part : m.parts) {
         if (std::ranges::none_of(part.tensors,[&](const Tensor& t){return needed(t.name,plan);})) continue;
-        WeightSource file(part.path,plan.slots?1:plan.file_readers);
+        WeightSource file(part.path,plan.load_readers,plan.slots!=0);
         Readers backing{};
         for (const auto& t : part.tensors) {
             if (!needed(t.name,plan)) continue;
             const int layer=t.name.ends_with("_exps.weight") ? std::stoi(t.name.substr(4)) : -1;
             const bool cpu=layer>=plan.resident;
             const bool preload=cpu && unsigned(layer-plan.resident)<plan.preload;
-            auto load=[&](std::byte* dst,bool to_host) {
-                for (uint64_t n=0;n<t.bytes;n+=chunk) {
+            auto load=[&](std::byte* dst,bool to_host,std::byte* seed=nullptr) {
+                const auto prefix=seed ? plan.seed_per_layer*expert_bytes : 0;
+                for (uint64_t n=0;n<t.bytes;) {
                     if (cancelled && cancelled()) throw Cancelled{};
-                    auto size=std::min(chunk,t.bytes-n);
-                    if (to_host) file.read(t.offset+n,dst+n,size);
+                    const bool mirror=!plan.map_bytes && n<prefix;
+                    const auto size=std::min(chunk,(mirror ? prefix : t.bytes)-n);
+                    if (mirror) upload.copy(file,t.offset+n,seed+n,size,dst+n);
+                    else if (to_host) file.read(t.offset+n,dst+n,size);
                     else upload.copy(file,t.offset+n,dst+n,size);
+                    n+=size;
                 }
+                if (plan.map_bytes && seed)
+                    cuda::check(cudaMemcpyAsync(seed,dst,prefix,cudaMemcpyHostToDevice,upload.stream()));
             };
             if (plan.input_tile && t.name=="token_embd.weight") {
-                input_window_=std::make_unique<InputWindow>(part.path,t,plan.input_tile);
+                auto* rows=plan.host_input ? ram_.get()+plan.host_weights : nullptr;
+                if (rows) load(rows,true);
+                input_window_=std::make_unique<InputWindow>(part.path,t,plan.input_tile,rows);
                 weights.emplace(t.name,View{locked_.data(),&t});
                 progress.submit(t);
                 continue;
             }
             if (plan.mapped_input && t.name=="token_embd.weight") {
-                auto* rows=locked_.data()+plan.host_weights;
+                auto* rows=locked_.data()+plan.locked_experts();
                 load(rows,true);
                 weights.emplace(t.name,View{rows,&t});
                 progress.submit(t);
@@ -623,17 +756,19 @@ Weights::Weights(const Model& m,const Layout& plan,int gpu,const std::function<b
                 progress.submit(t);
                 continue;
             }
-            const bool tiled=!cpu && (tiled_q8(t) || (q6x4 && t.name.ends_with("_exps.weight")));
+            const bool tiled=!cpu && (tiled_q8(t) || (q6x4 && t.name.ends_with("_exps.weight")) ||
+                                      (tile_output && t.name=="output.weight" && t.type=="Q8_0"));
             weights.emplace(t.name,View{dst,&t,tiled});
-            load(dst,cpu);
+            std::byte* seed=nullptr;
+            if (cpu && layer<plan.seed_end() && plan.seed_per_layer) {
+                const auto slot=projection()*plan.slots+(layer-plan.resident)*plan.seed_per_layer;
+                seed=expert_bank.data()+slot*expert_bytes;
+            }
+            load(dst,cpu,seed);
             if (tiled) upload.pack(dst,t);
-            if (cpu && layer<plan.seed_end() && plan.seed_per_layer()) {
-                // Seed native slots from their final pinned addresses while
-                // the loader reads subsequent tensors. No second disk read.
-                const auto slot=projection()*plan.slots+(layer-plan.resident)*plan.seed_per_layer();
-                cuda::check(cudaMemcpyAsync(expert_bank.data()+slot*expert_bytes,dst,
-                                            plan.seed_per_layer()*expert_bytes,
-                                            cudaMemcpyHostToDevice,upload.stream()));
+            else if (t.name=="output.weight" && t.type=="Q6_K") {
+                static_assert(width==2048 && vocab%16==0);
+                cuda::q6_rows::pack(dst,vocab,upload.stream());
             }
             progress.submit(t);
         }
@@ -657,7 +792,9 @@ Weights::Weights(const Model& m,const Layout& plan,int gpu,const std::function<b
     Bind root(weights,dense);
     if (plan.input) input=root.matrix("token_embd",width,vocab);
     if (plan.segment.end==blocks) {
-        output={root.matrix("output",width,vocab),plan.screen};
+        output={root.matrix("output",width,vocab)};
+        if (plan.screen) output.layout=Vocabulary::Layout::split_q8;
+        else if (output.format==cuda::Encoding::Q6_K) output.layout=Vocabulary::Layout::packed_q6;
         head=root.mixer("output_hc_",true);
     }
     if (plan.segment.owns(1)) {

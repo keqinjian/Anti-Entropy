@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -17,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE = ROOT / "tools/bunny_local/hc.cuh"
 KERNEL = ROOT / "src/codec/hc_packed.cuh"
 DEPTHS = (4, 8)
+VOLTA_KITS = ("CUDA_PATH_V12_9", "CUDA_PATH_V12_8")
 
 
 def digest(path):
@@ -31,15 +33,10 @@ def describe():
                 kernel_sha256=digest(KERNEL) if KERNEL.is_file() else None)
 
 
-def build(directory, unroll):
-    record = dict(**describe(), unroll=unroll, status="prebuilt")
-    cmake = shutil.which("cmake")
-    if not (TEMPLATE.is_file() and KERNEL.is_file() and cmake and shutil.which("nvcc")):
-        return dict(record, reason="development template, CMake or nvcc unavailable")
-
+def settings_for(directory):
     cache = directory / "CMakeCache.txt"
     if not cache.is_file():
-        return dict(record, reason="configure a Release build first")
+        return {}
     settings = {}
     # MSVC can add local-codepage strings to an otherwise UTF-8 CMake cache.
     for line in cache.read_bytes().splitlines():
@@ -51,6 +48,131 @@ def build(directory, unroll):
         except UnicodeDecodeError:
             text = value.decode("mbcs" if sys.platform == "win32" else "utf-8", errors="replace")
         settings[key.partition(b":")[0].decode("ascii", errors="replace")] = text
+    return settings
+
+
+def cuda_for_sm(nvcc, sm, env, execute):
+    """Probe offline targets only after the user has requested a build."""
+    candidates = [nvcc]
+    if sm == 70 and not env.get("CUDACXX"):
+        for key in VOLTA_KITS:
+            if env.get(key):
+                alt = Path(env[key])/"bin"/nvcc.name
+                if alt.is_file() and alt not in candidates:
+                    candidates.append(alt)
+    target = f"sm_{sm}"
+    for compiler in candidates:
+        result = execute([compiler, "--list-gpu-code"], env=env, capture_output=True,
+                         encoding="utf8", errors="replace")
+        if not result.returncode and target in result.stdout.split():
+            return compiler
+    hint = "请改用 CUDA 12.8 或 12.9" if sm == 70 else "请换用支持该显卡的 CUDA Toolkit"
+    raise ValueError(f"nvcc --list-gpu-code 未确认支持 {target}。{hint}，通过 CUDACXX 指定 nvcc 路径。已保留快速标定结果。")
+
+
+def toolchain(engine, directory=None, env=None, *, sm=None, execute=None):
+    """A configured tree is a read-only hint. Discovery runs no subprocesses."""
+    if not (TEMPLATE.is_file() and KERNEL.is_file() and (ROOT/"CMakeLists.txt").is_file()):
+        raise ValueError("请在同版本源码目录使用本机专编，预编译包可直接做快速算子标定。")
+    env = os.environ if env is None else env
+    folder = Path(engine).absolute().parent
+    trees = [Path(directory)] if directory else [folder, folder.parent, ROOT/"out/cuda"]
+    cached = {}
+    for tree in trees:
+        seed = settings_for(tree)
+        source = Path(seed.get("CMAKE_HOME_DIRECTORY", ""))
+        if seed and source.is_dir() and ROOT.samefile(source):
+            cached = seed
+            break
+    deps = Path(env.get("AE_DEPS") or cached.get("AE_DEPS") or ROOT/".local/deps")
+    if not deps.is_absolute():
+        raise ValueError("请将 AE_DEPS 指向已安装依赖的绝对路径。")
+    missing = [f for f in ("cpp-httplib/httplib.h", "nlohmann/json.hpp") if not (deps/f).is_file()]
+    dirs = []
+    setup = None
+    if os.name == "nt":
+        # Prefer the kit associated with a working CMake tree. Also support
+        # clean Studio launches outside an x64 Native Tools terminal.
+        cl = shutil.which("cl", path=env.get("PATH"))
+        ready = cl and env.get("INCLUDE") and env.get("LIB")
+        compiler = Path(cl if ready else cached.get("CMAKE_CXX_COMPILER", ""))
+        vc = next((p for p in compiler.parents if p.name.upper() == "VC"), None)
+        locations = [vc] if vc else []
+        for base in ("PROGRAMFILES", "PROGRAMFILES(X86)"):
+            if base in env:
+                root = Path(env[base])
+                dirs.append(root/"CMake/bin")
+                locations.extend((root/"Microsoft Visual Studio").glob("*/*/VC"))
+        for vc in locations:
+            path = vc/"Auxiliary/Build/vcvars64.bat"
+            if path.is_file():
+                setup = None if ready else path
+                bundled = vc.parent/"Common7/IDE/CommonExtensions/Microsoft/CMake"
+                dirs += [bundled/"CMake/bin", bundled/"Ninja"]
+                break
+        if not (setup or ready):
+            missing.append("MSVC x64 与 Windows SDK")
+    if env.get("CUDA_PATH"):
+        dirs.append(Path(env["CUDA_PATH"])/"bin")
+    # A custom Windows install can register a version without a default
+    # CUDA_PATH or PATH entry. Prefer the user's normal lookup first.
+    fallback = [str(Path(env[k])/"bin") for k in VOLTA_KITS if env.get(k)]
+    path = os.pathsep.join([*(str(p) for p in dirs), env.get("PATH", ""), *fallback])
+
+    def executable(name, hint):
+        if hint and Path(hint).is_file():
+            return Path(hint)
+        found = shutil.which(name, path=path)
+        if not found:
+            missing.append(name)
+        return found
+
+    cmake = executable("cmake", cached.get("CMAKE_COMMAND"))
+    nvcc = executable(env.get("CUDACXX") or "nvcc", env.get("CUDACXX") or cached.get("CMAKE_CUDA_COMPILER"))
+    ninja = executable("ninja", cached.get("CMAKE_MAKE_PROGRAM") if cached.get("CMAKE_GENERATOR")=="Ninja" else None)
+    if missing:
+        raise ValueError("本机专编缺少 " + "、".join(missing) + "。可先用预编译内核做快速标定。")
+    if sm is not None:
+        nvcc = cuda_for_sm(Path(nvcc), sm, env, execute)
+    return dict(cmake=Path(cmake), nvcc=Path(nvcc), ninja=Path(ninja), deps=deps, setup=setup,
+                source=Path(cached.get("CMAKE_HOME_DIRECTORY", ROOT)))
+
+
+def configure(config, directory, sm, env, execute, log):
+    """Create an isolated Release tree. No fetches and no source edits."""
+    env = env.copy()
+    if config["setup"]:
+        # vcvars updates the child environment only. Never log its contents.
+        # cmd.exe does not accept list2cmdline's backslash-escaped quotes.
+        result = execute('cmd.exe /d /u /s /c "call "%AE_VCVARS%" >nul && set"',
+                         executable=env["COMSPEC"], env=dict(env, AE_VCVARS=str(config["setup"])), stdout=subprocess.PIPE,
+                         stderr=log, encoding="utf-16le", errors="replace", check=True)
+        for line in result.stdout.splitlines():
+            key, _, value = line.partition("=")
+            if key.upper() in ("PATH", "INCLUDE", "LIB", "LIBPATH", "VCTOOLSINSTALLDIR",
+                               "WINDOWSSDKDIR", "WINDOWSSDKVERSION"):
+                env[key.upper()] = value
+    nvcc = config["nvcc"]
+    if os.name == "nt":
+        env.update(CUDA_PATH=str(nvcc.parent.parent), CUDACXX=str(nvcc))
+    bins = [nvcc.parent, nvcc.parent/"x64", config["ninja"].parent]
+    env["PATH"] = os.pathsep.join([*map(str, bins), env["PATH"]])
+    execute([config["cmake"], "-S", config["source"], "-B", directory, "-G", "Ninja",
+             "-DAE_SERVER=ON", "-DAE_CUDA=ON", "-DAE_CUBLAS=ON", "-DBUILD_TESTING=ON",
+             "-DCMAKE_BUILD_TYPE=Release", f"-DCMAKE_CUDA_ARCHITECTURES={sm}",
+             f"-DCMAKE_CUDA_COMPILER={config['nvcc']}", f"-DCMAKE_MAKE_PROGRAM={config['ninja']}",
+             f"-DAE_DEPS={config['deps']}"], env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
+    return env
+
+
+def build(directory, unroll, *, jobs=1, execute=subprocess.run, env=None, log=sys.stderr):
+    record = dict(**describe(), unroll=unroll, status="prebuilt")
+    settings = settings_for(directory)
+    if not settings:
+        return dict(record, reason="configure a Release build first")
+    cmake = settings.get("CMAKE_COMMAND") or shutil.which("cmake")
+    if not (TEMPLATE.is_file() and KERNEL.is_file() and cmake and settings.get("CMAKE_CUDA_COMPILER")):
+        return dict(record, reason="development template, CMake or nvcc unavailable")
     if not ROOT.samefile(settings["CMAKE_HOME_DIRECTORY"]):
         raise ValueError("use the build directory configured for this checkout")
     if any(settings.get(k) != "ON" for k in ("AE_CUDA", "AE_CUBLAS", "BUILD_TESTING")):
@@ -64,8 +186,8 @@ def build(directory, unroll):
     binaries = {name: folder / (name + ext) for name in ("ae", "ae_opbench")}
     previous = {name: path.stat().st_mtime_ns for name, path in binaries.items() if path.exists()}
     start = time.perf_counter()
-    subprocess.run([cmake, "--build", directory, "--config", "Release", "--target", target,
-                    "--parallel", "1"], stdout=sys.stderr, check=True)
+    execute([cmake, "--build", directory, "--config", "Release", "--target", target,
+             "--parallel", str(jobs)], env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
     elapsed = time.perf_counter() - start
     cached = all(previous.get(name) == path.stat().st_mtime_ns for name, path in binaries.items())
     artifacts = {}

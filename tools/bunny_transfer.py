@@ -89,7 +89,7 @@ def _measurements(report, anchor, version):
     deep = sum(c["batches"] for c in costs if c["depth"] > 1)
     batches = sum(c["batches"] for c in costs)
     if version == FORMAT:
-        base = report["plans"]["v2"]
+        base = report["plans"][anchor["profile"]]
         bus_memory, copy, mapped = _transfer_rates(base, devices)
         # Older reports counted drafts without a depth histogram. With
         # only one- and two-token batches, each extra draft is a deep batch.
@@ -112,7 +112,8 @@ def _measurements(report, anchor, version):
 
 
 def _anchor(report):
-    return next((r for r in report["runs"] if r["case"] == 0 and r["profile"] == "v2"), None)
+    profile = report["baseline"]["profile"]
+    return next((r for r in report["runs"] if r["case"] == 0 and r["profile"] == profile), None)
 
 
 def _pressure(plan):
@@ -144,9 +145,16 @@ def _placement(base, plan):
 
 def _context(report, version=FORMAT):
     base = report["baseline"]["profile"]
-    if base != "v2" or report.get("policy", {}).keys() & {"tasks_per_load", "workflow_first_ms"}:
+    if report.get("policy", {}).keys() & {"tasks_per_load", "workflow_first_ms"}:
         return None
     scope, plan = report["scope"], report["plans"][base]
+    if base != "v2":
+        # Only v4 describes both the starting depth and pressure. A saved
+        # personal winner can already encode a previous experiment's result.
+        start = plan.get("bunny_recipe")
+        if (version != FORMAT or not base.startswith("v2:") or report["baseline"].get("revision")
+                or not start or start.keys() - {"codec", "window", "cache", "lookup", "mtp", "cpu_experts"}):
+            return None
     family = FAMILIES.get(plan.get("model_id"))
     if scope.get("format") != "bunny-service-v2" or not family:
         return None
@@ -174,18 +182,23 @@ def _action(base, plan):
         return {}
     if any(plan.get(k) != base.get(k) for k in ("matmul", "model_id", "parallel")):
         return {}
-    # Compare directions relative to the owner's default. E.g. lookup=7 can
-    # increase lookup depth, decrease it, or simply preserve the default.
+    # An explicit starting layout must be carried through. A missing action
+    # restores a native default, not necessarily the same execution.
+    start, end = base.get("bunny_recipe", {}), plan.get("bunny_recipe", {})
+    if start.keys() - end.keys() or ("codec" in start and start["codec"] != end["codec"]):
+        return {}
     change = {}
-    for key, value in plan.get("bunny_recipe", {}).items():
+    for key, value in end.items():
+        if start.get(key) == value:
+            continue
         if key in ("window", "slice", "lookup", "split"):
             if key == "split" and base["stages"][0]["gpu"] != 0:
                 return {}  # Reordering devices is not a shift of the cut.
-            start = (base["stages"][0]["end"] if key == "split" else
-                     base["lookup_max" if key == "lookup" else "prefill_" + key])
-            if value != start:
+            previous = (base["stages"][0]["end"] if key == "split" else
+                        base["lookup_max" if key == "lookup" else "prefill_" + key])
+            if value != previous:
                 lower, higher = AXES[key]
-                change[key] = lower if value < start else higher
+                change[key] = lower if value < previous else higher
         elif key in AXES and value in AXES[key]:
             change[key] = value
         else:
@@ -269,7 +282,7 @@ def summarize(reports, *, version=FORMAT):
         for name, pair in report["decision"]["screening"].items():
             if not pair["matched"] or pair.get("failures") or pair.get("inactive_mtp_cost"):
                 continue
-            base, plan = report["plans"]["v2"], report["plans"][name]
+            base, plan = report["plans"][anchor["profile"]], report["plans"][name]
             action = _action(base, plan)
             if action:
                 placement = _placement(base, plan) if version == FORMAT else {}
@@ -368,7 +381,7 @@ def hints(report, knowledge):
     if not knowledge or not (context := _context(report, knowledge["format"])):
         return {}
     scores = {}
-    base = report["plans"]["v2"]
+    base = report["plans"][report["baseline"]["profile"]]
     for name, plan in report["plans"].items():
         action = _action(base, plan)
         if not action:

@@ -6,14 +6,37 @@ namespace ae::cuda::detail {
 // The low term is stored 2^11 times larger to preserve small residuals.
 // Pair mode uses the same four bytes per coefficient as retained FP32.
 constexpr float residual_gain=2048.f;
-template<bool pair,class T>
-__global__ void half_planes(const T* src,__half* out,int count) {
+// A warp owns a complete K block. Unrolled 32-value planes reuse scale
+// and code bytes in registers, writing each output plane contiguously.
+template<class T>
+constexpr int planes_per_lane=width<T> == 256 ? 8 : 1;
+
+template<bool pair,class T,class Out>
+__global__ void expand_planes(const T* __restrict__ src,Out* __restrict__ out,int count) {
     const int i=blockIdx.x*blockDim.x+threadIdx.x;
-    if (i>=count) return;
-    const float v=value(src,i);
-    const __half h=__float2half_rn(v);
-    out[i]=h;
-    if constexpr (pair) out[i+count]=__float2half_rn((v-__half2float(h))*residual_gain);
+    constexpr int planes=planes_per_lane<T>;
+    if (i>=count/planes) return;
+    #pragma unroll
+    for (int p=0;p<planes;++p) {
+        int j=i;
+        float v;
+        if constexpr (planes==8) {
+            j=i/32*256+p*32+i%32;
+            v=plane_value(src[i/32],p,i%32);
+        } else v=value(src,i);
+        if constexpr (std::is_same_v<Out,float>) out[j]=v;
+        else {
+            const auto h=__float2half_rn(v);
+            out[j]=h;
+            if constexpr (pair) out[j+count]=__float2half_rn((v-__half2float(h))*residual_gain);
+        }
+    }
+}
+
+template<bool pair,class T,class Out>
+inline void expand(const T* src,Out* out,int count,cudaStream_t s) {
+    constexpr int step=256*planes_per_lane<T>;
+    expand_planes<pair><<<(count+step-1)/step,256,0,s>>>(src,out,count);
 }
 
 __global__ void half4(const float4* src,__half2* out,int count) {
@@ -31,8 +54,8 @@ inline void split_half(Encoding enc,const void* raw,__half* out,int count,bool p
     }
     dispatch(enc,[=](auto tag) {
         auto p=static_cast<decltype(tag)>(raw);
-        if (pair) half_planes<true><<<(count+255)/256,256,0,s>>>(p,out,count);
-        else half_planes<false><<<(count+255)/256,256,0,s>>>(p,out,count);
+        if (pair) expand<true>(p,out,count,s);
+        else expand<false>(p,out,count,s);
     });
 }
 

@@ -92,6 +92,7 @@ struct Request {
     std::vector<unsigned> prefill_cuts; // Optional exclusive layer ends in helper order.
     bool park_refills=false; // Let a lone cached suffix yield between layer groups.
     bool flash_ahead=false; // Preview the next verified batch on the idle front stage.
+    bool auto_codec=false; // Boost may select a layout when no codec was specified.
     std::vector<unsigned> stage_cuts; // Exclusive Qwen4 layer ends in GPU grant order, excluding the last stage.
 };
 
@@ -196,6 +197,7 @@ struct Completion {
 
 using ::ae::StageInfo;
 struct Plan {
+    bool mixed=false;
     int resident;
     bool graph;
     uint64_t device_bytes, workspace, host_weights, pinned, expert_h2d, ple_h2d;
@@ -211,7 +213,7 @@ struct Plan {
     unsigned cpu_gate_slots=0, cpu_gate_workers=0; // Host budget. Only single-row offload reserves bank slots.
     unsigned cpu_upload_workers=0; // Dedicated packing workers, excluded from cpu_gate_workers.
     unsigned expert_down_slots=0; // Only the Down projection, excluded from decode_extra_slots.
-    uint64_t prefill_buffer_bytes=0, pinned_peak=0;
+    uint64_t prefill_buffer_bytes=0, pinned_peak=0, peak_host_bytes=0;
     bool batch_decode, prefix_cache, sgemm=false;
     unsigned kv_layers=0, kv_half_layers=0, kv_i8_layers=0;
     bool kv_prefix8=false, kv_prefix16=false;

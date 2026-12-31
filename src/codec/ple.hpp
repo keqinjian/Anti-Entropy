@@ -19,6 +19,7 @@ class PleTable {
     BinaryFile file_;
     std::shared_ptr<ReadView> view_;
     const Tensor& table_;
+    size_t stride_;
     size_t window_=0;
 #ifdef _WIN32
     unsigned readers_=1,hint_steps_=0;
@@ -28,12 +29,16 @@ class PleTable {
     std::vector<Row> pending_;
     codec::SparseRows<sizeof(Packed)> slots_;
 public:
+    // File rows can be narrower than the canonical Q8 rows in RAM and on the wire.
+    static size_t source_stride(const Tensor&);
+    static constexpr size_t row_bytes=decltype(slots_)::stride;
+    static constexpr size_t base_rows=4096;
     struct Stats {
         uint64_t rows{}, hits{}, page_spans{};
         double read_ms{};
     };
     Stats stats;
-    explicit PleTable(const Model&, size_t slots=4096, size_t mapping=0, unsigned readers=1);
+    explicit PleTable(const Model&, size_t slots=base_rows, size_t mapping=0, unsigned readers=1);
     // Schedulers may read independently. Share only the immutable mapping.
     PleTable(const Model&, const PleTable& source);
     ~PleTable();

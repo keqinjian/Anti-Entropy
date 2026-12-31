@@ -21,6 +21,7 @@ CODECS = ("baseline", "residency", "representation", "joint", "phase", "phase-fu
 QWEN = "qwen4-35b-a3b"
 PERFORMANCE = "staged"
 MIXED = (PERFORMANCE, "guarded")
+BOOST_LAYOUTS = ("mapped", "elastic", "adaptive", "phase")
 FLASH_IQ = "flash-iq"
 BOOST_MODES = (*MIXED, FLASH_IQ)
 FLASH = "qwen3.8-flash-next-q8g"
@@ -79,7 +80,7 @@ def executable():
 
 def environment(**keys):
     env = os.environ.copy()
-    for name in ("AE_API_KEY", "AE_CONTROL_KEY", "AE_CLIENT_KEYS"):
+    for name in ("AE_API_KEY", "AE_CONTROL_KEY", "AE_CLIENT_KEYS", "AE_BUNNY_OPS"):
         env.pop(name, None)
     return dict(env, CUDA_DEVICE_ORDER="PCI_BUS_ID", **keys)
 
@@ -166,6 +167,10 @@ def run(command, timeout=30, **keys):
 
 def explain(error):
     text = str(error)
+    if "mapped IQ experts require" in text:
+        return Error("draft_mismatch", "IQ3 直取专家需要原文查找和 MTP 均不超过两步。建议关闭原文查找，MTP 选自动。")
+    if "UD-IQ3_XXS needs one GPU" in text:
+        return Error("unsupported_layout", "IQ3_XXS 请选择单卡、单路和默认驻留或 GPU 直取专家，关闭 CPU 协助、辅助预填与批量验证。")
     if error.code == "context_length_exceeded":
         counts = re.search(r"window of (\d+) tokens \(input (\d+) \+ requested output (\d+)\)", text)
         detail = f"输入 {counts[2]} 加输出上限 {counts[3]} 超过 {counts[1]} token。" if counts else "上下文容量不足。"
@@ -187,7 +192,7 @@ def explain(error):
     if "Flash boost requires a resident packed IQ plan" in text:
         return Error("unsupported_matmul", "Flash Boost 需要常驻 IQ 专家布局和至少 512 行预填窗口。请切回日用重新预览。")
     if "Flash boost requires SGEMM" in text or "boost requires cuBLAS" in text:
-        return Error("unsupported_matmul", "请使用支持 cuBLAS 的引擎，并选择 SM 80 及以上显卡，或切回日用。")
+        return Error("unsupported_matmul", "Boost 需要 cuBLAS。Qwen4 支持 SM 70 及以上显卡，Flash Next 需要至少一张 SM 80 及以上显卡。也可切回日用。")
     if "non-strict --matmul" in text:
         return Error("unsupported_matmul", "当前引擎或模型不支持所选计算档。请切回日用并重新预览。")
     if "Qwen4 compressed KV requires" in text:
@@ -267,8 +272,13 @@ def _default_gpu(devices, reserve):
             candidates.append((budget, card))
     if not candidates:
         return []
-    # Prefer newer architectures within the same usable GiB class.
-    budget, card = max(candidates, key=lambda c: ((c[0] + 512) // 1024, c[1].get("sm", 0), c[0]))
+    # Prefer devices covered by the CUDA preview, then capacity and architecture.
+    def priority(candidate):
+        mib, device = candidate
+        sm = device.get("sm") or 0
+        return sm >= 70, (mib + 512) // 1024, sm, mib
+
+    budget, card = max(candidates, key=priority)
     return [dict(gpu=card["gpu"], vram_mib=budget)]
 
 
@@ -346,19 +356,19 @@ def normalize(raw, *, portable=False):
         if "stage_cuts" in opts:
             if portable:
                 raise Error("stage_cuts", "固定分层与本机显卡顺序绑定，请移除偏好中的切点并在本机重新预览。")
-            if helper or wide or verify or math != "strict":
-                raise Error("stage_cuts", "固定分层使用日用档，不能搭配辅助预填、单卡宽窗或联合验证。")
             if not valid_cuts(stage_cuts, 1):
                 raise Error("stage_cuts", "固定分层需要 1–3 个严格递增的整数切点，范围为 2–39。")
+            if helper or wide or verify or (math != "strict" and len(stage_cuts) != 1):
+                raise Error("stage_cuts", "固定分层仅双卡支持 Boost，不能搭配辅助预填、单卡宽窗或联合验证。")
             grants = cfg.get("gpus")
             if grants is not None and (not isinstance(grants, list) or len(grants) != len(stage_cuts) + 1):
                 raise Error("stage_cuts", "固定分层需要 2–4 张显卡，切点数应比显卡数少一。请核对显卡顺序。")
         if math not in ("strict", *MIXED) or (helper and math != "strict" and (window != 4096 or math != PERFORMANCE)):
-            raise Error("invalid_matmul", "高性能档适用于单卡 Qwen4 或 4,096 行的辅助预填。")
+            raise Error("invalid_matmul", "Boost 适用于单卡、双卡单路 Qwen4 或 4,096 行的辅助预填。")
         if cpu and cfg["codec_policy"] == "elastic" and (math != "strict" or wide or helper or verify or mtp != "0" or lookup != 0):
             raise Error("cpu_experts", "双路动态缓存需使用日用档，关闭 MTP、原文查找、大窗口、辅助预填和联合验证。")
-        if cpu and (math != "strict" or wide or helper or verify or mtp not in ("0", "1", "2") or lookup != 0):
-            raise Error("cpu_experts", "CPU 协助需用日用直取，关闭大窗口、辅助预填、联合验证和原文查找。MTP 可关闭或单路固定 1–2 步。")
+        if cpu and (wide or helper or verify or mtp not in ("0", "1", "2", "auto") or lookup != 0):
+            raise Error("cpu_experts", "CPU 协助需关闭大窗口、辅助预填、联合验证和原文查找。单路 MTP 可选自动、1 或 2 步。")
         custom = math != "strict" or wide or helper or verify or stage_cuts is not None or mtp != "engine" or lookup is not None
         opts = dict(model_id=model, mtp=mtp, lookup=lookup) if custom else {}
         if stage_cuts:
@@ -429,8 +439,37 @@ def expert_pair(config):
             and bool(config["inference"].get("cpu_experts")))
 
 
+def qwen_initial_layout(config):
+    """Translate single-lane layouts exactly representable by Bunny's recipe axes."""
+    opts, codec = config.get("inference", {}), config.get("codec_policy")
+    cards = len(config.get("gpus", ()))
+    if (opts.get("model_id") != QWEN or codec not in BOOST_LAYOUTS or config.get("goal") != "balanced"
+            or config.get("parallel") != 1 or cards not in (1, 2)
+            or (cards == 2 and (codec == "elastic" or opts.get("wide_cache")))
+            or (opts.get("cpu_experts") and codec != "mapped")
+            or opts.keys() - {"model_id", "matmul", "wide_cache", "cpu_experts", "mtp", "lookup"}):
+        return None
+    mtp, lookup = opts.get("mtp", "engine"), opts.get("lookup")
+    if mtp not in ("engine", "auto", "0", "1", "2") or lookup not in (None, 0, 7, 15):
+        return None
+    recipe = dict(codec=codec)
+    if matmul(config) in MIXED or opts.get("wide_cache"):
+        recipe["cache"] = "auto"
+    if opts.get("wide_cache"):
+        recipe["window"] = 4096
+    if opts.get("cpu_experts"):
+        recipe["cpu_experts"] = opts["cpu_experts"]
+    if mtp != "engine":
+        recipe["mtp"] = mtp
+    if lookup is not None:
+        recipe["lookup"] = lookup
+    return recipe
+
+
 def bunny_layout(config):
     """Both Flash Boost and ahead require phase for the entire trial."""
+    if qwen_initial_layout(config):
+        return True
     required = "phase" if matmul(config) == FLASH_IQ or config.get("inference", {}).get("ahead") else "baseline"
     return config.get("codec_policy", "baseline") == required
 
@@ -438,15 +477,15 @@ def bunny_layout(config):
 def bunny_owner_options(config):
     """Return options owned by the operator, or None for a conflicting manual plan."""
     opts = config["inference"]
-    if not opts:
+    if not opts or qwen_initial_layout(config):
         return []
-    if (opts.get("model_id") == QWEN and len(config["gpus"]) == 1
+    if (opts.get("model_id") == QWEN and len(config["gpus"]) in (1, 2)
             and opts.keys() <= {"model_id", "matmul", "mtp", "lookup", "wide_cache"}
             and opts["mtp"] == "engine" and opts["lookup"] is None):
         if opts.get("wide_cache"):
             # Native recipes always start from the balanced goal.
-            return [] if config["goal"] == "balanced" and config["parallel"] == 1 else None
-        if matmul(config) in MIXED:
+            return [] if len(config["gpus"]) == 1 and config["goal"] == "balanced" and config["parallel"] == 1 else None
+        if matmul(config) in MIXED and config["parallel"] == 1:
             return []
     if (opts.get("model_id") == FLASH and opts["draft_dir"] and opts.get("turn_cache")
             and len(config["gpus"]) == 2 and not opts.get("duet")):
@@ -458,7 +497,18 @@ def bunny_owner_options(config):
     return None
 
 
-def bunny_handoff(config, *, supports_ahead=False):
+def qwen_tuning_base(config, plan=None, *, keep_cache=True):
+    """Keep the operator's precision and grants. Bunny owns layout, draft and CPU work."""
+    opts = config["inference"]
+    keep = {k: opts[k] for k in ("matmul", "wide_cache") if k in opts}
+    if not keep_cache or (plan and plan.get("projection_cache_bytes") == 0):
+        keep.pop("wide_cache", None)
+    if keep:
+        keep["model_id"] = QWEN
+    return normalize(dict(config, inference=keep, codec_policy="baseline", goal="balanced"))
+
+
+def bunny_handoff(config, *, supports_ahead=False, plan=None):
     """Offer a separate calibration setup without changing the saved deployment."""
     opts = config["inference"]
     if opts.get("model_id") == FLASH and opts.get("draft_dir") and config["codec_policy"] in ("baseline", "phase"):
@@ -467,14 +517,15 @@ def bunny_handoff(config, *, supports_ahead=False):
         else:
             keep = {k: v for k, v in opts.items() if k not in ("rt_chain", "ahead")}
             mode = "phase" if matmul(config) == FLASH_IQ else "baseline"
-    elif opts.get("wide_cache") and not opts.get("batch_verify") and len(config["gpus"]) == 1:
-        keep = {k: v for k, v in opts.items() if k != "wide_cache"}
-        mode = "baseline"
+        target = normalize(dict(config, inference=keep, codec_policy=mode, goal="balanced"))
+    elif (opts.get("model_id", (plan or {}).get("model_id", QWEN)) == QWEN
+          and config["parallel"] == 1 and len(config["gpus"]) <= 2
+          and not opts.get("prefill_helper") and (opts or config["codec_policy"] in BOOST_LAYOUTS)):
+        target = qwen_tuning_base(config, plan)
     else:
         return None
-    target = normalize(dict(config, inference=keep, codec_policy=mode, goal="balanced"))
     if target != config and bunny_owner_options(target) is not None:
-        return dict(inference=target["inference"], codec_policy=mode, goal=target["goal"])
+        return dict(inference=target["inference"], codec_policy=target["codec_policy"], goal=target["goal"])
 
 
 def reset_matmul(config, notes):
@@ -524,9 +575,8 @@ def check_limits(raw, host=None):
     if raw["codec_policy"] not in CODECS:
         raise Error("invalid_codec", "请选择已登记的压缩与驻留策略。")
     if matmul(raw) in MIXED:
-        expected = "phase" if raw["inference"].get("prefill_helper") else "baseline"
-        if raw["codec_policy"] != expected:
-            raise Error("invalid_matmul", "高性能档单卡需默认分配，多卡需开启分阶段辅助预填。")
+        if not qwen_boost_layout(raw):
+            raise Error("invalid_matmul", "Boost 的低显存或双卡分层方案需单路。辅助预填需分阶段布局。")
     if raw["inference"].get("model_id") in (BONSAI27, FLASH) and raw["parallel"] != 1:
         raise Error("invalid_draft", "Bonsai 草稿和 Flash 推理选项仅支持单路。")
     for field in LIMITS:
@@ -555,8 +605,9 @@ def check_limits(raw, host=None):
     if raw["max_tokens"] >= raw["context"] or raw["pinned_mib"] > raw["ram_mib"]:
         raise Error("invalid_budget", "输出上限需小于上下文，锁页内存需计入 RAM。")
     if raw["inference"].get("wide_cache") and (
-            raw["goal"] not in ("balanced", "decode") or raw["codec_policy"] != "baseline" or raw["context"] < 4096):
-        raise Error("invalid_wide_cache", "单卡宽窗可选均衡或连续生成，需要基线布局和至少 4,096 个上下文位置。")
+            raw["goal"] not in ("balanced", "decode") or raw["codec_policy"] not in ("baseline", "phase")
+            or raw["context"] < 4096 or (raw["codec_policy"] == "phase" and raw["parallel"] != 1)):
+        raise Error("invalid_wide_cache", "单卡宽窗需均衡或连续生成、至少 4,096 个上下文位置，支持默认布局或单路分阶段驻留。")
     pool, context, lanes = raw["kv_pool_tokens"], raw["context"], raw["parallel"]
     capacity = ((context + 63) // 64) * 64 * lanes
     if pool and (lanes < 2 or context <= 2048 or pool % 64 or not context <= pool <= capacity):
@@ -580,6 +631,31 @@ def helpers(plan):
 def helper_sms(config, devices):
     by_gpu = {d["gpu"]: d.get("sm", 0) for d in devices}
     return [by_gpu.get(g["gpu"], 0) for g in config["gpus"]]
+
+
+def qwen_boost_layout(config):
+    opts = config.get("inference", {})
+    mode = config.get("codec_policy", "baseline")
+    if opts.get("prefill_helper"):
+        return mode == "phase" and opts.get("window") == 4096
+    if opts.get("replica_lanes"):
+        return False
+    if mode == "baseline":
+        return True
+    return config["parallel"] == 1 and mode in BOOST_LAYOUTS
+
+
+def qwen_boost_mode(config, devices):
+    """Choose a candidate on known devices. The native preview confirms feasibility."""
+    if config.get("inference", {}).get("model_id", QWEN) != QWEN or not qwen_boost_layout(config):
+        return None
+    sms = helper_sms(config, devices)
+    if config.get("inference", {}).get("prefill_helper"):
+        if len(sms) >= 2 and sms[0] >= 80 and all(s == sms[0] or (sms[0], s) == (89, 70) for s in sms[1:]):
+            return PERFORMANCE
+        return None
+    if (len(sms) == 1 or (len(sms) == 2 and config["parallel"] == 1)) and min(sms) >= 70:
+        return "guarded" if 70 in sms or max(sms) >= 80 else PERFORMANCE
 
 
 def needs_phase(config, devices):
@@ -641,7 +717,8 @@ def check_replicas(config, plan):
                         pinned_limit_bytes=share(config["pinned_mib"] << 20, i))
         if (any(p.get(k) != v for k, v in required.items()) or ram > config["ram_mib"] << 20
                 or not 0 <= p.get("pinned_bytes", -1) <= p.get("peak_pinned_bytes", -1) <= p["pinned_limit_bytes"]
-                or p["peak_pinned_bytes"] + p.get("ple_mapping_bytes", 0) + (256 << 20) > p["ram_limit_bytes"]
+                or max(p.get("peak_host_bytes", 0), p["peak_pinned_bytes"] + p.get("ple_mapping_bytes", 0)
+                       + (256 << 20)) > p["ram_limit_bytes"]
                 or any(p.get(k) for k in ("mapped_embedding_bytes", "mapped_expert_bytes", "ssd_backing_bytes",
                                           "expert_cache_slots", "decode_extra_slots"))):
             raise Error("replicas", f"副本 {'ABC'[i]} 的并发、窗口、驻留或主机配额与预算不符。")
@@ -739,7 +816,9 @@ def check_inference(config, plan, devices=()):
     if plan.get("replicas"):
         raise Error("replicas", "当前配置未选择多副本。请重新预览。")
     assist = opts
-    if not opts and plan.get("bunny", {}).get("format") == "bunny-service-v2":
+    if (plan.get("bunny", {}).get("format") == "bunny-service-v2"
+            and (not opts or (opts.get("model_id") == QWEN and bunny_layout(config)
+                              and bunny_owner_options(config) is not None))):
         assist = plan.get("bunny_recipe", {})
     cpu = assist.get("cpu_experts", 0)
     if plan.get("cpu_gate_slots", 0) != cpu:
@@ -765,9 +844,11 @@ def check_inference(config, plan, devices=()):
     elif cpu:
         depth = plan.get("mtp_max", 0)
         single = plan.get("parallel") == 1 and plan.get("model_id") == QWEN and plan.get("codec_policy") == "mapped"
-        if (str(depth) != str(assist.get("mtp", "0")) or plan.get("adaptive_mtp") or plan.get("lookup_max")
+        expected = str(assist.get("mtp", "0"))
+        auto = expected == "auto"
+        if (str(depth) != ("2" if auto else expected) or bool(plan.get("adaptive_mtp")) != auto or plan.get("lookup_max")
                 or plan.get("batch_verify") or (depth and (not single or depth not in (1, 2)))):
-            raise Error("cpu_experts", "CPU 协助仅支持单路固定 1–2 步 MTP 或关闭草稿。请核对计划并关闭原文查找。")
+            raise Error("cpu_experts", "CPU 协助时，单路 MTP 可选自动、1 或 2 步。请核对计划并关闭原文查找。")
         # MTP verification stays on the GPU, releasing the decode coordinator for prefill.
         workers = config["cores"] - (1 if depth else 2)
         if (plan.get("cpu_gate_workers") != workers or plan.get("parallel") != config["parallel"]
@@ -838,7 +919,8 @@ def check_inference(config, plan, devices=()):
     if mtp == "engine" and lookup is None:
         return
     actual = "auto" if plan["adaptive_mtp"] else str(plan["mtp_max"])
-    if (mtp != "engine" and mtp != actual) or (lookup is not None and lookup != plan["lookup_max"]):
+    if ((mtp != "engine" and mtp != actual) or (mtp == "auto" and plan.get("mtp_max") != 2)
+            or (lookup is not None and lookup != plan["lookup_max"])):
         raise Error("draft_mismatch", "引擎计划与手动指定的草稿参数不符，请核对权重及预算。")
 
 
@@ -883,10 +965,14 @@ def configuration(source, host, devices, *, require_weights=True):
         raise Error("cpu_experts", "双路动态缓存需选一张显卡并指定 CPU 协助预算，或切回默认分配。")
     if opts.get("cpu_experts") and len(raw["gpus"]) > 1 and (len(raw["gpus"]) != 2 or raw["parallel"] != 1):
         raise Error("cpu_experts", "CPU 协助支持单卡或双卡单路 Qwen4。请调整配置或关闭协助。")
-    if matmul(raw) in MIXED and len(raw["gpus"]) != 1 and not opts.get("prefill_helper"):
-        raise Error("invalid_matmul", "多卡高性能档需先开启 4,096 行的辅助预填。")
-    if matmul(raw) == "guarded" and helper_sms(raw, devices) != [89]:
-        raise Error("invalid_matmul", "请在单张 SM 89 显卡上试用 guarded，或切回日用重新预览。")
+    if matmul(raw) in MIXED and not opts.get("prefill_helper"):
+        supported = qwen_boost_mode(raw, devices)
+        # Old probes omitted SM. Honour an explicit single-card staged preset
+        # on that interface, but never infer a Boost recommendation from it.
+        legacy = (matmul(raw) == PERFORMANCE and raw["codec_policy"] == "baseline"
+                  and helper_sms(raw, devices) == [0])
+        if (not supported and not legacy) or (matmul(raw) == "guarded" and supported != "guarded"):
+            raise Error("invalid_matmul", "Boost 需单卡或双卡单路，显卡均为 SM 70 及以上。guarded 需至少一张 SM 70 或 SM 80 及以上显卡。")
     if opts.get("wide_cache") and len(raw["gpus"]) != 1:
         raise Error("invalid_wide_cache", "单卡宽窗仅支持一张显卡。请重新选卡或关闭此预设。")
     if opts.get("batch_verify") and len(raw["gpus"]) != 1:
@@ -984,8 +1070,6 @@ def serve_args(ae, config, profile=None, model_id=None, *, supports_kv=True):
             args.append("--sgemm")
         if opts.get("wide_cache"):
             args.extend(["--window", "4096", "--projection-cache-mib", "auto"])
-        elif matmul(config) == "guarded":
-            args.extend(["--projection-cache-mib", "auto"])
         elif opts.get("prefill_helper"):
             args.extend(["--prefill-helper", "--projection-cache-mib", "auto"])
             if mode == "phase":
@@ -995,6 +1079,8 @@ def serve_args(ae, config, profile=None, model_id=None, *, supports_kv=True):
                     args.extend(["--" + field, str(opts[field])])
             for cut in opts.get("cuts", ()):
                 args.extend(["--prefill-cut", str(cut)])
+        elif matmul(config) in MIXED:
+            args.extend(["--projection-cache-mib", "auto"])
         if opts.get("cpu_experts"):
             args.extend(["--cpu-experts", str(opts["cpu_experts"])])
         if opts["mtp"] != "engine":
@@ -1009,7 +1095,7 @@ def serve_args(ae, config, profile=None, model_id=None, *, supports_kv=True):
         args.extend(["--codec-policy", mode])
         if mode == "mapped" and config["parallel"] == 2 and config["kv_pool_tokens"]:
             args.append("--no-batch-decode")
-        if model_id == QWEN and not expert_pair(config) and not opts.get("prefill_helper") and mode in (
+        if model_id == QWEN and not expert_pair(config) and "--projection-cache-mib" not in args and mode in (
                 "representation", "joint", "phase", "elastic", "mapped", "adaptive"):
             args.extend(["--projection-cache-mib", "128"])
     args.extend(["--goal", config["goal"]])
@@ -1023,27 +1109,65 @@ def preview(command):
     raise Error("missing_plan", "ae 未返回容量计划，请检查版本及权重。")
 
 
-def preview_command(command):
-    """Copy a local PowerShell preview, preserving CUDA numbering and no keys."""
+def _powershell(command, environment, runtime_dirs=()):
+    """A local invocation with a temporary device selection and runtime search path."""
     def literal(text):
         # PowerShell treats curly single quotes as string delimiters too.
         return "'" + re.sub("['‘’‚‛]", r"\g<0>\g<0>", text) + "'"
 
     args = " ".join(w if re.fullmatch("[a-zA-Z0-9_-]+", w) else literal(w) for w in map(str, command))
-    cuda = {"CUDA_DEVICE_ORDER": "PCI_BUS_ID"}
-    if "CUDA_VISIBLE_DEVICES" in os.environ:
-        cuda["CUDA_VISIBLE_DEVICES"] = os.environ["CUDA_VISIBLE_DEVICES"]
-    names = ", ".join("$env:" + name for name in cuda)
-    values = ", ".join(map(literal, cuda.values()))
+    updates = {name: literal(value) for name, value in environment.items()}
+    if runtime_dirs:
+        prefix = literal(";".join(runtime_dirs) + ";")
+        updates["PATH"] = f"({prefix} + $env:PATH)"
+    names = ", ".join("$env:" + name for name in updates)
+    values = ", ".join(updates.values())
     return f"""& {{
     $before = {names}
     try {{
         {names} = {values}
-        & {args} --plan
+        & {args}
     }} finally {{
         {names} = $before
     }}
 }}"""
+
+
+def preview_command(command):
+    """Copy a local PowerShell preview, preserving CUDA numbering and no keys."""
+    cuda = {"CUDA_DEVICE_ORDER": "PCI_BUS_ID"}
+    if "CUDA_VISIBLE_DEVICES" in os.environ:
+        cuda["CUDA_VISIBLE_DEVICES"] = os.environ["CUDA_VISIBLE_DEVICES"]
+    return _powershell([*command, "--plan"], cuda)
+
+
+def deep_trial(config, active):
+    """Replay the actual deployment. A local build cannot load the stock
+    executable's approved state, so give it the same recipe as a trial."""
+    profile = (active["profile"] if active.get("trial") and bunny_layout(config)
+               and bunny_owner_options(config) is not None else None)
+    args = serve_args(None, config, profile, QWEN)[1:]
+    if profile:
+        args[args.index("--bunny-state")] = "--bunny-trial"
+    elif config["parallel"] == 1 and not config["kv_pool_tokens"] and "--batch-verify" not in args:
+        # The single-lane CLI accepts the same limits except the service
+        # port and shared KV pool. Preserve even the operator's token cap.
+        args[0] = "run"
+        for flag in ("--port", "--kv-pool-tokens"):
+            i = args.index(flag)
+            del args[i:i+2]
+        args += ["--prompt", "用一句话概括异构多卡推理中的数据搬运成本。"]
+    return args
+
+
+def deep_command(deep):
+    """Verify a separately compiled candidate with the same GPU numbering and operator table."""
+    env = deep.get("environment", {})
+    cuda = {"CUDA_DEVICE_ORDER": env.get("CUDA_DEVICE_ORDER", "PCI_BUS_ID")}
+    for key in ("CUDA_VISIBLE_DEVICES", "AE_Q8_MATRIX", "AE_BUNNY_OPS"):
+        if key in env:
+            cuda[key] = env[key]
+    return _powershell(deep["command"], cuda, deep.get("runtime_dirs"))
 
 
 def stop_process(child):
@@ -1142,7 +1266,7 @@ def chat_chunks(reply):
 
 
 class Service:
-    def __init__(self, config, command, api_key=None):
+    def __init__(self, config, command, api_key=None, *, ops=None):
         if api_key and not re.fullmatch(r"[!-~]+", api_key):
             raise Error("invalid_key", "AE_API_KEY 需要使用可打印的 ASCII 字符，不能包含空格或换行。")
         self.ae, self.config = command[0], config
@@ -1156,6 +1280,8 @@ class Service:
         self.api_key = api_key or secrets.token_hex(32)
         self.control_key = secrets.token_hex(32)
         env = environment(AE_API_KEY=self.api_key, AE_CONTROL_KEY=self.control_key, AE_LOAD_PROGRESS="1")
+        if ops is not None:
+            env["AE_BUNNY_OPS"] = str(ops)
         check_cuda_command(command)
         self.load_trace = LoadTrace()
         self.child = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -1253,7 +1379,7 @@ class Service:
                 raise Error("missing_plan", "重新加载后未收到新的容量计划，请重新预览。")
             self.load_trace.serving_ms = self.load_trace.elapsed()
             self.incarnation = secrets.token_hex(12)
-        elif action == "unload":
+        elif action == "unload" or (action == "try-unload" and result.get("acquired")):
             self.incarnation = None
         return result
 

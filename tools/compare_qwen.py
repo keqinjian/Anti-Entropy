@@ -9,6 +9,7 @@ import time
 
 from compare_engines import elapsed, identity, llama, sha
 from compare_strata import decode_text, ids_hash, run_ae, single_request, strata_args
+from doctor import qwen4_receipt
 from local_service import check_benchmark_host, launch
 from throughput_service import sample
 
@@ -23,7 +24,7 @@ def ae_pair(a, env, variant, text, ids):
     options = ['--no-prefix-cache', '--seed', '1', '--cores', str(a.cores), '--window', str(a.window),
                '--sgemm', '--matmul', mode, '--projection-cache-mib', 'auto', '--mtp', str(depth),
                '--lookup', '0', '--ram-mib', str(a.ram_mib), '--vram-mib', str(a.vram_mib)]
-    cfg = argparse.Namespace(ae=a.ae, weights=a.data / 'weights', gpu=0, context=a.context, options=options)
+    cfg = argparse.Namespace(ae=a.ae, weights=a.weights, gpu=0, context=a.context, options=options)
     runs = []
     with launch(cfg, env=env, deadline=time.monotonic() + a.timeout) as server:
         plan = server.plan
@@ -114,7 +115,7 @@ def replay_ids(a, env, variant, shards, ids):
                    '--effort', 'off', '--seed', '1', '--projection-cache-mib', 'auto', '--lookup', '0',
                    '--matmul', variant.removesuffix('-mtp'), '--mtp', '2' if variant.endswith('-mtp') else '0',
                    '--max-tokens', str(a.max_tokens), '--trace-input', '--trace-output']
-        cmd = [a.ae, 'run', a.data/'weights', *options, '--tokens', ','.join(map(str, ids))]
+        cmd = [a.ae, 'run', a.weights, *options, '--tokens', ','.join(map(str, ids))]
         check_benchmark_host()
         proc = subprocess.run(cmd, env=env, timeout=a.timeout, capture_output=True)
         if proc.returncode:
@@ -157,9 +158,15 @@ def main():
             if not getattr(a, engine):
                 p.error(f'provide --{engine} or select an applicable --only subset')
             binaries[engine] = identity(getattr(a, engine), True)
-    shards = sorted((a.data / 'weights').glob('*.gguf'))
+    # A local Studio download contains the shards directly. Only Strata
+    # and raw token decoding require the separate conversion directory.
+    a.weights = a.data / 'weights'
+    if not a.weights.is_dir() and not (a.input_ids or 'strata' in binaries):
+        a.weights = a.data
+    shards = sorted(a.weights.glob('*.gguf'))
     if len(shards) != 2:
         p.error('expected two Qwen4 GGUF shards')
+    variant = qwen4_receipt(a.weights)
     if 'strata' in binaries:
         manifest = json.loads((a.data / 'pack/conversions.json').read_text(encoding='utf8'))
         if manifest['source_shards'] != [dict(name=f.name, size=f.stat().st_size) for f in shards]:
@@ -183,10 +190,10 @@ def main():
         text = a.prompt_file.read_bytes().decode('utf-8-sig')
         trace = argparse.Namespace(**{**vars(a), 'max_tokens': 1, 'mtp': False, 'matmul': 'strict',
                                       'projection_cache_mib': None})
-        ids, _, _ = run_ae(trace, env)
+        ids, _, _ = run_ae(trace, env, weights=a.weights)
     if len(ids) + a.max_tokens > a.context:
         p.error('context must hold the full prompt and output budget')
-    report = dict(format='ae.compare.qwen.v1', status='different-contract', binaries=binaries,
+    report = dict(variant, format='ae.compare.qwen.v1', status='different-contract', binaries=binaries,
                   device=host['devices'][0], weights=[identity(f) for f in shards],
                   input_ids_sha256=ids_hash(ids), prompt_tokens=len(ids), max_tokens=a.max_tokens,
                   cores=a.cores, context=a.context, window=a.window,

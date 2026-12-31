@@ -37,14 +37,24 @@ struct ExpertPolicy {
     int sm=0;
     bool integer_mma=false;
     bool compensated_tail=false;
+    int volta_min_rows=0;
 
     constexpr RoutedMath select(RoutedMath request,Encoding bank,int n) const {
         // Eight routes per row over 256 experts. At eight routes per expert
         // a short tail can amortize MMA. Spend a third digit in layers that
         // already allow two, leaving the sensitive prefix in FP32.
-        if (compensated_tail && integer_mma && bank==Encoding::Q6x4 &&
+        const bool native=integer_mma && bank==Encoding::Q6_K;
+        if ((native || (compensated_tail && integer_mma && bank==Encoding::Q6x4)) &&
             request==RoutedMath::i8x2 && n>=256 && n<1024) return RoutedMath::i8x3;
+        if ((bank==Encoding::IQ3_S || bank==Encoding::IQ3_XXS) && n<=4096 &&
+            ((integer_mma && n>=256) || (sm==70 && volta_min_rows && n>=1024)) &&
+            (request==RoutedMath::i8x2 || request==RoutedMath::i8x3))
+            return n<=1024 ? RoutedMath::i8x3 : request;
         if (n>4096 || n<512) return RoutedMath::fp32;
+        if (sm==70 && volta_min_rows && n>=volta_min_rows && (bank==Encoding::Q6_K || bank==Encoding::Q6x4) &&
+            (request==RoutedMath::i8x2 || request==RoutedMath::i8x3)) return request;
+        if (native && n>=1024 && (request==RoutedMath::i8x2 || request==RoutedMath::i8x3))
+            return request;
         // The single-digit fast profile also supports native Q6_K slots.
         if (bank==Encoding::Q6_K && sm>=70 && request==RoutedMath::i8 && n>=1024)
             return RoutedMath::f16;
@@ -99,11 +109,11 @@ struct TensorTile {
     bool direct;
 
     static constexpr TensorTile fit(Encoding enc,Layout layout,int k,int m,int n,
-                                    bool resident,std::size_t scratch) {
+                                    bool resident,std::size_t scratch,int limit=max_tokens) {
         const bool pair=layout==Layout::pair;
         const bool direct=resident || (!pair && enc==Encoding::F16);
         const int capacity=int(scratch/(pair?4:2)/k);
-        const int tokens=n<max_tokens ? n : max_tokens;
+        const int tokens=n<limit ? n : limit;
         const int free=(capacity-tokens)/128*128;
         return {tokens,direct || free>=m ? m : free,direct};
     }
@@ -118,10 +128,19 @@ struct MatrixPolicy {
     bool tune_q8=false;
     static MatrixPolicy resolve(MatrixProfile,int sm);
 
+    // Sizing is deterministic before the CUDA context exists. At load time
+    // Dense qualifies the actual cubin and may bypass the retained view.
+    constexpr bool q8_candidate() const { return compressed_q8 && sm>=80; }
+    constexpr bool paired_q8() const { return compressed_q8 && sm>=70 && sm<80; }
+
     constexpr Layout prepare(Encoding enc,int k,int m) const {
         if (enc==Encoding::F32) return Layout::original;
-        if (compressed_q8 && sm==89 && enc==Encoding::Q8x4 && k==2048 && (m==12288 || m==8192))
+        if (enc==Encoding::Q5_K && k==2048 && m==12288 && q8_candidate())
             return Layout::q8_digits;
+        if (enc==Encoding::Q8x4 && k==2048 && (m==12288 || m==8192)) {
+            if (q8_candidate()) return Layout::q8_digits;
+            if (paired_q8()) return Layout::pair;
+        }
         if (mode!=MatmulMode::strict && sm>=70 && m>256 && m%4==0 && k%32==0 && k<=8192)
             return mode==MatmulMode::fast ? Layout::half : Layout::pair;
         return sm>=80 && k%32==0 && m%32==0 && m>=512 ? Layout::columns : Layout::rows;
@@ -131,14 +150,22 @@ struct MatrixPolicy {
     constexpr std::size_t retained_bytes(Encoding enc,int k,int m) const {
         const auto layout=prepare(enc,k,m);
         const auto count=std::size_t(k)*m;
-        if (layout==Layout::q8_digits) return count+count/32*sizeof(float);
+        if (layout==Layout::q8_digits)
+            return count+count/32*sizeof(float)*(enc==Encoding::Q5_K ? 2 : 1);
         return count*(layout==Layout::half ? sizeof(std::uint16_t) : sizeof(float));
     }
 
     constexpr MatrixPath select(Encoding enc,int k,int m,int n,bool retained) const {
         if (n<32 || m<64) return {Layout::original,false};
         const auto stored=prepare(enc,k,m);
+        // The paired GEMM accepts an arbitrary number of real rows. The
+        // 64-row tile boundary belongs only to the integer kernels.
+        if (stored==Layout::pair && paired_q8())
+            return n>=1024 && n<=4096 ? MatrixPath{stored,retained} : MatrixPath{Layout::rows,false};
         if (stored==Layout::q8_digits) {
+            if (enc==Encoding::Q5_K)
+                return n>=256 && n<=4096 ? MatrixPath{stored,retained,Q8Kernel::block32}
+                                           : MatrixPath{Layout::columns,false};
             // Only an explicit operator probe may exercise kernels below 1024 rows.
             const bool whole=q8==Q8Kernel::baseline || q8==Q8Kernel::aligned;
             const int minimum=whole || q8==Q8Kernel::automatic ? 1024 : 32;

@@ -6,7 +6,7 @@ const nxGuide = (() => {
     const steps = ['模型文件','选择显卡','配置预算','确认启动','首次对话'];
     const samples = ['用一句话介绍你自己。', '用一个生活中的例子解释什么是熵。', '写一个 Python 函数，合并两个有序列表。'];
     const cookie = 'ae_nx_guide_v1';
-    let hidden = false, page = 0, report, selected, receipt;
+    let hidden = false, page = 0, report, selected, receipt, preferBoost = true;
     try { hidden = document.cookie.split('; ').includes(cookie + '=off'); } catch { /* local preview */ }
 
     function remember(off) {
@@ -76,9 +76,18 @@ const nxGuide = (() => {
             ${skip('跳过引导')}
         </div>`;
     }
+    // Only a new, checked weight gets the first-run preference. A saved deployment,
+    // a recommendation selected by the operator and manual settings keep their tier.
+    const checkedWeight = c => report?.path === c.weights && report.status === 'ok' ? report : null;
+    function fresh(s,c) {
+        return report?.path === c.weights && report.status === 'ok' && report.model_id === nxOpt.QWEN &&
+            c.weights !== s.config.weights && !report.demo && selected?.path !== c.weights &&
+            !nxOpt.custom(c) && c.codec_policy === 'baseline' && (c.gpus.length === 1 || (c.gpus.length === 2 && c.parallel === 1));
+    }
     function wizard(s,c) {
         const count = c.gpus.length, checked = report?.path === c.weights ? report : null;
         const valid = checked?.status === 'ok';
+        const iq3 = nxOpt.isIQ3XXS(s,c);
         const recommended = valid && report.model_id === nxOpt.QWEN && $('dp-recommend');
         const measurement = nxDeploy.hardwareFor(s,c);
         const firstMeasure = nxDeploy.needsMeasurement(s,c);
@@ -87,12 +96,19 @@ const nxGuide = (() => {
             s.capabilities.calibrate ? '可先测量本机，让推荐参考显卡的实际速度。选好方案后还能调整预算。' :
             '第一次使用建议先比较推荐方案。选择后可以修改预算再预览。';
         const chosen = selected?.key === nxDeploy.key(c) ? selected.name : '';
+        const first = page === 3 && fresh(s,c), readyPlan = page === 4 && nxDeploy.current(s);
+        const quick = readyPlan && nxTuning.firstQuick(s);
+        const tier = nxOpt.mixed(c) ? 'Boost · ' + c.inference.matmul : '严格计算';
+        const switchTier = readyPlan && s.plan.model_id === nxOpt.QWEN &&
+            (nxOpt.mixed(c) || !nxOpt.performanceIssue(c, s, nxOpt.QWEN));
         const titles = ['从哪里加载模型？','让哪些显卡参与？','为你的任务分配资源','最后核对一次'];
-        const hints = ['已有 GGUF 就选文件或整个分片目录。没有权重可以下载 Qwen4，建议预留 50 GiB 磁盘空间。',
-            '先选空闲显存充足的卡。多卡时可调整顺序，第一张为主卡。拖动滑块给桌面和其他程序留些余量。',
-            recommended ? budgetHint :
+        const hints = ['已有 GGUF 就选文件或整个分片目录。也可以直接下载 Qwen4 的两片权重。',
+            iq3 ? 'IQ3 实验档使用单卡。选一张空闲显存充足的卡，给桌面和其他程序留些余量。' :
+                '先选空闲显存充足的卡。多卡时可调整顺序，第一张为主卡。拖动滑块给桌面和其他程序留些余量。',
+            iq3 ? 'IQ3 使用单路与默认驻留策略，支持 Boost 和 MTP。选择推荐方案或直接预览显存预算。' : recommended ? budgetHint :
                 '先用日常 8K 跑通一条对话。处理长文可增大上下文，多人使用可增加并发，两者都会增加内存开销。',
-            '计划显存是引擎预计使用的容量。确认后才会装载权重，装载完成即可发送消息。'];
+            quick ? '推荐先用两轮本机任务比较首问和追问速度，再由你选择是否应用。也可以直接启动。' :
+                '计划显存是引擎预计使用的容量。确认后才会装载权重，装载完成即可发送消息。'];
         const stats = [valid && report.model_id ? nxOpt.name(report.model_id) : fmt.base(c.weights) || '待选择', count ? count + ' 张 · ' + total(c) : '未选择',
             chosen || fmt.tokens(c.context) + ' · ' + c.parallel + ' 路', nxDeploy.current(s) ? fmt.mem(s.plan.vram_bytes) : '待核算', '本机服务'];
         const previous = page > 1 ? button('back','上一步',false,nx.busy()) : '';
@@ -100,13 +116,14 @@ const nxGuide = (() => {
         const problem = page === 2 && !count ? '至少选择一张显卡才能继续。' : page === 3 ? nxOpt.problem(s,c) : message;
         const summary = page === 1 ? '核对分片与文件头，检查 Qwen4 张量布局。' :
             page === 2 ? (count ? '主卡 · ' + primary(s,c) : '') : page === 3 ? (chosen ? '已填入 · ' + chosen : '预览后仍可调整') :
-            fmt.tokens(c.context) + ' 上下文 · ' + c.parallel + ' 路 · ' + fmt.mem(s.plan.vram_bytes);
+            tier + ' · ' + fmt.tokens(c.context) + ' 上下文 · ' + c.parallel + ' 路';
         const actions = [
             button('check', nx.busy() ? '正在处理…' : '检查权重并继续',true,nx.busy() || !c.weights),
             button('budget','配置预算',true,nx.busy() || !count),
             html`${recommended ? button('compare',firstMeasure ? '测量并推荐' : count > 1 ? '比较推荐方案' : '比较三档推荐',!chosen,nx.busy()) : ''}
                 ${button('preview', '预览预算',!recommended || chosen,nx.busy() || !!problem)}`,
-            button('start','启动服务',true,$('dp-start').disabled)
+            html`${button('start',quick ? '直接启动' : '启动服务',!quick,$('dp-start').disabled)}
+                ${quick ? button('quick','快速实测 · 约 2–3 分钟',true,nx.busy()) : ''}`
         ];
         write('ng-actions',html`<div role="status" class="${problem ? 'warn' : 'muted'}">${problem || summary}</div>
             <div class="row">${previous}${actions[page-1]}</div>`);
@@ -114,6 +131,17 @@ const nxGuide = (() => {
             <div class="ng-mark">新手引导 <span> / 0${page} OF 05</span></div>
             <h2 id="ng-title" tabindex="-1">${titles[page-1]}</h2>
             <p>${hints[page-1]}</p>
+            ${first ? html`<div class="ng-tier">
+                <div class="seg" role="group" aria-label="首次预览计算档">
+                    <button type="button" data-go="prefer-boost" aria-pressed="${preferBoost}" ${attr('disabled',nx.busy())}>Boost 优先</button>
+                    <button type="button" data-go="prefer-strict" aria-pressed="${!preferBoost}" ${attr('disabled',nx.busy())}>严格计算</button>
+                </div><small>${preferBoost ? '预览时优先混合精度，硬件不支持时采用严格档。' : '直接预览使用严格档。'}</small>
+            </div>` : ''}
+            ${switchTier ? html`<div class="ng-tier">
+                <button class="b sm" type="button" data-go="switch-tier" ${attr('disabled',nx.busy())}>
+                    ${ic('settings')} ${nxOpt.mixed(c) ? '改用严格计算' : '改用 Boost'}</button>
+                <small>${nxOpt.mixed(c) ? '混合精度可加快预填，回答可能变化。' : '切换计算档会重新预览显存预算。'}</small>
+            </div>` : ''}
             <ol>${steps.map((label,i) => html`<li><button type="button" data-go="${i+1}" ${attr('disabled', i+1 >= page || nx.busy())}
                 ${i+1 === page ? html`aria-current="step"` : ''}>
                 <b>${i+1 < page ? ic('check') : '0'+(i+1)}</b><span>${label}<small>${stats[i]}</small></span>
@@ -174,7 +202,8 @@ const nxGuide = (() => {
     }
     function advance() {
         if (!main.dataset.setup) return false;
-        $('ng-actions').querySelector('[data-go="' + ['','check','budget','preview','start'][page] + '"]')?.click();
+        // Editing a budget and pressing Enter should preview it, never start a calibration.
+        $('ng-actions').querySelector(page === 3 ? '[data-go="preview"]' : '.pri')?.click();
         return true;
     }
     function adopted(name, originalPath) {
@@ -182,7 +211,7 @@ const nxGuide = (() => {
         const config = nxDeploy.base(nx.state);
         // The native recommendation canonicalizes the checked path on Windows.
         if (report && report.path === originalPath) report.path = config.weights;
-        selected = {name,key:nxDeploy.key(config)};
+        selected = {name,path:config.weights,key:nxDeploy.key(config)};
         render(nx.state);
         $('ng-actions').querySelector('[data-go="preview"]').focus();
         return true;
@@ -202,7 +231,13 @@ const nxGuide = (() => {
         if (action === 'check') return check();
         if (action === 'budget') return move(3);
         if (action === 'compare') return nxDeploy.guideRecommendation();
-        if (action === 'preview') return nxDeploy.quote();
+        if (action === 'prefer-boost' || action === 'prefer-strict') {
+            preferBoost = action === 'prefer-boost';
+            return render(nx.state);
+        }
+        if (action === 'preview') return nxDeploy.quote(null, {preferBoost:preferBoost && fresh(nx.state,nxDeploy.base(nx.state))});
+        if (action === 'switch-tier') return nxDeploy.compute(!nxOpt.mixed(nx.state.config));
+        if (action === 'quick') return nxTuning.quickRun(nx.state, true);
         if (action === 'start') return nxDeploy.start();
         if (action === 'recent') return nxXray.detail(receipt.row);
         const area = $('rt-prompt');
@@ -233,5 +268,7 @@ const nxGuide = (() => {
             receipt = {request_id, first_answer_ms, incarnation:s.service.incarnation};
         }
     }
-    return {begin, render, advance, adopted, quoted, reveal, answered};
+    return {begin, render, advance, adopted, quoted, reveal, answered,
+        checkedModel:c => checkedWeight(c)?.model_id, checkedVariant:c => checkedWeight(c)?.variant,
+        boostPreferred:() => main.dataset.setup !== 'budget' || preferBoost};
 })();

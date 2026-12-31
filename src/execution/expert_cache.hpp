@@ -85,8 +85,10 @@ class ExpertCache {
     static constexpr size_t residual_bytes=SweepSpace::row;
     SweepSpace space_{};
     const Weights& weights_;
-    const int slots_,pitch_,stripe_,whole_end_;
-    const bool parallel_reads_,elastic_,overlap_;
+    const size_t slot_bytes_;
+    const bool mixed_;
+    const int slots_,pitch_,stripe_,whole_end_,ahead_rows_;
+    const bool parallel_reads_,elastic_,overlap_,recycle_single_;
     ExpertSlots directory_;
     const size_t map_bytes_;
     cuda::Buffer device_map_;
@@ -124,6 +126,12 @@ class ExpertCache {
     codec::DecodeBalance decode_;
     cpu::ExpertPool* prefill_pool_=nullptr;
     int first_host_layer_=blocks;
+
+    size_t payload(int layer) const {
+        if (!mixed_) return 3*expert_bytes;
+        const auto& l=weights_.layers[layer];
+        return l.expert_stride(0)+l.expert_stride(1)+l.expert_stride(2);
+    }
 
     void choose_cpu(int layer,int rows,std::array<bool,256>& bypass) {
         const auto& proj=weights_.layers[layer].experts;
@@ -177,39 +185,46 @@ class ExpertCache {
 
     void upload(int layer,int p,std::span<const int> ids) {
         auto turn=turn_++%(host_slab_?4u:std::size(consumed_));
-        auto* src=upload_.data()+size_t(turn)*stripe_*expert_bytes;
+        auto* src=upload_.data()+size_t(turn)*stripe_*slot_bytes_;
         consumed_[turn].wait();
         const auto* ram=weights_.layers[layer].experts[p].data;
         // Only the dedicated readers can pack while a CPU job owns its pool.
         auto* readers=stagers_ ? stagers_.get() : jobs_ || prefill_pool_ ? nullptr : cpu_.get();
         const bool bulk=readers && (ram || parallel_reads_) &&
                         (elastic_ ? ids.size()>=2 : count_>8 && ids.size()>=4);
-        if (bulk && ram) readers->gather(ids,ram,src,expert_bytes);
+        // Keep the host stripe packed. A pitched DMA preserves fixed slot
+        // addresses without sending the padding between different codecs.
+        const auto row=mixed_ ? weights_.layers[layer].expert_stride(p) : expert_bytes;
+        if (bulk && ram) readers->gather(ids,ram,src,row);
         if (bulk && !ram) {
-            readers->gather(ids,nullptr,src,expert_bytes,[&](unsigned lane,int id,std::byte* row) {
-                weights_.read(layer,p,id,row,lane);
+            readers->gather(ids,nullptr,src,row,[&](unsigned lane,int id,std::byte* dest) {
+                weights_.read(layer,p,id,dest,lane);
             });
         }
         for (int i=0;i<int(ids.size());) {
             int slot=directory_.slot(layer,ids[i]);
             int end=i+1;
             while (end<int(ids.size()) && directory_.slot(layer,ids[end])==slot+end-i) ++end;
-            auto* dst=projection(p)+slot*expert_bytes;
-            auto* first=src+i*expert_bytes;
+            auto* dst=projection(p)+slot*slot_bytes_;
+            auto* first=src+i*row;
+            const bool pitched=row!=slot_bytes_ && end>i+1;
             size_t sent=0;
             int j=i;
             // Launch the first gate transfer before packing its entire run.
-            if (!bulk && ram && p==0 && ids.data()==missing_ && i==0) {
-                sent=expert_bytes/3;
-                const auto* expert=ram+ids[0]*expert_bytes;
+            if (!bulk && ram && !pitched && p==0 && ids.data()==missing_ && i==0) {
+                sent=(row/3)&~size_t(63);
+                const auto* expert=ram+ids[0]*row;
                 std::memcpy(src,expert,sent);
                 cuda::check(cudaMemcpyAsync(dst,src,sent,cudaMemcpyHostToDevice,copy_));
-                std::memcpy(src+sent,expert+sent,expert_bytes-sent);
+                std::memcpy(src+sent,expert+sent,row-sent);
                 ++j;
             }
-            if (!bulk) for (;j<end;++j) weights_.read(layer,p,ids[j],src+j*expert_bytes);
-            cuda::check(cudaMemcpyAsync(dst+sent,first+sent,(end-i)*expert_bytes-sent,
-                                        cudaMemcpyHostToDevice,copy_));
+            if (!bulk) for (;j<end;++j) {
+                if (ram) std::memcpy(src+j*row,ram+ids[j]*row,row);
+                else weights_.read(layer,p,ids[j],src+j*row);
+            }
+            if (pitched) cuda::check(cudaMemcpy2DAsync(dst,slot_bytes_,first,row,row,end-i,cudaMemcpyHostToDevice,copy_));
+            else cuda::check(cudaMemcpyAsync(dst+sent,first+sent,(end-i)*row-sent,cudaMemcpyHostToDevice,copy_));
             i=end;
         }
         consumed_[turn].record(copy_);
@@ -218,25 +233,38 @@ class ExpertCache {
 public:
     uint64_t bytes=0,missing_layers=0,layers=0,cpu_picks=0,prefetch_bytes=0;
 
-    ExpertCache(const Layout& plan,const Weights& weights,int window,int max_cpu,unsigned threads,std::byte* work)
-        : weights_(weights),slots_(plan.slots-plan.gate_slots),pitch_(plan.slots),
+    ExpertCache(const Layout& plan,const Weights& weights,const Request& req,int max_cpu,unsigned threads,std::byte* work)
+        : weights_(weights),slot_bytes_(plan.slot_bytes()),mixed_(plan.mixed),
+          slots_(plan.slots-plan.gate_slots),pitch_(plan.slots),
           stripe_(plan.upload_slots),
-          whole_end_(std::min(plan.segment.end,blocks-1)),parallel_reads_(plan.file_readers>1),
-          elastic_(plan.elastic),overlap_(plan.overlap),
-          directory_(slots_,plan.resident,plan.elastic,plan.preload,plan.segment.end,plan.adaptive!=0),
+          whole_end_(std::min(plan.segment.end,blocks-1)),
+          // Two arithmetic tiles can hide a complete in-memory layer
+          // transfer. Keep file reads and sparse follow-ups demand-driven.
+          ahead_rows_(plan.elastic && !plan.disk_weights && req.parallel==1 && req.window<=1024 &&
+                      stream_boost(req.matmul) ? 2048 : 4096),
+          parallel_reads_(plan.file_readers>1),elastic_(plan.elastic),overlap_(plan.overlap),
+          // One tile visits each layer once. Protect the upcoming layers
+          // before keeping already consumed ones, also for pageable RAM.
+          recycle_single_(mixed_ || plan.map_bytes || (plan.elastic && !plan.disk_weights && !max_cpu &&
+                                                      req.parallel==1 && stream_boost(req.matmul))),
+          directory_(slots_,plan.resident,mixed_ || plan.elastic,plan.preload,plan.segment.end,plan.adaptive!=0),
           map_bytes_(plan.map_bytes),device_map_(map_bytes_),host_map_(map_bytes_),
-          info_(window*sizeof(cuda::Routes)+256*sizeof(int)),
-          upload_(2*stripe_*3*expert_bytes),work_(work),work_slots_(plan.work_slots),
+          info_(req.window*sizeof(cuda::Routes)+256*sizeof(int)),
+          upload_(2*stripe_*3*slot_bytes_),work_(work),work_slots_(plan.work_slots),
           host_top_(info_.data<cuda::Routes>()),
-          mapping_(reinterpret_cast<int*>(host_top_+window)),max_cpu_(plan.map_bytes?0:max_cpu),
+          mapping_(reinterpret_cast<int*>(host_top_+req.window)),max_cpu_(plan.map_bytes?0:max_cpu),
           activations_(max_cpu_ || plan.gate_slots ? 9*width*sizeof(float) : 0) {
         if (map_bytes_) {
             auto& state=*host_map_.data<codec::PullMap::State>();
             state={};
             state.down_slots=int(plan.down_slots);
-            loans_=std::make_unique<ExpertLoans>(plan,weights,directory_,copy_,
-                                                codec::PullMap{host_map_.data(),blocks*256},slots_);
+            if (!mixed_)
+                loans_=std::make_unique<ExpertLoans>(plan,weights,directory_,copy_,
+                                                    codec::PullMap{host_map_.data(),blocks*256},slots_);
         }
+        if (plan.seed_per_layer)
+            for (int i=plan.resident;i<plan.seed_end();++i)
+                directory_.seed((i-plan.resident)*plan.seed_per_layer,i,plan.seed_per_layer);
         if (plan.adaptive)
             panels_=std::make_unique<ExpertPanels>(plan,weights,directory_,copy_,host_top_,*loans_);
         if (plan.gate_slots)
@@ -265,7 +293,8 @@ public:
         }
     }
 
-    std::byte* projection(int p) const { return weights_.expert_bank.data()+p*pitch_*expert_bytes; }
+    int slot_bytes() const { return mixed_ ? int(slot_bytes_) : 0; }
+    std::byte* projection(int p) const { return weights_.expert_bank.data()+p*pitch_*slot_bytes_; }
 
     Completion::PanelTraffic traffic() const { return panels_?panels_->traffic:Completion::PanelTraffic{}; }
     Completion::HostTraffic host_traffic() const {
@@ -285,7 +314,8 @@ public:
     // capture and before a sweep may lend the end of the expert banks.
     void phase(bool device,cudaStream_t stream,unsigned end=0,float* keys=nullptr,unsigned pool=0) {
         const auto capacity=pool?pool:space_.capacity;
-        const int slots=device && capacity ? int(SweepSpace::loans(capacity,end,work_slots_,space_.planes,space_.pitch)):0;
+        const int slots=device && capacity && !mixed_ ?
+            int(SweepSpace::loans(capacity,end,work_slots_,space_.planes,space_.pitch)):0;
         if (!map_bytes_) {
             if (spill_.empty()) return;
             if (slots && !moves_.limit) {
@@ -333,9 +363,11 @@ public:
     void fetch(int layer,const Workspace& w,int rows,cudaStream_t stream,const Context& ctx) {
         codec::PullMap map{device_map_.data(),blocks*256};
         const auto& e=weights_.layers[layer].experts;
-        codec::PullBank bank{projection(0),pitch_,expert_bytes,e[0].data,e[1].data,e[2].data,
+        codec::PullBank bank{projection(0),pitch_,slot_bytes_,e[0].data,e[1].data,e[2].data,
                              ctx.keys,ctx.kv_bank_words()*sizeof(float),
                              SweepSpace::plane_count(ctx.segment),work_,work_slots_,pitch_-slots_};
+        if (mixed_)
+            for (int p=0;p<3;++p) bank.packed[p]=unsigned(weights_.layers[layer].expert_stride(p));
         constexpr int stride=sizeof(cuda::Routes)/sizeof(int);
         const bool last=layer+1==ctx.segment.end;
         if (gates_ && offer_gates_ && rows==1)
@@ -372,13 +404,13 @@ public:
             return tile;
         }
         if (slots_<=256) return 0;
-        size_t per_bank=(slots_-256)*expert_bytes/2;
+        size_t per_bank=(slots_-256)*slot_bytes_/2;
         if (lanes==1) return unsigned(1+3*(per_bank/(tile*residual_bytes)))*tile;
         // The two parked readers occupy distinct projections. The larger
         // request sets the common slot loan. Leave two layers live when the
         // bank permits and keep the existing half-spare rule on small cards.
         if (map_bytes_ && lanes==2 && slots_>2*256)
-            per_bank=std::max<size_t>(per_bank,(slots_-2*256)*expert_bytes);
+            per_bank=std::max<size_t>(per_bank,(slots_-2*256)*slot_bytes_);
         const int groups=(lanes+2)/3;
         span_=std::min(context,int(per_bank/(groups*tile*residual_bytes))*int(tile));
         return span_;
@@ -406,14 +438,14 @@ public:
               rows_(last_<0?plane_/3*cache.span_+n:(last_-in_kv_+2)/3*tile),stride_(tile*residual_bytes) {
             // Address from the bank end. A new peer can grow the loan by
             // rebuilding only the host directory, without moving live rows.
-            const int loan=int((rows_*residual_bytes+expert_bytes-1)/expert_bytes);
+            const int loan=int((rows_*residual_bytes+cache_.slot_bytes_-1)/cache_.slot_bytes_);
             if (!cache_.borrowers_ || loan>cache_.loan_) {
                 if (cache_.borrowers_) cache_.directory_.end_sweep(cache_.loan_);
                 cache_.loan_=loan;
-                cache_.ahead_=cache_.overlap_ && !cache_.span_ && n>=4096 && n%tile!=1 && cache_.slots_-loan>=512;
+                cache_.ahead_=cache_.overlap_ && !cache_.span_ && n>=cache_.ahead_rows_ && n%tile!=1 && cache_.slots_-loan>=512;
                 if (cache_.loans_) cache_.loans_->resume(cache_.space_,keys,end,in_kv_,stride_);
                 if (!cache_.panels_ || !cache_.panels_->begin(n,loan,stream))
-                    cache_.directory_.begin_sweep(loan,cache_.ahead_,cache_.map_bytes_ && last_==0);
+                    cache_.directory_.begin_sweep(loan,cache_.ahead_,cache_.recycle_single_ && last_==0);
             }
             cache_.borrowers_|=1u<<plane_;
             // For multiple tiles layer 1 still needs the shared input slab.
@@ -443,7 +475,7 @@ public:
             }
             i-=in_kv_;
             int bank=(last_<0?plane_:i)%3;
-            auto* end=cache_.projection(bank)+cache_.slots_*expert_bytes;
+            auto* end=cache_.projection(bank)+cache_.slots_*cache_.slot_bytes_;
             row_=reinterpret_cast<float*>(end-rows_*residual_bytes+(last_<0?i:i/3)*stride_);
         }
     };
@@ -476,8 +508,9 @@ public:
             count_=directory_.fill(layer,mapping_,missing_);
             if (loans_) count_=loans_->reclaim(layer,{missing_,size_t(count_)});
             missing_layers+=count_!=0;
-            bytes+=count_*3*expert_bytes;
-            prefetch_bytes+=count_*3*expert_bytes;
+            const auto sent=count_*payload(layer);
+            bytes+=sent;
+            prefetch_bytes+=sent;
             issued_=0;
         }
         // Distribute the next layer over the current tiles. One long queue
@@ -575,13 +608,14 @@ public:
             }
         }
         int evicted[256];
-        count_=directory_.bind(layer,{host_top_,size_t(n)},mapping_,missing_,bypass,moves_.limit?evicted:nullptr);
+        const auto size=payload(layer);
+        count_=directory_.bind(layer,{host_top_,size_t(n)},mapping_,missing_,bypass,moves_.limit?evicted:nullptr,size);
         if (count_ && moves_.limit) exchange(layer,evicted);
         if (loans_ && count_)
             count_=loans_->reclaim(layer,{missing_,size_t(count_)});
         ++layers;
         missing_layers+=count_+jobs_>0 || prefill_pool_;
-        bytes+=count_*3*expert_bytes;
+        bytes+=count_*size;
         if (prefill_pool_) {
             if (map_bytes_) send(layer,0,{missing_,size_t(count_)});
             downloaded_.wait();
@@ -596,12 +630,17 @@ public:
         if (map_bytes_) {
             const auto* source=weights_.layers[layer].experts[p].data;
             auto* dest=projection(p);
+            const auto row=mixed_ ? weights_.layers[layer].expert_stride(p) : slot_bytes_;
             for (int i=0;i<count;) {
                 const int id=ids[i], slot=directory_.slot(layer,id);
                 int n=1;
                 while (i+n<count && ids[i+n]==id+n && directory_.slot(layer,id+n)==slot+n) ++n;
-                cuda::check(cudaMemcpyAsync(dest+slot*expert_bytes,source+id*expert_bytes,n*expert_bytes,
-                                            cudaMemcpyHostToDevice,copy_));
+                if (row!=slot_bytes_ && n>1)
+                    cuda::check(cudaMemcpy2DAsync(dest+slot*slot_bytes_,slot_bytes_,source+id*row,row,
+                                                 row,n,cudaMemcpyHostToDevice,copy_));
+                else
+                    cuda::check(cudaMemcpyAsync(dest+slot*slot_bytes_,source+id*row,n*row,
+                                               cudaMemcpyHostToDevice,copy_));
                 i+=n;
             }
             return;

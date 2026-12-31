@@ -11,10 +11,11 @@ import sys
 import time
 
 if __package__:
-    from . import kv_workflow, quality_gate, workflow_bench as wf
+    from . import doctor, kv_workflow, quality_gate, workflow_bench as wf
     from .local_service import (benchmark_environment, check_benchmark_host, launch, report_devices,
                                 serve_command, stop_service)
 else:
+    import doctor
     import kv_workflow
     import quality_gate
     import workflow_bench as wf
@@ -23,8 +24,13 @@ else:
 
 
 # These are reproduction settings. They never change Studio's defaults.
+def _mapped(vram, ram=32, pin=26, *, math="strict", mtp=2):
+    return (16384, f"--cores 8 --sgemm --window 1024 --mtp {mtp} --lookup 0 --codec-policy mapped "
+                   f"--cpu-experts 4 --goal balanced --matmul {math} --vram-mib {vram * 1024} "
+                   f"--ram-mib {ram * 1024} --pinned-mib {pin * 1024}")
+
+
 _WIDE = "--vram-mib 45056 --ram-mib 24576 --cores 4 --sgemm --window 4096 --mtp auto --lookup 7 --projection-cache-mib auto --goal balanced"
-_MAPPED = "--cores 8 --sgemm --window 1024 --mtp 2 --lookup 0 --codec-policy mapped --cpu-experts 4 --goal balanced --matmul strict"
 _DESKTOP = ("--cores 8 --sgemm --window 1024 --vram-mib 7168 --reserve-mib 2048 "
             "--ram-mib 26624 --lookup 0 --goal balanced --matmul strict ")
 _FLASH = ("--cores 4 --ram-mib 16384 --pinned-mib 64 --goal balanced --sgemm --graph --flash-checkpoint-mib 2048 "
@@ -38,14 +44,27 @@ RECIPES = {
                            "--goal balanced --projection-cache-mib auto --lookup 7 --mtp auto"),
     "q4-v100": (16384, "--vram-mib 31744 --ram-mib 24576 --cores 4 --sgemm --matmul strict "
                       "--goal balanced --window 1024 --mtp auto --lookup 7"),
-    **{f"q4-mapped-{gib}": (16384, _MAPPED + f" --vram-mib {gib * 1024} --ram-mib 32768 --pinned-mib 26624")
-       for gib in (7, 8, 10, 12, 14, 22, 24)},
+    "q4-v100-16": (16384, "--vram-mib 15360 --ram-mib 32768 --pinned-mib 128 --cores 8 --sgemm "
+                         "--matmul boost --goal balanced --codec-policy elastic --window 1024 --mtp 2 --lookup 0"),
+    "q4-v100-16-mapped": _mapped(15, math="boost", mtp="auto"),
+    **{f"q4-boost-auto-{gib}": _mapped(gib, math="boost", mtp="auto") for gib in (11, 22)},
+    "q4-v100-boost": (16384, "--vram-mib 31744 --ram-mib 24576 --cores 4 --sgemm --goal balanced "
+                            "--mtp auto --lookup 7 --window 4096 --matmul boost --codec-policy phase "
+                            "--projection-cache-mib auto"),
+    **{f"q4-mapped-{gib}": _mapped(gib) for gib in (7, 8, 10, 12, 14, 22, 24)},
+    **{f"q4-boost-mapped-{gib}": _mapped(gib, math="boost") for gib in (7, 12, 24)},
+    **{f"q4-iq3-boost-{gib}": (16384, f"--vram-mib {gib * 1024} --cores 8 --goal balanced --codec-policy baseline "
+                                      "--sgemm --matmul boost --mtp auto --lookup 7 --pinned-mib 128 --ram-mib 24576")
+       for gib in (5, 7, 11, 15, 18, 22, 31)},
+    **{f"q4-iq3-mapped-{gib}": (16384, f"--vram-mib {gib * 1024} --cores 8 --goal balanced --codec-policy mapped "
+                                       f"--sgemm --matmul boost --mtp auto --lookup 0 --pinned-mib {pin} --ram-mib 24576")
+       for gib, pin in ((7, 12288), (11, 8192), (15, 3072))},
     "q4-elastic-7": (16384, _DESKTOP + "--pinned-mib 128 --codec-policy elastic --mtp 0"),
     **{name: (16384, _DESKTOP + f"--pinned-mib 25600 --codec-policy mapped --cpu-experts 4 --mtp {mtp}")
        for name, mtp in (("q4-direct-7", 0), ("q4-compact-7", 2))},
-    "q4-compact-22": (16384, _MAPPED + " --vram-mib 22528 --ram-mib 12288 --pinned-mib 10240"),
-    "q4-compact-14": (16384, _MAPPED + " --vram-mib 14336 --ram-mib 20480 --pinned-mib 18432"),
-    "q4-compact-12": (16384, _MAPPED + " --vram-mib 12288 --ram-mib 22528 --pinned-mib 20480"),
+    "q4-compact-22": _mapped(22, 12, 10),
+    "q4-compact-14": _mapped(14, 20, 18),
+    "q4-compact-12": _mapped(12, 22, 20),
     "q4-base-12": (16384, "--cores 8 --ram-mib 32768 --pinned-mib 512 --goal balanced "
                          "--window 1024 --sgemm --vram-mib 12288 --matmul strict --mtp 0 --lookup 0"),
     "flash-boost-pair": (65536, _FLASH + " --kv-format f32 --mtp auto --vram-mib 45056 "
@@ -69,6 +88,14 @@ RECIPES = {
     "bonsai-27b": (16384, "--cores 4 --vram-mib 10240 --ram-mib 16384 --matmul strict "
                           "--codec-policy representation --mtp auto --lookup 31 --goal decode"),
 }
+
+
+def check_recipe(recipe, weights):
+    """Check local GGUF layout before starting a fixed Qwen4 run."""
+    if recipe and recipe.startswith("q4-"):
+        info = doctor.qwen4_receipt(weights)
+        if (info["variant"] == "iq3_xxs") != recipe.startswith("q4-iq3-"):
+            raise ValueError(f"{recipe} 与 {info['quantization']} 不符。IQ3_XXS 请用 q4-iq3-boost-* 或 q4-iq3-mapped-*，其它 q4-* 配方用于 Q6_K_XL。")
 
 
 def configure(parser, args):
@@ -102,6 +129,21 @@ def configure(parser, args):
         parser.error("use --recipe with --helper and --draft")
     elif args.context is None:
         args.context = 16384
+
+
+def resource_grants(gpu, options):
+    """Record explicit ceilings only. Each --vram-mib belongs to the preceding GPU."""
+    grants = dict(gpus=[dict(gpu=gpu)])
+    for flag, value in zip(options, options[1:]):
+        if not value.isdecimal():
+            continue
+        if flag == "--gpu":
+            grants["gpus"].append(dict(gpu=int(value)))
+        elif flag == "--vram-mib":
+            grants["gpus"][-1]["vram_mib"] = int(value)
+        elif flag in ("--cores", "--ram-mib", "--pinned-mib", "--reserve-mib", "--disk-mib"):
+            grants[flag[2:].replace("-", "_")] = int(value)
+    return grants
 
 
 def workload():
@@ -192,8 +234,11 @@ def score_row(report, recipe, devices):
         test += f"（追问未命中 {misses} 笔）"
     task = report["scenario_sha256"] if quality else report["scenario"]
     exe = report["ae"]["sha256"] if quality else report["exe_sha256"]
+    model = report["model"]
+    if "quantization" in report:
+        model += " · " + report["quantization"]
     return {
-        "模型": report["model"], "显卡与物理容量": " + ".join(names), "配置": recipe,
+        "模型": model, "显卡与物理容量": " + ".join(names), "配置": recipe,
         "计划显存 GiB": " + ".join(f'{d["bytes"]/2**30:.2f}' for d in plan["stages"]),
         "矩阵": plan["matmul"], "KV": plan["kv_format"], "上下文": plan["context_per_lane"],
         "测试": test, "思考": report.get("effort", "off"),
@@ -255,6 +300,10 @@ def main():
         parser.error("timing uses off; choose --quality or --serve-port to set --effort")
     if args.quality and (not args.recipe or not args.out):
         parser.error("use --quality with --recipe and --out")
+    try:
+        check_recipe(args.recipe, args.weights)
+    except ValueError as error:
+        parser.error(str(error))
     if args.serve_port is not None:
         if not args.recipe or not 1 <= args.serve_port <= 65535:
             parser.error("use --recipe and a port from 1 to 65535")
@@ -286,14 +335,18 @@ def main():
     case = workload()
     load_id = secrets.token_hex(8)
     settings = wf.digest([args.gpu, args.context, args.options])
+    grants = resource_grants(args.gpu, args.options)
     with launch(args, env=benchmark_environment()) as server:
+        identity = doctor.qwen4_receipt(args.weights, server.plan or {})
+        if identity:
+            print(f'Weights      {identity["quantization"]}')
         for i in range(args.rounds):
             before = server.call("stats") if i else None
             report = exercise(server, since=before, case=case)
             if i:
                 report["startup_s"] = 0.0
-            report.update(round=i+1, rounds=args.rounds, load_id=load_id,
-                          load_phase="resident" if i else "new", settings_sha256=settings)
+            report.update(identity, round=i+1, rounds=args.rounds, load_id=load_id,
+                          load_phase="resident" if i else "new", settings_sha256=settings, grants=grants)
             reports.append(report)
             print_summary(report)
             sys.stdout.flush()

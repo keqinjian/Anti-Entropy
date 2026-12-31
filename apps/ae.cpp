@@ -48,7 +48,7 @@ void on_interrupt(int) { interrupted=1; }
 
 struct Selection {
     std::string goal;
-    bool projection_limit=false;
+    bool projection_limit=false,explicit_codec=false,window_only=false;
     std::string matrix;
     std::optional<MatmulMode> boost;
     std::filesystem::path flash_profile;
@@ -69,21 +69,27 @@ struct Selection {
             throw std::invalid_argument("boost requires cuBLAS and a compatible GPU plan (Flash Next needs at least one SM80+ GPU)");
         r.matmul=*boost;
         r.sgemm=true;
+        r.auto_codec=!explicit_codec && *boost!=MatmulMode::flash_iq;
         if (!projection_limit && (boost==MatmulMode::guarded || r.prefill_helper))
             r.projection_cache=UINT64_MAX;
-        if (tune.window && (goal.empty() || r.prefill_helper)) {
+        // An automatic 4K tile can evict the entire working set on a
+        // small card. Price it after the server reserves its host memory.
+        window_only=tune.window && goal.empty() && *boost!=MatmulMode::flash_iq &&
+                    limits.gpus.size()==1 && r.parallel==1 && r.residency==qwen::Residency::automatic;
+        if (!window_only && tune.window && (goal.empty() || r.prefill_helper)) {
             r.window=std::min(4096u,r.context);
             tune.window=false;
         }
     }
     void apply(qwen::Request& r,const Model& model,const Host& host,const Limits& limits) const {
-        if (goal.empty()) return;
+        if (goal.empty() && !window_only) return;
 #ifdef AE_CUDA
-        auto objective=goal=="balanced" ? Goal::balanced : goal=="decode" ? Goal::decode :
+        auto objective=goal.empty() || goal=="balanced" ? Goal::balanced : goal=="decode" ? Goal::decode :
             goal=="prefill" ? Goal::prefill : goal=="ttft" ? Goal::ttft :
             goal=="throughput" ? Goal::throughput :
             throw std::invalid_argument("expected balanced, decode, prefill, ttft or throughput");
-        r=recommend(model,host,limits,std::move(r),objective,tune);
+        constexpr Tuning tile{.mtp=false,.lookup=false,.sgemm=false,.batch=false,.slice=false};
+        r=recommend(model,host,limits,std::move(r),objective,goal.empty() ? tile : tune);
 #else
         throw std::runtime_error("strategy selection needs the AE_CUDA build");
 #endif
@@ -172,6 +178,7 @@ void report_plan(const qwen::Plan& p,const qwen::Request& r,const Selection& sel
               << ",\"boost_matmul\":" << (boost ? quote(matmul_name(*boost)) : "null")
               << ",\"codec_policy\":" << quote(codec_policy_name(p.codec_policy))
               << ",\"handoff\":" << quote(codec::transfer_name(p.handoff))
+              << (model_id=="qwen4-35b-a3b" ? (p.mixed ? ",\"variant\":\"iq3_xxs\"" : ",\"variant\":\"q6_k_xl\"") : "")
               << ",\"codec_decision\":" << quote(p.codec_decision)
               << ",\"sgemm\":" << (p.sgemm?"true":"false") << ",\"prefill_slice\":" << r.prefill_slice
               << ",\"context_per_lane\":" << p.context << ",\"per_lane_bytes\":" << p.per_lane_bytes
@@ -215,6 +222,7 @@ void report_plan(const qwen::Plan& p,const qwen::Request& r,const Selection& sel
               << ",\"vram_bytes\":" << p.device_bytes << ",\"state_and_work_bytes\":" << p.workspace+duet.host_bytes
               << ",\"host_weights\":" << p.host_weights << ",\"pinned_bytes\":" << p.pinned
               << ",\"peak_pinned_bytes\":" << p.pinned_peak
+              << ",\"peak_host_bytes\":" << p.peak_host_bytes
               << ",\"expert_cache_slots\":" << p.slots << ",\"decode_extra_slots\":" << p.decode_extra_slots
               << ",\"expert_down_slots\":" << p.expert_down_slots
               << ",\"cpu_gate_slots\":" << p.cpu_gate_slots << ",\"cpu_gate_workers\":" << p.cpu_gate_workers
@@ -247,7 +255,7 @@ void report_plan(const qwen::Plan& p,const qwen::Request& r,const Selection& sel
     }
     out << ']';
     if (std::ranges::any_of(p.stages,[](auto& stage){return stage.cold_bytes!=0;}))
-        out<<",\"expert_probe\":\""<<(flash::matches(model) ? "iq3" : "q6")<<"\"";
+        out<<",\"expert_probe\":\""<<(flash::matches(model) || p.mixed ? "iq3" : "q6")<<"\"";
     if (bonsai::is_27b(model)) out<<",\"has_nextn\":"<<(bonsai::has_nextn(model)?"true":"false");
     if (flash::matches(model)) out<<",\"flash_parallel_decode\":"<<(p.flash_parallel_decode?"true":"false");
 #ifdef AE_SERVER
@@ -638,7 +646,11 @@ int run(const std::vector<std::string>& args) {
         std::cout << "ae run/serve --matmul strict|boost\n"
                      "  strict   Default. Keep the model's native precision policy.\n"
                      "  boost    Opt in to mixed prefill. Answers can change. Enables SGEMM.\n"
-                     "           Qwen4 uses guarded on single SM89, staged on other SM80+ and helper plans.\n"
+                     "           Qwen4: one or two SM70+ GPUs. Guarded with SM70 or SM80+, staged otherwise and on helper plans.\n"
+                     "           Resident SM70 stages use Q6x4 automatically. Pass --codec-policy baseline for native Q6_K on SM70.\n"
+                     "           qwen-stream-boost: one lane, phase/elastic/mapped/adaptive. CPU assistance with mapped.\n"
+                     "           qwen-sparse-input: Boost can read selected Qwen4 input rows from host memory.\n"
+                     "           qwen-iq-pull: UD-IQ3_XXS, one GPU and lane. Use baseline or mapped with --lookup 0 --mtp auto.\n"
                      "           Flash Next requires at least one SM80+ GPU and a packed IQ plan (window >= 512).\n"
                      "           Large tiles use tensor cores on SM80+ and SM70 stages for supported IQ matrices.\n"
                      "           SM70 uses compensated dense projections and FP32 routing. Check stages[].expert_mma.\n"
@@ -654,6 +666,7 @@ int run(const std::vector<std::string>& args) {
         std::cout << "ae devices [--gpu N ...] (with explicit devices: probe available memory)\n"
 #ifdef AE_SERVER
                      "ae control status|requests|stats|totals|cancel ID|drain|resume|unload|load|reload [--port 8080] [--wait 30]\n"
+                     "ae control try-unload [--port 8080] (only after 90 seconds idle)\n"
                      "ae serve DIR (--gpu ID [--gpu ID ...] | --cpu) [--stage-cut N ... | --prefill-helper [--prefill-cut N ...] | --flash-profile FILE] [--plan] [--port 8080] [--parallel 1..8] [--kv-pool-tokens N] [--batch-decode|--no-batch-decode] [--batch-verify] [--prefill-slice 64] [--model ALIAS] [--no-prefix-cache|--no-prefix-share] (requires AE_API_KEY)\n"
                      "  [--bunny-state DIR | --bunny-trial default|compact|wide|wide-cache|no-draft|primary|primary-cache|prefill-helper|codec-residency|codec-representation|codec-joint] (1-2 GPUs, Qwen4, strict)\n"
                      "  [--bunny-trial v2[:key=value,...]] (bunny-service-v2: --plan lists actions; Qwen4 strict/boost, Flash Next strict or SM89 + SM89/SM70 RT boost, Bonsai strict)\n"
@@ -674,7 +687,7 @@ int run(const std::vector<std::string>& args) {
                      "ae run DIR --gpu ID [--gpu ID ...] [--flash-checkpoint-mib N] [--split N | --stage-cut N ...] [--prefill-helper [--prefill-cut N ...]] [--serial-attention] [--serial-experts] [--sgemm|--no-sgemm] [--projection-cache-mib auto|N] [--plan | --prompt TEXT | --prompt-file FILE | --tokens 123,456] [--plain]\n"
                      "  Qwen4 run/serve: repeat --stage-cut 2..39 in increasing order, once per GPU except the last (2..4 GPUs in --gpu order, no prefill helpers).\n"
                      "  [--goal balanced|decode|prefill|ttft|throughput]\n"
-                     "  [--matmul strict|boost] (default strict. Qwen4: guarded or staged. Flash Next: flash-iq. See ae --help-matmul)\n"
+                     "  [--matmul strict|boost] (default strict. Qwen4: guarded or staged, qwen-stream-boost, qwen-sparse-input, qwen-iq-pull. Flash Next: flash-iq. See ae --help-matmul)\n"
                      "  [--kv-format f32|f16|i8|prefix8|fit|fit-i8|adaptive] (default f32; alternatives allow lossy KV; fit targets expert residency)\n"
                      "  [--codec-policy baseline|observe|representation|residency|joint|phase|elastic|mapped|adaptive|phase-fused] (elastic, mapped, adaptive: Qwen4, phase-fused: Flash experimental FP32, changed reductions)\n"
                      "  [--handoff serial|piped|packed|adaptive] (GPU state transfer via the existing host bridge)\n"
@@ -851,6 +864,7 @@ int run(const std::vector<std::string>& args) {
         else if (key=="--layer" && flash_bench) layer=number(value());
         else if (key=="--json" && inspect_model) continue;
         else if (key.starts_with("--") && execute) {
+            if (key=="--codec-policy") selection.explicit_codec=true;
             if (key=="--window") selection.tune.window=false;
             if (key=="--mtp") selection.tune.mtp=false;
             if (key=="--lookup") selection.tune.lookup=false;

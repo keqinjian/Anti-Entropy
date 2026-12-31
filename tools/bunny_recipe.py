@@ -29,10 +29,35 @@ def name(recipe):
     return "v2:" + ",".join(f"{key}={value}" for key, value in sorted(recipe.items()))
 
 
+def initial_layout(value):
+    """A deployment can select the first control, never grant extra actions."""
+    fields = {}
+    for item in value.removeprefix("v2:").split(","):
+        key, _, raw = item.partition("=")
+        fields[key] = int(raw) if key in ("window", "lookup", "cpu_experts") else raw
+    validate(fields, dict(cache=("auto",), codec=("phase", "elastic", "mapped", "adaptive"),
+                          cpu_experts=range(1, 5), lookup=(0, 7, 15), mtp=("0", "1", "2", "auto"),
+                          window=(128, 256, 512, 1024, 2048, 4096)))
+    if "codec" not in fields or value != name(fields):
+        raise ValueError("expected a sorted v2 layout with a codec")
+    if "cpu_experts" in fields and (fields["codec"] != "mapped" or fields.get("lookup") != 0
+                                  or "mtp" not in fields):
+        raise ValueError("CPU assistance requires mapped, lookup=0 and explicit MTP")
+    return value
+
+
 def equivalence(plan):
     """Compare resolved execution, within one already validated owner scope."""
     body = {k: v for k, v in plan.items() if k != "bunny" and not k.startswith("bunny_")}
     return json.dumps(body, sort_keys=True, separators=(",", ":"))
+
+
+def mapped_draft_pair(left, right):
+    """An isolated fixed vs adaptive comparison on the same streamed plan."""
+    return (left.get("codec_policy") == "mapped" and left.get("cpu_gate_workers", 0) > 0
+            and left.get("mtp_max") == 2 and left.get("lookup_max") == 0 and not left.get("mtp_cost")
+            and left.get("adaptive_mtp") != right.get("adaptive_mtp")
+            and equivalence(left | {"adaptive_mtp": right.get("adaptive_mtp")}) == equivalence(right))
 
 
 def describe(anchor):
@@ -81,22 +106,60 @@ def _read(path, context, capabilities):
     return rows
 
 
-def _mapped_pairs(plan, assist):
-    """Quote both links before calibration. Each CPU trial has a GPU-only control."""
+def _streamed_controls(plan, goal, mapped_auto):
+    """Separate verification depth, miss service and CPU prefill on a cold model."""
     actions = plan["bunny_capabilities"]
-    stages = plan.get("stages", ())
-    if (len(stages) != 2 or plan["parallel"] != 1 or plan.get("matmul") != "strict"
-            or assist.get("codec") != "mapped" or assist.get("lookup") != 0
-            or "2" not in actions.get("mtp", ()) or not any(s.get("cold_bytes") for s in stages)):
-        return
-    # A baseline can have no mapping yet. Let --plan verify the map and
-    # the extra draft workspace before a proposal reaches the ranker.
-    for stage in sorted(stages, key=lambda s: s.get("bytes", 0), reverse=True):
-        owner = stage["gpu"] + 1
-        if owner in actions.get("stream_owner", ()):
-            fixed = dict(codec="mapped", lookup=0, mtp="2", stream_owner=owner)
-            yield dict(fixed, cpu_experts=assist["cpu_experts"])
-            yield fixed
+    stages = plan["stages"]
+    slots = actions.get("cpu_experts", ())
+    owners = [{}]
+    if len(stages) == 2:
+        owners = [dict(stream_owner=s["gpu"] + 1)
+                  for s in sorted(stages, key=lambda s: s.get("bytes", 0), reverse=True)]
+    # A mapped backing covers whole expert layers. With less than one
+    # layer pinned no layout can pass native admission, even at tiny width.
+    grant = plan.get("bunny", {})
+    full = plan.get("expert_full_bytes", 0)
+    pinned = grant.get("pinned", full)
+    layers = sum(s["end"] - s["begin"] for s in stages)
+    # Even dedicating all granted VRAM to experts cannot close this gap.
+    vram = grant.get("vram", full) + grant.get("helper", {}).get("vram", 0)
+    can_map = pinned * layers >= full and vram + pinned >= full
+
+    # Without a fixed depth, native balancing turns MTP off on streamed
+    # placements. Mapped verification also needs lookup disabled.
+    def fixed(depth):
+        return dict(lookup=0, mtp=depth) if "mtp" in actions else dict(lookup=0)
+
+    def mapped(depth):
+        for owner in owners:
+            gpu = dict(fixed(depth), codec="mapped", **owner)
+            if slots:
+                yield dict(gpu, cpu_experts=max(slots))
+                if mapped_auto and depth == "2":
+                    yield dict(gpu, cpu_experts=max(slots), mtp="auto")
+            yield gpu
+
+    draft = "2" in actions.get("mtp", ())
+    depth = "2" if draft and goal not in ("ttft", "prefill") else "0"
+    if can_map:
+        yield from mapped(depth)
+    else:
+        for owner in owners:
+            yield dict(fixed(depth), codec="phase", **owner)
+    # A pin grant can be insufficient even for a small cache. Preserve
+    # controls that do not require mapping the bank into the GPU.
+    if draft:
+        yield fixed("2")
+        yield fixed("1")
+    yield dict(fixed(depth), codec="elastic")
+    if can_map:
+        yield dict(fixed(depth), codec="adaptive")
+        if draft:
+            yield from mapped("0" if depth == "2" else "2")
+    elif draft:
+        yield dict(fixed("0" if depth == "2" else "2"), codec="elastic")
+    if plan.get("mtp_max"):
+        yield fixed("0")
 
 
 def _joint(plan):
@@ -171,7 +234,7 @@ def _paired_rt(plan, goal):
         yield dict(layout, codec="representation")
 
 
-def _suggest(plan, goal):
+def _suggest(plan, goal, mapped_auto=False):
     """One challenger per material change, not a product of all dimensions."""
     actions = plan["bunny_capabilities"]
     # A mixed RT pair has two fixed depths but no adaptive depth. Reserve
@@ -186,10 +249,24 @@ def _suggest(plan, goal):
             extra = {} if fmt == "f32" else {"kv": fmt}
             yield dict(codec="phase", mtp="2", **extra)
         yield dict(codec="phase", mtp="1")
-    yield from _joint(plan)
     transfer = plan.get("max_expert_h2d_per_step", 0)
     window = plan["prefill_window"]
     widths = sorted(actions.get("window", ()))
+    # On Volta a fully resident phase layout can select packed experts
+    # even when the baseline pays no H2D traffic.
+    grant = plan.get("bunny", {})
+    if ("mapped" in actions.get("codec", ()) and
+            any(g.get("sm") == 70 for g in (grant, grant.get("helper", {})))):
+        yield dict(codec="phase")
+        if not transfer and widths and widths[-1] > window:
+            yield dict(codec="phase", window=widths[-1])
+    streamed = (transfer and plan["parallel"] == 1 and plan.get("matmul") in ("strict", "guarded", "staged")
+                and "mapped" in actions.get("codec", ()) and 0 in actions.get("lookup", ())
+                and len(plan.get("stages", ())) == (2 if "stream_owner" in actions else 1)
+                and any(s.get("cold_bytes") for s in plan["stages"]))
+    if streamed:
+        yield from _streamed_controls(plan, goal, mapped_auto)
+    yield from _joint(plan)
     if plan.get("flash_ahead"):
         # Each tile size changes how many layers fit. Let the allocator move
         # the cut instead of forcing a four-layer jump on two full GPUs.
@@ -199,7 +276,7 @@ def _suggest(plan, goal):
         return
     decode = goal == "decode"
     lookup = {"lookup": plan["lookup_max"]} if "lookup" in actions else {}
-    if transfer:
+    if transfer and not streamed:
         # First ask whether an entire transfer or synchronization can disappear.
         policies = actions.get("codec", ())
         if "phase" in policies and "mapped" not in policies and plan["codec_policy"] != "phase":
@@ -215,9 +292,6 @@ def _suggest(plan, goal):
                 assist["lookup"] = 0
             if "mtp" in actions:
                 assist["mtp"] = "0"
-        prefer_draft = goal not in ("ttft", "prefill")
-        if prefer_draft:
-            yield from _mapped_pairs(plan, assist)
         if "stream_owner" in actions:
             # Compare keeping the same grants but serving misses from the
             # other link. Let the native planner pick the cut and order.
@@ -227,8 +301,6 @@ def _suggest(plan, goal):
                     yield dict(assist, stream_owner=owner)
         if assist:
             yield assist
-            if not prefer_draft:
-                yield from _mapped_pairs(plan, assist)
             if assist["codec"] == "phase" and "on" in actions.get("sgemm", ()) and not decode:
                 fused = dict(assist, sgemm="on")
                 stages = plan.get("stages", ())
@@ -269,7 +341,9 @@ def _suggest(plan, goal):
         if not plan.get("adaptive_mtp"):
             yield dict(mtp="auto", **lookup)
         if plan.get("mtp_max", 0) > 1:
-            yield dict(mtp="2" if plan.get("adaptive_mtp") else "1", **lookup)
+            if plan.get("adaptive_mtp"):
+                yield dict(mtp="2", **lookup)
+            yield dict(mtp="1", **lookup)
         if plan.get("lookup_max", 0) < 15:
             yield dict(lookup=15)
         if "representation" in actions.get("codec", ()) and "cache" not in actions:
@@ -294,12 +368,47 @@ def _suggest(plan, goal):
         yield dict(split=count - stride)
 
 
-def propose(anchor, goal, proposal, context, fixed=None):
+def can_adapt_mapped(plan):
+    axes = plan["bunny_capabilities"]
+    return (plan.get("model_id") == "qwen4-35b-a3b" and plan.get("parallel") == 1
+            and (plan.get("max_expert_h2d_per_step") or plan.get("bunny_recipe", {}).get("codec") == "mapped")
+            and "mapped" in axes.get("codec", ()) and 0 in axes.get("lookup", ())
+            and bool(axes.get("cpu_experts")) and {"2", "auto"}.issubset(axes.get("mtp", ())))
+
+
+def _neighbors(anchor, goal, mapped_auto):
+    """Keep the selected Qwen layout for one-axis changes to its execution."""
+    current = anchor.get("bunny_recipe", {})
+    codec = current.get("codec")
+    options = _suggest(anchor, goal, mapped_auto)
+    if anchor.get("model_id") != "qwen4-35b-a3b" or codec not in ("phase", "mapped", "adaptive", "elastic"):
+        yield from options
+        return
+    if "cpu_experts" in current:
+        if mapped_auto and codec == "mapped" and current.get("mtp") in ("2", "auto"):
+            # Isolate draft depth while preserving the exact CPU quota, owner
+            # and projection cache selected by deployment.
+            yield dict(current, mtp="auto" if current["mtp"] == "2" else "2")
+        yield {k: v for k, v in current.items() if k != "cpu_experts"}
+    if codec != "phase" and "2" in anchor["bunny_capabilities"].get("mtp", ()):
+        for depth in ("1", "2", "0"):
+            if current.get("mtp") != depth:
+                yield dict(current, lookup=0, mtp=depth)
+    # The native default is admitted separately. Testing a shorter draft on
+    # that layout would also discard the incumbent window and packed panels.
+    for option in options:
+        if codec == "phase" and option.keys() <= {"window", "mtp", "lookup", "cache"}:
+            option = current | option
+        if option != current:
+            yield option
+
+
+def propose(anchor, goal, proposal, context, fixed=None, *, stream_boost=False):
     capabilities = anchor["bunny_capabilities"]
     if proposal is not None:
         rows = _read(proposal, context, capabilities)
     else:
-        rows = (r for r in _suggest(anchor, goal) if r and
+        rows = (r for r in _neighbors(anchor, goal, stream_boost and can_adapt_mapped(anchor)) if r and
                 all(v in capabilities.get(k, ()) for k, v in r.items()))
     if fixed:
         # These settings belong to the deployment, including after a rollback.

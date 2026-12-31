@@ -218,7 +218,7 @@ class Pipeline {
 public:
     Pipeline(const Model& m,const ExecutionPlan& plan,const Request& req,unsigned cores,
              const std::function<bool()>& cancelled)
-        : table_(m,4096,plan.summary.ple_mapping_bytes,
+        : table_(m,plan.summary.ple_cache_bytes/PleTable::row_bytes,plan.summary.ple_mapping_bytes,
                  req.parallel==1 && plan.stages.size()==1 && plan.helpers.empty() &&
                  plan.summary.resident==blocks ? cores : 1),
           bridge_(plan.bridge),stride_(req.window*row_bytes),

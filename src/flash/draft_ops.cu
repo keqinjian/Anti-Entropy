@@ -3,7 +3,7 @@
 #include "backends/greedy.cuh"
 #include "backends/warp.cuh"
 #include <type_traits>
-#include "codec/matvec.detail.cuh"
+#include "codec/q6_rows.cuh"
 #include <cuda_runtime.h>
 
 #include "head_screen.cuh"
@@ -79,44 +79,8 @@ __global__ void map_token(const int* vocab,int* id) {
     if (*id>=0) *id=vocab[*id];
 }
 
-// Keep each vocabulary row contiguous for sparse RT reads. Its ten
-// blocks occupy 65 sectors, plus the half scales at the end of the tile.
-constexpr int head_blocks=channels/256;
-struct HeadTile {
-    struct Row {
-        struct Plane { unsigned lo[32]; unsigned short hi[32]; };
-        Plane bits[head_blocks];
-        signed char scales[head_blocks][16];
-    } rows[8];
-    __half d[8][head_blocks];
-};
-static_assert(sizeof(HeadTile)==8*head_blocks*sizeof(cuda::detail::Q6));
-
-__global__ void pack_tiles(HeadTile* tiles) {
-    const int row=threadIdx.y,lane=threadIdx.x;
-    constexpr int words=sizeof(HeadTile)/sizeof(unsigned);
-    __shared__ unsigned raw[words];
-    auto& tile=tiles[blockIdx.x];
-    for (int i=32*row+lane;i<words;i+=256) raw[i]=reinterpret_cast<const unsigned*>(&tile)[i];
-    __syncthreads();
-    auto& dst=tile.rows[row];
-    for (int b=0;b<head_blocks;++b) {
-        const auto& src=reinterpret_cast<const cuda::detail::Q6*>(raw)[row*head_blocks+b];
-        dst.bits[b].lo[lane]=src.lo[lane]|src.lo[32+lane]<<8|src.lo[64+lane]<<16|unsigned(src.lo[96+lane])<<24;
-        dst.bits[b].hi[lane]=src.hi[lane]|src.hi[32+lane]<<8;
-        if (lane<16) dst.scales[b][lane]=src.scales[lane];
-        if (!lane) tile.d[row][b]=src.d;
-    }
-}
-
-__device__ __forceinline__ float weight(const HeadTile* tiles,int id,int b,int plane,int lane) {
-    const auto& tile=tiles[id/8];
-    const auto& row=tile.rows[id%8];
-    const auto lo=row.bits[b].lo[lane]>>((plane/4*2+plane%2)*8+plane/2%2*4);
-    const auto hi=row.bits[b].hi[lane]>>(2*plane);
-    const float d=__half2float(tile.d[id%8][b])*row.scales[b][plane*2+lane/16];
-    return d*(int((lo&15)|((hi&3)<<4))-32);
-}
+constexpr int head_blocks = channels / 256;
+using HeadTile = cuda::q6_rows::Tile<head_blocks>;
 __device__ __forceinline__ float weight(const cuda::detail::Q6* w,int id,int b,int plane,int lane) {
     return cuda::detail::q6(w[id*head_blocks+b],plane,lane);
 }
@@ -165,7 +129,7 @@ void selected(cudaStream_t s,Matrix full,const int* ids,const float* prior,int c
 } // namespace
 
 void pack_head(cudaStream_t s,Byte* data,int count) {
-    pack_tiles<<<count/8,dim3(32,8),0,s>>>(reinterpret_cast<HeadTile*>(data));
+    cuda::q6_rows::pack_tiles<<<count/8,dim3(32,8),0,s>>>(reinterpret_cast<HeadTile*>(data));
 }
 
 void packed_head(cudaStream_t s,Matrix m,const float* x,float* y,int rows) {

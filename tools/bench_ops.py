@@ -13,12 +13,12 @@ import time
 
 if __package__:
     from .gguf_files import gguf_files
-    from .compare_engines import MATMUL_MODES
     from .local_service import check_benchmark_host
 else:
     from gguf_files import gguf_files
-    from compare_engines import MATMUL_MODES
     from local_service import check_benchmark_host
+
+CONTRACTS = {'hc':'hc-packed4-f32-v1', 'q8':'q8x4-digits3-v1'}
 
 def digest(path, partial=False):
     with path.open('rb') as f:
@@ -123,7 +123,41 @@ def replay_turn(a):
     return json.dumps(request, ensure_ascii=False, sort_keys=True).encode('utf-8')
 
 
-def select_ops(records):
+def stable_gain(left, right):
+    """Paired per-round measurements, indexed by layer and token count."""
+    if len(left) != len(right):
+        return False
+    faster = count = 0
+    for a, b in zip(left, right):
+        if (a['layer'], a['n']) != (b['layer'], b['n']) or a['median_us'] > 1.03*b['median_us']:
+            return False
+        for key in b:
+            if key.startswith('us_'):
+                count += 1
+                faster += a[key] < b[key]
+    return count >= 5 and 5*faster >= 3*count
+
+
+def panel_measurements(runs, choices):
+    """Prepacked verification is a storage decision; never set a raw HC ID for it."""
+    rows = []
+    for choice in choices:
+        if choice['op']!='hc':
+            continue
+        n = choice['n']
+        panel = [r for r in runs.get('panels', ()) if r['n']==n]
+        raw = [r for r in runs['records'] if r['op']=='hc' and r['n']==n and r['candidate']==choice['candidate']]
+        if not panel:
+            continue
+        elapsed = statistics.fmean(r['median_us'] for r in panel)
+        exact = all(r['exact'] for r in panel)
+        faster = exact and elapsed < 0.98*choice['median_us'] and stable_gain(panel,raw)
+        rows.append(dict(n=n, exact=exact, raw=choice['path'], raw_us=choice['median_us'],
+                         panel_us=elapsed, faster=faster))
+    return rows
+
+
+def select_ops(records, *, stable=False):
     """Count each measured layer and length once. Never trade output bits for speed."""
     paths = {'hc': {0: 'shared', 1: 'unrolled', 2: 'transpose', 3: 'local'},
              'q8': {0: 'fp32', 1: 'baseline', 2: 'mask', 3: 'pad', 4: 'split', 5: 'wide'}}
@@ -148,12 +182,16 @@ def select_ops(records):
                  for i, runs in candidates.items() if all(r['exact'] for r in runs)}
         if static not in times:
             raise ValueError(f'{op} static path failed bitwise verification at {sizes}')
+        def wins(i, reference):
+            if times[i] >= 0.98 * times[reference]:
+                return False
+            return not stable or stable_gain(candidates[i], candidates[reference])
+
         prebuilt = min((i for i in times if op!='hc' or i!=3), key=times.get)
-        winner = min(times, key=times.get)
-        if winner != prebuilt and times[winner] >= 0.98 * times[prebuilt]:
-            winner = prebuilt
-        if times[winner] >= 0.98 * times[static]:
-            winner = static
+        # A separately compiled kernel must also beat the fastest shipping one.
+        eligible = [i for i in times if wins(i,static)
+                    and (op!='hc' or i!=3 or wins(i,prebuilt))]
+        winner = min(eligible, key=times.get, default=static)
         choices.append(dict(op=op, m=m, n=sizes[0], sizes=sizes, retained=retained, graph=graph,
                             scratch=scratch, candidate=winner, path=paths[op][winner],
                             static_path=paths[op][static],
@@ -163,9 +201,9 @@ def select_ops(records):
 
 
 def write_ops(path, info):
-    contracts = {'hc':'hc-packed4-f32-v1', 'q8':'q8x4-digits3-v1'}
-    choices = select_ops(info['runs'][0]['records'])
-    info.update(choices=choices, contracts=contracts, minimum_gain=0.02)
+    sliced = info.get('capture') == 'weight-slice-v1'
+    choices = select_ops(info['runs'][0]['records'], stable=sliced)
+    info.update(choices=choices, contracts=CONTRACTS, minimum_gain=0.02)
     info['operators'] = {
         'hc': dict(n=[2,3], m=[260], k=8192, layout='Q8_0 / packed4 FP32', output='FP32 low and mix',
                    graph=True, scratch=0),
@@ -173,15 +211,23 @@ def write_ops(path, info):
                    graph=False, buckets='n <= 2048 or larger, complete or partial 64-row tile'),
     }
     path.parent.mkdir(parents=True, exist_ok=True)
+    if sliced:
+        info['verify_panel'] = panel_measurements(info['runs'][0], choices)
+        choices = [c for c in choices if c['path'] != c['static_path']]
+        info.update(overrides=len(choices), minimum_win_fraction=0.60, max_shape_slowdown=0.03)
     with path.open('x', encoding='ascii') as dest:
         print(info['binding'], len(choices), file=dest)
         for c in choices:
-            print(contracts[c['op']], *(c[k] for k in ('m','n','retained','graph','scratch','candidate')),
+            print(CONTRACTS[c['op']], *(c[k] for k in ('m','n','retained','graph','scratch','candidate')),
                   file=dest)
     info['table_sha256'] = digest(path)
 
 
 def main():
+    if __package__:
+        from .compare_engines import MATMUL_MODES
+    else:
+        from compare_engines import MATMUL_MODES
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--bench', type=Path, required=True)
     p.add_argument('--weights', type=Path, required=True)
@@ -204,9 +250,13 @@ def main():
     p.add_argument('--bunny', type=Path, metavar='TABLE',
                    help='calibrate HC (2/3 rows) and guarded Q8 (32+), export a new local AE_BUNNY_OPS table')
     p.add_argument('--both', action='store_true', help='measure both retained and temporary Q8 with --bunny')
+    p.add_argument('--slice', action='store_true', help='sample GGUF projections and embeddings without loading the full model')
+    p.add_argument('--cores', type=int, default=4)
     p.add_argument('--out', type=Path, required=True)
     a = p.parse_args()
     a.layers = a.layers or ([6,15] if a.bunny else [0,15,38])
+    if a.slice and (not a.bunny or a.prefix):
+        p.error('--slice requires --bunny without a prefix')
     if a.both and (not a.bunny or a.temporary):
         p.error('--both requires --bunny and excludes --temporary')
     if a.bunny:
@@ -249,15 +299,16 @@ def main():
     run(a)
 
 
-def run(a):
+def run(a, *, env=None, execute=subprocess.run, quiet=False):
     started = time.monotonic()
+    environment = os.environ if env is None else env
     shards = gguf_files(a.weights)
     if not shards:
         raise SystemExit('expected the directory of GGUF shards')
     info = dict(schema='ae.opbench/3', prefix=a.prefix, source_rev=a.source_rev,
                 binary_sha256=digest(a.bench), prompt_sha256=digest(a.prompt),
                 weights=[dict(file=w.name, bytes=w.stat().st_size, sample_sha256=digest(w,True)) for w in shards],
-                cuda_visible_devices=os.getenv('CUDA_VISIBLE_DEVICES'), cuda_device_order=os.getenv('CUDA_DEVICE_ORDER'),
+                cuda_visible_devices=environment.get('CUDA_VISIBLE_DEVICES'), cuda_device_order=environment.get('CUDA_DEVICE_ORDER'),
                 mode=a.mode, retain=not a.temporary, gpu=a.gpu, layers=a.layers, rounds=a.rounds,
                 clock='CUDA event microseconds, eager stream, 20ms minimum warmup, rotating order', runs=[])
     if a.session:
@@ -272,9 +323,16 @@ def run(a):
         info.update(schema='ae.opbench.bunny/1', shapes=a.shapes, retain='both' if a.both else not a.temporary,
                     validation='bitwise HC low+mix and valid Q8 prefix vs. complete tiles, padding untouched',
                     clock='CUDA event microseconds, rotating order, HC graph (24 norm+low+mix), Q8 eager')
+        if a.slice:
+            info.update(capture='weight-slice-v1', cores=a.cores,
+                        input='token embeddings and per-layer HC output, no hidden-state replay')
     for rows in a.rows:
         cmd = [a.bench.resolve(), a.weights, a.prompt, str(rows), a.mode, *map(str,a.layers),
                '--gpu', str(a.gpu), '--rounds', str(a.rounds)]
+        if a.slice:
+            cmd.append('--slice')
+        if a.cores!=4:
+            cmd.extend(['--cores', str(a.cores)])
         if a.session:
             cmd.extend(['--chat', str(a.replay['input_tokens']), str(a.replay['window'])])
             if a.decode_history:
@@ -293,7 +351,7 @@ def run(a):
         elif not a.temporary:
             cmd.append('--retain')
         check_benchmark_host()
-        raw = subprocess.run(cmd, capture_output=True, text=True, encoding='utf8', errors='replace')
+        raw = execute(cmd, env=env, capture_output=True, text=True, encoding='utf8', errors='replace')
         if raw.returncode:
             raise SystemExit(raw.stderr or f'benchmark exited {raw.returncode}')
         records = []
@@ -305,8 +363,19 @@ def run(a):
                 records.append({k:(v if k in ('op','path','reference','routes','committed') else float(v)) for k,v in record.items()})
         if not records:
             raise SystemExit('empty benchmark')
+        panels = []
+        if a.slice:
+            panels = [r for r in records if r['op']=='hc-panel']
+            records = [r for r in records if r['op']!='hc-panel']
+            rows = records[0]['rows']
+            info.update(requested_shapes=a.shapes, shapes=sorted({r['n'] for r in records}))
+            if not any(r['op']=='q8' for r in records):
+                info['retain'] = False
         info['runs'].append(dict(rows=rows, device=raw.stderr.strip(), records=records))
-        print(rows, len(records), 'records', flush=True)
+        if a.slice:
+            info['runs'][-1]['panels'] = panels
+        if not quiet:
+            print(rows, len(records), 'records', flush=True)
     if a.bunny:
         info['binding'], = (line.split('=',1)[1] for line in raw.stderr.splitlines()
                             if line.startswith('bunny_binding=bunny-ops-v1/'))
@@ -317,6 +386,7 @@ def run(a):
         info['baseline_sha256'] = digest(a.baseline)
     a.out.parent.mkdir(parents=True,exist_ok=True)
     a.out.write_text(json.dumps(info, indent=2, ensure_ascii=False)+'\n', encoding='utf8')
+    return info
 
 if __name__=='__main__':
     main()

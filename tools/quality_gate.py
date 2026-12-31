@@ -9,11 +9,13 @@ from pathlib import Path
 
 if __package__:
     from .compare_engines import identity
+    from .doctor import qwen4_receipt
     from .gguf_files import gguf_files
     from .local_service import benchmark_environment, launch, report_devices
     from .workflow_bench import capture, digest, ledger_check, source, user
 else:
     from compare_engines import identity
+    from doctor import qwen4_receipt
     from gguf_files import gguf_files
     from local_service import benchmark_environment, launch, report_devices
     from workflow_bench import capture, digest, ledger_check, source, user
@@ -564,6 +566,7 @@ def run(args, *, compact=False, recipe=None):
     records = {}
     with launch(args, env=benchmark_environment()) as server:
         plan = server.plan or {}
+        variant = qwen4_receipt(args.weights, plan)
         mode = plan.get('matmul', 'strict')
         requested = plan.get('boost_matmul') if args.matmul == 'boost' else args.matmul
         if args.matmul and mode != requested:
@@ -588,6 +591,7 @@ def run(args, *, compact=False, recipe=None):
                   matmul=mode, model=server.model, plan=server.plan, options=args.options, gpu=args.gpu,
                   startup_s=server.startup, effort=args.effort, max_tokens=args.max_tokens,
                   summary=summary, totals=stats, requests=records)
+    report.update(variant)
     if recipe:
         report.update(recipe=recipe, devices=report_devices(args.ae, server.plan))
     if args.baseline:

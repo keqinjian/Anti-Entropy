@@ -79,6 +79,7 @@ nx.register('overview', (() => {
         root.addEventListener('click', event => {
             const b = event.target.closest('[data-ov]');
             if (b?.dataset.ov === 'start') nxDeploy.start();
+            if (b?.dataset.ov === 'download') nxDownload.open();
             if (event.target.closest('#ov-probe')) nx.act('refresh');
             const row = event.target.closest('tr[data-id]');
             if (row) nxXray.detail(nx.state?.recent.find(r => r.id === row.dataset.id));
@@ -158,7 +159,7 @@ nx.register('overview', (() => {
         return html`<span class="deco-word" aria-hidden="true">INFERENCE</span>
             <div class="ov-copy">
                 <div class="state-en"><span class="tag ${st === 'ok' ? 'acc' : 'solid'}" data-tone="${L.serviceTone[st]}">${L.serviceEn[st] || st}</span>
-                    <span class="lab">AE / CORE · ${fmt.clock()}</span></div>
+                    <span class="lab">${nxOpt.weightLabel(plan) || 'AE / CORE'} · ${fmt.clock()}</span></div>
                 <h2>${title}</h2>${text}
                 ${svc.config && (!nxDeploy.clean(s) || svc.restart_required) ? html`<p class="note warn">${st === 'unloaded' ?
                     '下方显示待部署的配置。' : '部署页有新配置，下方仍显示运行中的资源分配。'}</p>` : ''}
@@ -186,8 +187,9 @@ nx.register('overview', (() => {
             <div class="host-row"><span class="lab">CUDA</span><span class="mono small">${h.cuda || '—'}</span><span></span></div>
             <div class="host-row"><span class="lab">引擎</span><span class="mono small ellipsis" title="${s.capabilities.engine}">${s.capabilities.engine || '未发现'}</span><span></span></div>
             <div class="host-row"><span class="lab">配置库</span><span class="small">${s.presets.length ? s.presets.length + ' 个已保存部署' : '暂无'}</span><span></span></div>
-            ${d && ['running','pausing','paused','error'].includes(d.status) ? html`<div class="host-row"><span class="lab">下载</span>
-                <div class="bar"><i class="acc" style="width:${fmt.pct(d.done, d.total)}%"></i></div><span>${fmt.dec(fmt.pct(d.done, d.total), 1)}%</span></div>` : ''}
+            ${d && ['running','pausing','paused','error'].includes(d.status) ? html`<div class="host-row"><span class="lab">${d.variant === 'iq3_xxs' ? 'IQ3' : 'Q6'} 下载</span>
+                <div class="bar"><i class="acc" style="width:${fmt.pct(d.done, d.total)}%"></i></div>
+                <button class="b sm" data-ov="download">${nxDownload.label(d)} · ${fmt.dec(fmt.pct(d.done, d.total), 1)}%</button></div>` : ''}
             <p class="note">内存上限 ${fmt.mibGiB(config.ram_mib)} GiB · 分配 ${budget} 个物理核</p>`;
     }
 

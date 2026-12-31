@@ -83,20 +83,10 @@ template<int K>
 __global__ void direct_window(const q6x4::Tile* a, const q6x4::Tile* b, const float* x,
                               float* y, const Routes* top) {
     constexpr int rows = 2048 * 512 / K, pitch = K / 256;
-    const int lane = threadIdx.x, first = blockIdx.y, row = blockIdx.x * 4 + threadIdx.y;
-    const int id = lane < gridDim.y ? top[lane / 8].ids[lane % 8] : -1;
-    const int expert = __shfl_sync(0xffffffffu, id, first);
-    unsigned mask = __ballot_sync(0xffffffffu, id == expert);
-    if (__ffs(mask) - 1 != first) return;
-
-    // The top-8 IDs are distinct within a token.
-    const int n = __popc(mask);
-    int order[4];
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        order[i] = __ffs(mask) - 1;
-        mask &= mask - 1;
-    }
+    const int row = blockIdx.x * 4 + threadIdx.y;
+    int expert, order[4];
+    const int n = direct_order(top, expert, order);
+    if (!n) return;
     const int bank = (expert * (rows / 4) + row) * pitch;
     y += 4 * row;
     if (n == 1) q6x4::dot<K, 1, K == 2048>(a, b, x, y, bank, order, 1);
@@ -146,7 +136,7 @@ __global__ void packed_q8(const Q8x4* w, const float* x, float* y, int cols, int
     const int row = (blockIdx.x * blockDim.y + threadIdx.y) * M;
     if (row >= rows) return;
     const int first = blockIdx.y * N, tiles = cols / 2048;
-    float sums[N * M] = {};
+    float sums[(N == 3 ? 4 : N) * M] = {};
     int base[N];
     #pragma unroll
     for (int i = 0; i < N; ++i) base[i] = (first + i < n ? first + i : 0) * cols + lane;
@@ -272,7 +262,7 @@ __device__ __forceinline__ void tile(const T* w, const float* x, float* y,
         int j = i < valid ? i : 0;
         base[i] = (order ? order[j] / divisor : j) * cols + lane;
     }
-    constexpr int span = std::is_same_v<T, Q6> ? 256 : 32;
+    constexpr int span = width<T> == 256 ? 256 : 32;
     // Only the single-channel fallback can have an incomplete last warp.
     const int limit = cols - (M == 1 && !exchange ? lane : 0);
     auto step = [&](int k) {
@@ -284,7 +274,7 @@ __device__ __forceinline__ void tile(const T* w, const float* x, float* y,
             #pragma unroll
             for (int r = 0; r < M; ++r) {
                 float v;
-                if constexpr (std::is_same_v<T, Q6>) v = q6(w[r * pitch + k / 256], p, lane);
+                if constexpr (span == 256) v = plane_value(w[r * pitch + k / 256], p, lane);
                 else v = value(w + r * pitch, k + lane);
                 #pragma unroll
                 for (int i = 0; i < N; ++i) sums[i * M + r] = fmaf(v, xv[i], sums[i * M + r]);
@@ -338,12 +328,15 @@ void launch_q8(const Q8* w, const float* x, float* y, int cols, int rows, int n,
 
 // In short verification windows, tiling eight tokens wastes most of the
 // register file. Use the actual count and two channels per warp.
-template<int N, class T>
-__global__ void small_dense(const T* w, const float* x, float* y,
+template<int N, class T, bool fixed = false>
+__global__ void small_dense(const T* __restrict__ w, const float* __restrict__ x, float* __restrict__ y,
                             int cols, int rows, int pitch) {
     const int row = 2 * (blockIdx.x * warps + threadIdx.y);
-    if (row < rows)
+    if constexpr (fixed) {
+        tile<2, N>(w + row * 8, x, y + row, 2048, rows, 8, N, nullptr, 1);
+    } else if (row < rows) {
         tile<2, N>(w + row * pitch, x, y + row, cols, rows, pitch, N, nullptr, 1);
+    }
 }
 
 // All vocabulary rows use the same few hidden vectors. Reuse them across
@@ -389,21 +382,20 @@ void launch_small(const T* w, const float* x, float* y, int cols, int rows, cuda
 // For short verification batches there are far more expert IDs than routes.
 // Invert offsets cooperatively in two ballot rounds, then assign one CTA
 // stripe to the first route of each group of up to four.
-template<int M>
-__global__ void short_routed(const Q6* w, const float* x, float* y,
+template<int M, bool direct = false, class T>
+__global__ void short_routed(const T* w, const float* x, float* y,
                              int cols, int rows, int pitch, const int* offsets,
-                             const int* order, const int* slots, int divisor) {
-    const int first = blockIdx.y;
-    const int e = bucket<false>(offsets, first);
-    if ((first - offsets[e]) % 4) return;
+                             const int* order, const int* slots, int divisor, const Routes* top = nullptr) {
+    int e, local[4];
+    const int n = short_group<direct>(top, offsets, order, e, local);
+    if (!n) return;
     const int slot = slots ? slots[e] : e;
     const int row = (blockIdx.x * warps + threadIdx.y) * M;
     if (slot < 0 || row >= rows) return;
     w += (std::size_t(slot) * rows + row) * pitch;
-    const int n = offsets[e + 1] - first;
-    if (n == 1) tile<M, 1, true>(w, x, y + row, cols, rows, pitch, n, order + first, divisor);
-    else if (n == 2) tile<M, 2, true>(w, x, y + row, cols, rows, pitch, n, order + first, divisor);
-    else tile<M, 4, true>(w, x, y + row, cols, rows, pitch, n, order + first, divisor);
+    if (n == 1) tile<M, 1, true>(w, x, y + row, cols, rows, pitch, n, order, divisor);
+    else if (n == 2) tile<M, 2, true>(w, x, y + row, cols, rows, pitch, n, order, divisor);
+    else tile<M, 4, true>(w, x, y + row, cols, rows, pitch, n, order, divisor);
 }
 
 template<int M, int N = 8, class T>
@@ -502,7 +494,12 @@ void multiply(Encoding type, const void* weights, const float* x, float* y,
     }
     detail::dispatch(type, [=](auto p) {
         const auto* w = static_cast<decltype(p)>(weights);
-        if constexpr (std::is_same_v<decltype(p), const Q6*>) {
+        using T = std::decay_t<decltype(*p)>;
+        constexpr bool q6 = std::is_same_v<T, Q6>;
+        // Four channels of affine/IQ planes raise live state to 168 registers
+        // per lane on Ada. Two channels still share every activation load.
+        constexpr int channels = width<T> == 256 && !q6 ? 2 : 4;
+        if constexpr (q6) {
             // n counts routes, eight per input token. Keep the short-window
             // path below for decode and small verification batches.
             if (offsets && n >= 128 && reinterpret_cast<std::uintptr_t>(x) % alignof(float4) == 0) {
@@ -511,19 +508,33 @@ void multiply(Encoding type, const void* weights, const float* x, float* y,
                 if (cols == 512 && rows == 2048 && divisor == 1)
                     return q6x4::launch<512>(w, x, y, n, offsets, order, stream, slots);
             }
-            if (offsets && n <= 64 && rows % 4 == 0) {
-                const int blocks_x = (rows + warps * 4 - 1) / (warps * 4);
-                short_routed<4><<<dim3(blocks_x, n), dim3(32, warps), 0, stream>>>(
+        }
+        if constexpr (q6 || std::is_same_v<T,Q5>) {
+            // Eight native blocks per channel. Fixed K lets short MTP
+            // projections fold every activation offset at compile time.
+            if (!offsets && cols == 2048 && rows >= 8192 && rows < 65536 &&
+                rows % (2 * warps) == 0 && (n == 2 || n == 3)) {
+                auto kernel = n == 2 ? small_dense<2,T,true> : small_dense<3,T,true>;
+                kernel<<<rows / (2 * warps),dim3(32,warps),0,stream>>>(w,x,y,cols,rows,8);
+                return;
+            }
+        }
+        if constexpr (q6 || std::is_same_v<T, Q4>) {
+            if (offsets && n <= 64 && rows % channels == 0) {
+                const int blocks_x = (rows + warps * channels - 1) / (warps * channels);
+                short_routed<channels><<<dim3(blocks_x, n), dim3(32, warps), 0, stream>>>(
                     w, x, y, cols, rows, detail::blocks(p, cols), offsets, order, slots, divisor);
                 return;
             }
-        } else if (!offsets && n <= 4 && rows % 2 == 0 && cols % 32 == 0) {
+        }
+        if (!offsets && n <= 4 && rows % 2 == 0 && cols % 32 == 0 &&
+            (!q6 || (cols == 2048 && rows >= 65536))) {
             if (n == 2) return launch_small<2>(w, x, y, cols, rows, stream);
             if (n == 3) return launch_small<3>(w, x, y, cols, rows, stream);
             return launch_small<4>(w, x, y, cols, rows, stream);
         }
-        if (rows % 4 == 0 && cols % 32 == 0)
-            launch<4>(w, x, y, cols, rows, n, offsets, order, slots, divisor, stream);
+        if (rows % channels == 0 && cols % 32 == 0)
+            launch<channels>(w, x, y, cols, rows, n, offsets, order, slots, divisor, stream);
         else
             launch<1>(w, x, y, cols, rows, n, offsets, order, slots, divisor, stream);
     });
@@ -556,6 +567,19 @@ void gather_q6_tiles(void* dst, const void* bank, Q6PanelSlots slots,
     const dim3 grid(tiles_per_expert, 256);
     if (cols == 2048) gather_panel<8><<<grid, 128, 0, stream>>>(dst, bank, slots);
     else gather_panel<2><<<grid, 128, 0, stream>>>(dst, bank, slots);
+}
+
+void down_slots_q6(const void* down, const float* hidden, float* y, int n,
+                   const Routes* top, const int* slots, cudaStream_t stream) {
+    short_routed<4, true><<<dim3(2048 / (4 * warps), n * 8), dim3(32, warps), 0, stream>>>(
+        static_cast<const Q6*>(down), hidden, y, 512, 2048, 2, nullptr, nullptr, slots, 1, top);
+}
+
+void volta_q6x4(const void* weights, const void* up, const float* x, float* y,
+                int n, const Routes* top, cudaStream_t stream) {
+    const auto run = up ? q6x4::short_routes<2048, true> : q6x4::short_routes<512, true>;
+    run<<<dim3(up ? 64 : 128, n * 8), dim3(32, 4), 0, stream>>>(
+        static_cast<const q6x4::Tile*>(weights), static_cast<const q6x4::Tile*>(up), x, y, top);
 }
 
 void gated_q6x4(const void* gate, const void* up, const float* x, float* hidden,
@@ -632,6 +656,7 @@ void matmul(Encoding type, const void* weights, const float* x, float* y,
         // Keep one channel for narrow grids where CTA count limits occupancy.
         if (rows >= 8192 && rows % 8 == 0) {
             if (n == 2) return launch_packed<2, 2>(w, x, y, cols, rows, n, stream);
+            if (n == 3 && rows >= 65536) return launch_packed<3, 4>(w, x, y, cols, rows, n, stream);
             if (n <= 4) return launch_packed<4, 8>(w, x, y, cols, rows, n, stream);
             return launch_packed<8, 4>(w, x, y, cols, rows, n, stream);
         }

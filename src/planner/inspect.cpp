@@ -1,4 +1,5 @@
 #include "planner/inspect.hpp"
+#include "codec/ple.hpp"
 #include <algorithm>
 #include <charconv>
 #include <iostream>
@@ -194,12 +195,19 @@ void print_plan(const Host& host, const Limits& b, const Model& m, std::string_v
          << quote(std::string(file.begin(),file.end())) << ",\"offset\":" << t.offset
          << ",\"bytes\":" << t.bytes << ",\"type\":" << quote(t.type) << ",\"dims_fastest_first\":[";
     for (size_t i=0;i<t.dims.size();++i) cout << (i?",":"") << t.dims[i];
-    const bool ple = t.type=="Q8_0" && t.dims.size()==2 && t.dims[0]==128 && t.dims[1]>=rows;
-    cout << "]},\"path_support\":" << quote(ple ? "q8_0_rows_f32_exact" : "metadata_only");
-    if (!ple) { cout << "}\n"; return; }
-    const uint64_t raw=rows*136ull, expanded=rows*512ull;
+    const auto stride=PleTable::source_stride(t);
+    if (!stride || t.dims[1]<rows) {
+        cout << "]},\"path_support\":\"metadata_only\"}\n";
+        return;
+    }
+    const auto support=t.type=="IQ4_NL" ? "iq4_nl_rows_f32_exact" : "q8_0_rows_f32_exact";
+    cout << "]},\"path_support\":" << quote(support);
+    const uint64_t packed=rows*sizeof(Packed), expanded=rows*512ull;
+    // The file reader widens a single IQ4_NL row at a time. GPU uploads
+    // use the same Q8_0 tiles and scratch space for both source formats.
+    const auto host_rows=packed+(stride==sizeof(Packed) ? 0 : stride);
     auto gap=[](uint64_t need,uint64_t have){ return need>have ? need-have : 0; };
-    cout << ",\"rows\":" << rows << ",\"payload_bytes\":" << raw
+    cout << ",\"rows\":" << rows << ",\"payload_bytes\":" << rows*stride << ",\"packed_bytes\":" << packed
          << ",\"ordered\":true,\"work\":\"one_row_batch\",\"candidates\":[";
     first=true;
     auto candidate=[&](std::string_view path,int id,uint64_t capacity,uint64_t host_bytes,
@@ -218,14 +226,14 @@ void print_plan(const Host& host, const Limits& b, const Model& m, std::string_v
              << ",\"pinned_short\":" << pin_gap << ",\"vram_short\":" << vram_gap
              << ",\"status\":" << quote(reason) << ",\"elapsed_ms\":null}";
     };
-    candidate("cpu_reference",-1,0,raw+expanded,0,0,0,true);
+    candidate("cpu_reference",-1,0,host_rows+expanded,0,0,0,true);
     for (size_t i=0;i<b.gpus.size();++i) {
         int id=b.gpus[i];
         auto d=std::find_if(host.devices.begin(),host.devices.end(),[&](auto& dev){return dev.ordinal==id;});
         bool ok=d!=host.devices.end();
         auto cap=ok ? gpu_budget(*d,b.caps[i],b.reserve) : 0;
-        candidate("cpu_expand_upload",id,cap,raw+expanded,expanded,expanded,expanded,ok);
-        candidate("compact_upload",id,cap,raw,raw,raw+expanded,raw,ok);
+        candidate("cpu_expand_upload",id,cap,host_rows+expanded,expanded,expanded,expanded,ok);
+        candidate("compact_upload",id,cap,host_rows,packed,packed+expanded,packed,ok);
     }
     cout << "],\"rule\":\"filter gaps, minimize transfer for the same destination; latency unmeasured\"}\n";
 }

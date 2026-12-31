@@ -8,7 +8,10 @@ namespace ae::codec {
 // boundary. Resident panels keep their addresses across all requests.
 struct PullMap {
     struct Entry { int slot, last; float frequency, priority; };
-    struct Counters { uint64_t loads, misses, layers, swaps, host_gates, late_gates, gate_batches, down_hits; };
+    struct Counters {
+        uint64_t loads, misses, layers, swaps, host_gates, late_gates, gate_batches, down_hits;
+        uint64_t packed_bytes;
+    };
 
     static constexpr int routes=8, max_rows=3;
     struct State {
@@ -86,6 +89,8 @@ struct PullBank {
     void* work;
     unsigned work_slots;
     int transient=0;
+    // A mixed GGUF has tightly packed source rows and a padded device bank.
+    unsigned packed[3]={};
 };
 
 // The CPU only writes raw FP32 dot products. Activation and down remain

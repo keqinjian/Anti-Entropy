@@ -112,7 +112,7 @@ def windows_memory():
     return {}
 
 
-def inventory(raw):
+def inventory(raw, *, variant="q6_k_xl"):
     host = json.loads(raw)
     cards = []
     for row in host["devices"]:
@@ -136,11 +136,11 @@ def inventory(raw):
             from studio_recommend import qwen4_readiness
     except ImportError:
         return check("devices", "warning", "未找到本机推荐模块，请完整解压工具目录。", **details)
-    advice = qwen4_readiness(host, host["devices"])
+    advice = qwen4_readiness(host, host["devices"], variant=variant)
     return check("devices", advice["status"], advice["message"], **details)
 
 
-def engine_checks(engine):
+def engine_checks(engine, *, variant="q6_k_xl"):
     if local_service is None:
         yield check("engine", "blocked", "缺少主机检查模块。请完整解压工具目录，已跳过原生命令。")
         return
@@ -166,7 +166,7 @@ def engine_checks(engine):
         else:
             yield check(stage, "ok", "引擎可启动，包含工作台所需功能。", **fields)
         stage = "devices"
-        yield inventory(native(engine, "devices", env))
+        yield inventory(native(engine, "devices", env), variant=variant)
     except RuntimeError:
         yield check(stage, "blocked", "已暂停原生命令。请检查 PAUSE-CUDA 标记及进程是否至少可用两个逻辑 CPU。")
     except subprocess.TimeoutExpired:
@@ -184,14 +184,14 @@ def weights_check(path, *, require_qwen4=False):
         if __package__:
             from . import gguf_qwen4
             from .gguf_files import gguf_files
-            from .studio_weights import SHARDS
+            from .studio_weights import VARIANTS, shards
         else:
             import gguf_qwen4
             from gguf_files import gguf_files
-            from studio_weights import SHARDS
+            from studio_weights import VARIANTS, shards
     except ImportError:
         return check("weights", "blocked", "缺少权重检查模块。请完整解压工具目录后再试。")
-    known = {name.lower(): size for name, size, _ in SHARDS}
+    known = {name.lower(): (kind, size) for kind in VARIANTS for name, size, _ in shards(kind)}
     try:
         if not path.is_file() and not path.is_dir():
             return check("weights", "blocked", "未找到权重。请指定本机 GGUF 文件或分片目录。")
@@ -201,15 +201,22 @@ def weights_check(path, *, require_qwen4=False):
         if path.is_dir() and set(files) != set(gguf_files(files[0])):
             return check("weights", "blocked", "目录混有多组权重，请直接指定目标模型的一片 GGUF。")
         parts = [(file, file.stat().st_size) for file in files]
+        named = set()
         for file, length in parts:
-            if length != known.get(file.name.lower(), length):
+            if not (expected := known.get(file.name.lower())):
+                continue
+            kind, size = expected
+            named.add(kind)
+            if length != size:
                 return check("weights", "blocked", "预览版 Qwen4 分片大小不符。请保留已有文件并检查下载进度与版本。")
-        required = require_qwen4 or any(file.name.lower() in known for file in files)
         details = dict(shards=len(files), total_mib=sum(length for _, length in parts) >> 20)
-        if gguf_qwen4.matches(parts, required=required):
-            count = len(gguf_qwen4.TENSORS)
-            message = f"Qwen4 35B A3B UD-Q6_K_XL 元数据和 {count} 个张量布局通过检查。未计算完整哈希。"
-            return check("weights", "ok", message, model_id="qwen4-35b-a3b", quantization="UD-Q6_K_XL",
+        if variant := gguf_qwen4.identify(parts, required=require_qwen4 or bool(named)):
+            if named and named != {variant}:
+                return check("weights", "blocked", "Qwen4 分片名称与实际量化版本不符。请核对下载来源。")
+            count = len(gguf_qwen4.LAYOUTS[variant])
+            label = VARIANTS[variant]
+            message = f"Qwen4 35B A3B {label} 元数据和 {count} 个张量布局通过检查。未计算完整哈希。"
+            return check("weights", "ok", message, model_id="qwen4-35b-a3b", quantization=label, variant=variant,
                          nextn=True, tensors=count, **details)
         return check("weights", "ok", "文件头和分片编号检查通过。请在手动预览中确认模型兼容性。", **details)
     except gguf_qwen4.Incompatible as error:
@@ -222,6 +229,18 @@ def weights_check(path, *, require_qwen4=False):
         return check("weights", "blocked", "无法读取权重。请检查文件位置和读取权限。")
 
 
+def qwen4_receipt(path, plan=None):
+    """Attach the on-disk variant to local tests without changing the public benchmark."""
+    if plan is not None and plan.get("model_id") != "qwen4-35b-a3b":
+        return {}
+    result = weights_check(path, require_qwen4=True)
+    if result["status"] != "ok":
+        raise ValueError(result["message"])
+    if plan is not None and plan.get("variant", "q6_k_xl") != result["variant"]:
+        raise ValueError("引擎与 GGUF 量化版本不符，请核对所选权重和引擎版本。")
+    return {key: result[key] for key in ("variant", "quantization")}
+
+
 def diagnose(ae=None, weights=None):
     bits = struct.calcsize("P") * 8
     platform = {"win32": "Windows", "linux": "Linux", "darwin": "macOS"}.get(sys.platform, "other")
@@ -231,14 +250,15 @@ def diagnose(ae=None, weights=None):
         check("platform", "ok" if platform == "Windows" and bits == 64 else "warning",
               "预览包在 Windows x64 上验证。", system=platform, python_bits=bits),
     ]
+    weight = weights_check(weights) if weights is not None else {}
     try:
-        checks.extend(engine_checks(ae or find_engine()))
+        checks.extend(engine_checks(ae or find_engine(), variant=weight.get("variant", "q6_k_xl")))
     except OSError:
         checks.append(check("engine", "blocked", "无法检查引擎或运行库。请确认文件位置和读取权限。"))
     if os.name == "nt" and not any("ram_mib" in row for row in checks):
         checks[1].update(windows_memory())
-    if weights is not None:
-        checks.append(weights_check(weights))
+    if weight:
+        checks.append(weight)
     status = max((row["status"] for row in checks), key=("ok", "warning", "blocked").index)
     return dict(schema=SCHEMA, status=status, checks=checks)
 

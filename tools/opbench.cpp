@@ -7,6 +7,7 @@
 #include "opbench_state.hpp"
 #include "opbench_oracle.hpp"
 #include "opbench_bunny.hpp"
+#include "opbench_slice.hpp"
 #ifdef AE_SERVER
 #include "server/protocol.hpp"
 #endif
@@ -207,7 +208,16 @@ struct Probe : qwen::detail::OperatorProbe {
                 impl.down(l.experts[2].data,hidden.data<float>(),y,n,w.top,w.offsets,w.order,s);
             }});
         };
-        if (path.math==RoutedMath::f16) {
+        if (!packed && (path.math==RoutedMath::i8x2 || path.math==RoutedMath::i8x3)) {
+            const char* label=path.math==RoutedMath::i8x2 ? "q6-slot-i8x2" : "q6-slot-i8x3";
+            gates.push_back({label,[&](float* y) {
+                for (int p:{0,1})
+                    path.slot_projection(p,l.experts[p].data,w.x,y,n,w.top,w.offsets,w.order,nullptr,s);
+            }});
+            downs.push_back({label,[&](float* y) {
+                path.slot_projection(2,l.experts[2].data,hidden.data<float>(),y,n,w.top,w.offsets,w.order,nullptr,s);
+            }});
+        } else if (path.math==RoutedMath::f16) {
             gates.push_back({"q6-f16",[&](float* y){gate_raw(y,path);}});
             downs.push_back({"q6-f16",[&](float* y){raw(2,y,path);}});
         } else if (path.math==RoutedMath::i8) {
@@ -226,21 +236,29 @@ struct Probe : qwen::detail::OperatorProbe {
 };
 }
 
+#ifdef _WIN32
+int wmain(int argc,wchar_t** argv) try {
+#else
 int main(int argc,char** argv) try {
+#endif
     if (argc<6) throw std::invalid_argument(
-        "ae_opbench WEIGHTS PROMPT ROWS MODE LAYER... [--rounds N] [--gpu ID] [--retain | --state] [--bunny N] [--prefix N] [--chat TOKENS WINDOW] [--draft MTP LOOKUP AUTO] [--turn INPUT OUTPUT LIMIT PROPOSED ACCEPTED BATCHES]");
+        "ae_opbench WEIGHTS PROMPT ROWS MODE LAYER... [--rounds N] [--gpu ID] [--cores N] [--retain | --both | --state] [--bunny N] [--slice] [--prefix N] [--chat TOKENS WINDOW] [--draft MTP LOOKUP AUTO] [--turn INPUT OUTPUT LIMIT PROPOSED ACCEPTED BATCHES]");
     Probe probe;
     probe.rows=std::stoi(argv[3]);
-    probe.mode=parse_matmul(argv[4]);
+    probe.mode=parse_matmul(std::filesystem::path(argv[4]).string());
     struct Turn {
         unsigned input,output,limit,proposed,accepted,batches;
     };
     std::vector<Turn> history;
     Request r;
+    bool slice=false;
+    unsigned cores=4;
     int device=0,request_tokens=0,window=0;
     for (int i=5;i<argc;++i) {
-        const std::string_view arg=argv[i];
+        const auto arg=std::filesystem::path(argv[i]).string();
         if (arg=="--gpu" && i+1<argc) device=std::stoi(argv[++i]);
+        else if (arg=="--slice") slice=true;
+        else if (arg=="--cores" && i+1<argc) cores=std::stoul(argv[++i]);
         else if (arg=="--rounds" && i+1<argc) probe.rounds=std::stoi(argv[++i]);
         else if (arg=="--bunny" && i+1<argc) probe.shapes.push_back(std::stoi(argv[++i]));
         else if (arg=="--chat" && i+2<argc) {
@@ -279,9 +297,22 @@ int main(int argc,char** argv) try {
         throw std::invalid_argument("--state uses strict mode without --retain");
     if (!probe.state && probe.mode==MatmulMode::strict && !probe.retain)
         throw std::invalid_argument("strict comparison requires --retain");
-    std::ifstream f(argv[2],std::ios::binary);
+    if (slice && (probe.shapes.empty() || probe.prefix || request_tokens || !history.empty()))
+        throw std::invalid_argument("--slice requires --bunny without session replay");
+    if (cores<2) throw std::invalid_argument("CUDA calibration needs at least two CPU cores");
+    limit_cores(cores);
+    std::ifstream f(std::filesystem::path(argv[2]),std::ios::binary);
     if (!f) throw std::runtime_error("cannot read workload");
     auto model=read_model(std::array{std::filesystem::path(argv[1])});
+    // Only the full comparison replays the raw Q6_K and Q6x4 kernels.
+    // Check all three matrices before allocating a device or timing a trial.
+    if (!probe.state && probe.shapes.empty()) {
+        for (int layer:probe.layers) for (auto name:{"ffn_gate_exps","ffn_up_exps","ffn_down_exps"}) {
+            const auto& t=model.find("blk."+std::to_string(layer)+"."+name+".weight");
+            if (t.type!="Q6_K")
+                throw std::invalid_argument("expert comparison requires Q6_K, found "+t.type+" in "+t.name);
+        }
+    }
     probe.model=&model;
     qwen::Tokenizer tokenizer(model.parts.front());
     std::string prompt{std::istreambuf_iterator<char>(f),{}};
@@ -321,14 +352,25 @@ int main(int argc,char** argv) try {
     r.window=window?window:(probe.prefix?4096:probe.rows);
     r.sgemm=true;
     Limits lim;
-    lim.cores=4;
+    lim.cores=cores;
     lim.ram=24576*MiB;
     lim.gpus={device};
     lim.caps={UINT64_MAX};
-    limit_cores(lim.cores);
     auto host=ae::probe(lim.gpus);
     if (host.devices.empty()) throw std::runtime_error("selected GPU unavailable");
     const auto& gpu=host.devices.front();
+    if (slice) {
+        if (auto mode=boost_matmul(model,host,lim,r))
+            std::cerr<<"bunny_boost="<<matmul_name(*mode)<<'\n';
+        if (gpu.sm<80) {
+            // Volta's paired FP16 and Turing's staged prefill both omit
+            // Q8x4 digits. Their short HC verification still uses FP32.
+            std::erase_if(probe.shapes,[](int n){ return n>=32; });
+            if (probe.shapes.empty()) throw std::runtime_error("select --bunny 2 or 3 for this GPU");
+            r.ids.resize(32);
+            probe.rows=32;
+        }
+    }
     int driver=0,runtime=0;
     check(cudaDriverGetVersion(&driver));
     check(cudaRuntimeGetVersion(&runtime));
@@ -340,6 +382,24 @@ int main(int argc,char** argv) try {
     for (int id:r.ids) key=key*1000003+id;
     std::cerr<<gpu.name<<" sm_"<<gpu.sm<<" PCI "<<gpu.pci<<" driver_api="<<driver
              <<" runtime="<<runtime<<" cublas="<<major<<'.'<<minor<<'.'<<patch<<" input_key="<<key<<'\n';
+    if (!probe.shapes.empty()) {
+        std::cerr<<"bunny_binding="<<ae::cuda::bunny::binding(device)<<'\n';
+        std::cout<<"layer,rows,op,candidate,n,m,k,retained,graph,scratch,exact,median_us,p95_us";
+    } else if (probe.state)
+        std::cout<<"layer,rows,op,path,prefix,reference,committed,median_us,p95_us,restore_median_us";
+    else
+        std::cout<<"layer,rows,op,path,n,m,k,active,bucket_p50,bucket_p95,bucket_max,median_us,p95_us,tflops,rel_l2,max_abs,fp64_sample_rel_l2,reference,routes";
+    for (int i=0;i<probe.rounds;++i) std::cout<<",us_"<<i+1;
+    if (probe.state) for (int i=0;i<probe.rounds;++i) std::cout<<",restore_us_"<<i+1;
+    std::cout<<'\n'<<std::setprecision(9);
+    if (slice) {
+        const auto budget=(probe.rows<1024 ? 512 : probe.rows<=2048 ? 768 : 1024)*MiB;
+        require_budget("VRAM",budget,gpu.free);
+        require_budget("RAM",budget,host.free_ram);
+        check(cudaSetDevice(device));
+        bench::calibrate_slices(model,r.ids,probe.layers,probe.shapes,probe.rounds,probe.retain,probe.both);
+        return 0;
+    }
     Callbacks cb;
     cb.on_plan=[](const auto& p) {
         if (p.resident!=40) throw std::runtime_error("operator capture requires resident weights");
@@ -366,16 +426,6 @@ int main(int argc,char** argv) try {
         if (engine.run(warm).cached_tokens!=cached)
             throw std::runtime_error("prefix did not extend the reconstructed history");
     }
-    if (!probe.shapes.empty()) {
-        std::cerr<<"bunny_binding="<<ae::cuda::bunny::binding(device)<<'\n';
-        std::cout<<"layer,rows,op,candidate,n,m,k,retained,graph,scratch,exact,median_us,p95_us";
-    } else if (probe.state)
-        std::cout<<"layer,rows,op,path,prefix,reference,committed,median_us,p95_us,restore_median_us";
-    else
-        std::cout<<"layer,rows,op,path,n,m,k,active,bucket_p50,bucket_p95,bucket_max,median_us,p95_us,tflops,rel_l2,max_abs,fp64_sample_rel_l2,reference,routes";
-    for (int i=0;i<probe.rounds;++i) std::cout<<",us_"<<i+1;
-    if (probe.state) for (int i=0;i<probe.rounds;++i) std::cout<<",restore_us_"<<i+1;
-    std::cout<<'\n'<<std::setprecision(9);
     Probe::active=&probe;
     const auto completion=engine.run(r);
     Probe::active=nullptr;

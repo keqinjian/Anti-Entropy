@@ -290,6 +290,19 @@ class StudioTest(unittest.TestCase):
             app.preset("delete_config", dict(name="daily"))
             self.assertEqual(app.presets, [])
 
+    def test_embedding_can_close_the_last_residency_gap(self):
+        plan = dict(model_id=studio_runtime.QWEN, stages=[dict(gpu=0, end=40)], parallel=1,
+                    matmul="guarded", mapped_embedding_bytes=540344320, mapped_expert_bytes=0,
+                    resident_expert_layers=40, max_expert_h2d_per_step=0,
+                    expert_cache_bytes=1024, expert_full_bytes=1024, elastic_slots=0)
+        for mode in ("elastic", "mapped"):
+            studio_bunny.check_codec(dict(plan, codec_policy=mode), mode)
+            for change in (dict(mapped_embedding_bytes=0), dict(resident_expert_layers=39), dict(cpu_gate_slots=4)):
+                with self.assertRaises(studio_runtime.Error):
+                    studio_bunny.check_codec(dict(plan, codec_policy=mode) | change, mode)
+        with self.assertRaises(studio_runtime.Error):
+            studio_bunny.check_codec(dict(plan, codec_policy="adaptive"), "adaptive")
+
     def test_phase_modes_require_a_capable_engine_and_explicit_fused_choice(self):
         gpu = dict(gpu=0, sm=70)
         plan = dict(model_id=studio_runtime.QWEN, stages=[dict(gpu=0)], parallel=1, sgemm=True,
@@ -422,14 +435,15 @@ class StudioTest(unittest.TestCase):
                     cpu_gate_slots=1, mapped_expert_bytes=1, parallel=1, mtp_max=0, lookup_max=0, adaptive_mtp=False,
                     stages=[dict(gpu=i, bytes=6 << 30) for i in (1, 0)], vram_bytes=12 << 30)
         studio_runtime.check_inference(dual, plan)
-        for depth in ("1", "2"):
+        for depth in ("1", "2", "auto"):
             draft = studio_runtime.configuration(dict(dual, inference=dict(opts, mtp=depth)), HOST, cards)
             args = studio_runtime.serve_args("ae", draft, model_id=studio_runtime.QWEN)
             for key, value in (("--cpu-experts", "1"), ("--mtp", depth), ("--lookup", "0"), ("--matmul", "strict")):
                 self.assertEqual(args[args.index(key) + 1], value)
-            active = dict(plan, mtp_max=int(depth), cpu_gate_workers=draft["cores"] - 1)
+            active = dict(plan, mtp_max=2 if depth == "auto" else int(depth), adaptive_mtp=depth == "auto",
+                          cpu_gate_workers=draft["cores"] - 1)
             studio_runtime.check_inference(draft, active)
-            for change in (dict(mtp_max=0), dict(adaptive_mtp=True), dict(batch_verify=True), dict(lookup_max=1),
+            for change in (dict(mtp_max=0), dict(adaptive_mtp=depth != "auto"), dict(batch_verify=True), dict(lookup_max=1),
                            dict(cpu_gate_workers=draft["cores"] - 2), dict(codec_policy="adaptive")):
                 with self.assertRaises(studio_runtime.Error):
                     studio_runtime.check_inference(draft, dict(active, **change))
@@ -458,7 +472,7 @@ class StudioTest(unittest.TestCase):
         for change in (dict(cores=3), dict(parallel=2), dict(codec_policy="adaptive"),
                        dict(gpus=grants, parallel=2, kv_pool_tokens=65536, context=65536),
                        dict(inference=dict(opts, cpu_experts=5)), dict(inference=dict(opts, lookup=1)),
-                       dict(inference=dict(opts, mtp="auto")), dict(inference=dict(opts, mtp="engine")),
+                       dict(inference=dict(opts, mtp="auto", lookup=1)), dict(inference=dict(opts, mtp="engine")),
                        dict(inference=dict(opts, mtp="3")), dict(inference=dict(opts, mtp="2", batch_verify=True)),
                        dict(inference=dict(opts, mtp="1", prefill_helper=True)), dict(inference=dict(opts, wide_cache=True)),
                        dict(inference=dict(opts, matmul=studio_runtime.PERFORMANCE))):
@@ -686,7 +700,7 @@ class StudioTest(unittest.TestCase):
         self.assertNotIn("--prefill-helper", cmd)
         with self.assertRaises(studio_runtime.Error):
             studio_runtime.serve_args(self.ae, cfg, self.root)
-        plan = dict(model_id=studio_runtime.QWEN, adaptive_mtp=True, lookup_max=15,
+        plan = dict(model_id=studio_runtime.QWEN, adaptive_mtp=True, mtp_max=2, lookup_max=15,
                     prefill_window=4096, projection_cache_bytes=0)
         studio_runtime.check_inference(cfg, plan)
         with self.assertRaises(studio_runtime.Error):
@@ -722,7 +736,8 @@ class StudioTest(unittest.TestCase):
         self.assertIn("--sgemm", args)
         for flag, value in (("--parallel", "8"), ("--window", "4096"), ("--mtp", "auto"), ("--lookup", "7")):
             self.assertEqual(args[args.index(flag)+1], value)
-        plan = dict(model_id=studio_runtime.QWEN, adaptive_mtp=True, lookup_max=7, prefill_window=4096, batch_verify=True)
+        plan = dict(model_id=studio_runtime.QWEN, adaptive_mtp=True, mtp_max=2, lookup_max=7,
+                    prefill_window=4096, batch_verify=True)
         studio_runtime.check_inference(cfg, plan)
         with self.assertRaises(studio_runtime.Error):
             studio_runtime.check_inference(cfg, dict(plan, batch_verify=False))

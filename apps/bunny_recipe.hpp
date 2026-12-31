@@ -88,14 +88,18 @@ inline Json capabilities(const Model& model,const Host& host,const Limits& limit
     if (r.parallel>1) axes["batch"]={"off","decode","verify"};
     axes["lookup"]={0,7};
     if (qwen::lookup_limit>=15) axes["lookup"].push_back(15);
-    if (r.matmul==MatmulMode::strict && r.parallel==1) {
+    // The operator selects the math contract. Storage and verification can
+    // then compete within that contract, including GPU-only controls.
+    const bool strict=r.matmul==MatmulMode::strict;
+    const bool boost=!r.prefill_helper && (r.matmul==MatmulMode::guarded || r.matmul==MatmulMode::staged);
+    if (r.parallel==1 && (strict || boost)) {
         axes["codec"]={"baseline","phase","mapped","adaptive"};
         if (host.devices.size()==2) axes["stream_owner"]={1,2};
         if (limits.cores>=4 && limits.pinned && host.devices.size()<=2)
             axes["cpu_experts"]={1,2,3,4};
         if (single) {
             axes["codec"].push_back("elastic");
-            if (host.devices.front().sm==89)
+            if (strict && host.devices.front().sm==89)
                 for (auto mode:{"residency","representation","joint"}) axes["codec"].push_back(mode);
         }
     }
@@ -132,11 +136,11 @@ inline Json parse_recipe(std::string_view name,const Json& axes) {
 }
 
 // The mapped host path lends its CPU pool to prefill only. Draft
-// verification stays on the GPU. No implicit depth or lookup tuning.
+// verification stays on the GPU. Auto can back off within its two-step budget.
 inline bool mapped_prefill_draft(const Json& recipe) {
     const auto depth=recipe.value("mtp","");
     return recipe.value("codec","")=="mapped" && recipe.value("lookup",-1)==0 &&
-           (depth=="1" || depth=="2");
+           (depth=="1" || depth=="2" || depth=="auto");
 }
 
 inline void apply_recipe(const Json& recipe,Request& r,Tuning& tune) {
@@ -197,9 +201,11 @@ inline void apply_recipe(const Json& recipe,Request& r,Tuning& tune) {
     if (recipe.contains("codec"))
         r.codec_policy=parse_codec_policy(recipe.at("codec").get_ref<const std::string&>());
     if (recipe.contains("cpu_experts")) {
-        if ((r.codec_policy!=CodecPolicy::mapped && r.codec_policy!=CodecPolicy::phase) || r.lookup ||
-            (r.mtp && !mapped_prefill_draft(recipe)))
-            throw std::invalid_argument("CPU assistance with drafts requires mapped Qwen4, lookup 0 and fixed MTP 1 or 2");
+        const bool phase=r.codec_policy==CodecPolicy::phase &&
+            (r.matmul==MatmulMode::strict || r.matmul==MatmulMode::flash_iq);
+        if ((!phase && r.codec_policy!=CodecPolicy::mapped) || r.lookup ||
+            (r.mtp && (r.parallel!=1 || !mapped_prefill_draft(recipe))))
+            throw std::invalid_argument("CPU assistance with drafts requires one mapped Qwen4 lane, lookup 0 and MTP 1, 2 or auto");
         r.cpu_experts=recipe.at("cpu_experts").get<unsigned>();
     }
 }
@@ -243,20 +249,28 @@ inline void check_recipe(const Json& recipe,const Json& plan,int primary) {
     require("codec",plan.at("codec_policy"));
     if (recipe.contains("cpu_experts")) {
         require("cpu_experts",plan.at("cpu_gate_slots"));
+        if (recipe.value("mtp","")=="auto" && plan.at("mtp_max")!=2)
+            throw std::invalid_argument("Adaptive CPU-assisted prefill requires a two-step draft budget");
+        const auto& math=plan.at("matmul");
         if (plan.at("mtp_max")!=0 && (!mapped_prefill_draft(recipe) ||
-            plan.at("model_id")!="qwen4-35b-a3b" || plan.at("matmul")!="strict" ||
+            plan.at("model_id")!="qwen4-35b-a3b" || (math!="strict" && math!="guarded" && math!="staged") ||
             plan.at("parallel")!=1 || plan.at("cpu_gate_workers")==0))
-            throw std::invalid_argument("CPU prefill with MTP needs one strict Qwen4 lane and active host workers");
+            throw std::invalid_argument("CPU prefill with MTP needs one Qwen4 lane and active host workers");
     }
     if (!recipe.contains("codec") || recipe.at("codec")=="baseline") return;
     auto& mode=recipe.at("codec");
     auto& decision=plan.at("codec_decision").get_ref<const std::string&>();
+    // Mapping just the input can eliminate the streamed bank altogether.
+    const bool resident_input=plan.value("mapped_embedding_bytes",0ull)>0 &&
+        plan.at("model_id")=="qwen4-35b-a3b" && (plan.at("matmul")=="guarded" || plan.at("matmul")=="staged") &&
+        plan.at("stages").size()==1 && plan.at("resident_expert_layers")==plan.at("stages").front().at("end") &&
+        plan.at("max_expert_h2d_per_step")==0 && plan.at("mapped_expert_bytes")==0 && plan.at("cpu_gate_slots")==0;
     if (decision.starts_with("unchanged:") ||
-        ((mode=="mapped" || mode=="adaptive") && plan.at("mapped_expert_bytes")==0) ||
+        (((mode=="mapped" && !resident_input) || mode=="adaptive") && plan.at("mapped_expert_bytes")==0) ||
         (mode=="adaptive" && plan.at("adaptive_layers")==0) ||
         (mode=="representation" && plan.at("projection_cache_bytes")==0 &&
          plan.at("model_id")!="ternary-bonsai-2.5-27b") ||
-        (mode=="elastic" && plan.at("elastic_slots")==0))
+        (mode=="elastic" && !resident_input && plan.at("elastic_slots")==0))
         throw std::invalid_argument("Bunny codec not applied: "+decision);
 }
 } // namespace ae::bunny

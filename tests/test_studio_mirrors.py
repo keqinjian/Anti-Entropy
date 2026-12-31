@@ -79,3 +79,41 @@ class MirrorTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "来源"):
             job.control(dict(mode="start", parent=str(self.root), source="https://example.org"))
         self.assertIsNone(job.worker)
+
+    def test_variant_manifest_and_pinned_mirrors(self):
+        job = weights.Download(self.root)
+        self.assertEqual(job.snapshot()["variant"], "q6_k_xl")
+        info = job.control(dict(mode="inspect", variant="iq3_xxs", parent=str(self.root)))
+        self.assertEqual((info["quantization"], info["bytes"], info["required"]),
+                         ("UD-IQ3_XXS", 28822122784, 28822122784))
+        self.assertEqual(Path(info["folder"]), self.root.resolve() / weights.IQ3_FOLDER)
+        self.assertEqual(info["revision"], "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda")
+        self.assertTrue(info["mtp"] and info["experimental"])
+        name = weights.IQ3_SHARDS[0][0]
+        self.assertEqual(weights.shard_url("huggingface", name, "iq3_xxs"),
+                         f"https://huggingface.co/{weights.REPO}/resolve/{info['revision']}/UD-IQ3_XXS/{name}")
+        self.assertEqual(parse_qs(urlsplit(weights.shard_url("modelscope", name, "iq3_xxs")).query), {
+            "Revision": ["4f337fc72572913dbcadce9390076d255c6586e0"], "FilePath": [f"UD-IQ3_XXS/{name}"],
+        })
+        for variant in ("../custom", None, []):
+            with self.assertRaisesRegex(ValueError, "量化版本"):
+                job.control(dict(mode="start", parent=str(self.root), variant=variant))
+        self.assertIsNone(job.worker)
+
+    def test_variants_keep_separate_resume_and_integrity_records(self):
+        self.assertEqual(self.download(b"abcdef")[0]["status"], "ready")
+        name = weights.IQ3_SHARDS[0][0]
+        iq = self.root / weights.IQ3_FOLDER / name
+        with patch.object(weights, "IQ3_SHARDS", ((name, 6, self.digest),)):
+            state, _ = self.download(b"abc", variant="iq3_xxs")
+            self.assertEqual([v["status"] for v in state["variants"]], ["ready", "error"])
+            headers = {"Content-Range": "bytes 3-5/6", "X-Linked-ETag": self.digest}
+            state, request = self.download(b"def", headers, variant="iq3_xxs", source="modelscope")
+            self.assertEqual(request.get_header("Range"), "bytes=3-")
+            self.assertEqual((state["status"], state["variant"]), ("ready", "iq3_xxs"))
+            self.assertEqual(iq.read_bytes(), b"abcdef")
+            self.assertEqual(self.file.read_bytes(), b"abcdef")
+            iq.unlink()
+            restored = weights.Download(self.root).snapshot()["variants"]
+            self.assertEqual([(d["status"], d["source"]) for d in restored],
+                             [("ready", "huggingface"), ("paused", "modelscope")])

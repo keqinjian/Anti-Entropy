@@ -1,10 +1,11 @@
 """Validate Studio's Qwen4 candidates without probing a GPU or reading weights."""
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
 
 from tools import studio_runtime as native
-from tools.studio_recommend import recommend
+from tools.studio_recommend import BANK_BYTES, EXPERT_BYTES, preview_fast, preview_iq3, qwen4_readiness, recommend
 
 
 HOST = dict(physical_cores=8, available_bytes=48 << 30)
@@ -72,6 +73,80 @@ class StudioRecommendTest(unittest.TestCase):
                 cfg["pinned_mib"] -= 1
                 self.assertEqual(self.proposals(cfg)[1]["codec_policy"], "elastic")
 
+    def test_actual_placement_replaces_card_size_cutoffs(self):
+        cfg = native.defaults(HOST, [GPU], WEIGHTS)
+        full = dict(stages=[dict(end=40)], max_expert_h2d_per_step=0, resident_expert_layers=40,
+                    expert_full_bytes=BANK_BYTES, expert_cache_bytes=BANK_BYTES, mtp_max=2)
+        cold = dict(full, resident_expert_layers=0, expert_cache_bytes=BANK_BYTES - (5 << 30))
+        for gib in (24, 25, 30, 43, 44):
+            cfg["gpus"][0]["vram_mib"] = gib * 1024
+            fast = recommend(HOST, [GPU], cfg, baseline=cold)[1]["config"]
+            self.assertEqual(fast["codec_policy"], "elastic")
+            if gib >= 30:
+                fast = recommend(HOST, [GPU], cfg, baseline=full)[1]["config"]
+                self.assertTrue(fast["inference"]["wide_cache"])
+        cfg.update(pinned_mib=7200, cores=2)
+        fast = recommend(HOST, [GPU], cfg, baseline=cold)[1]["config"]
+        self.assertEqual(fast["codec_policy"], "mapped")
+        self.assertLessEqual(fast["pinned_mib"], 7200)
+        self.assertNotIn("cpu_experts", fast["inference"])
+
+    def test_wide_window_that_displaces_experts_is_retried_with_same_arithmetic(self):
+        cfg = native.defaults(HOST, [GPU], WEIGHTS)
+        full = dict(stages=[dict(end=40)], max_expert_h2d_per_step=0, resident_expert_layers=40,
+                    expert_full_bytes=BANK_BYTES, expert_cache_bytes=BANK_BYTES, mtp_max=2,
+                    prefill_window=1024)
+        balanced = SimpleNamespace(plan=full, config=cfg)
+        attempts = []
+
+        def preview(config):
+            wide = config["inference"].get("wide_cache", False)
+            attempts.append((wide, native.matmul(config)))
+            plan = dict(full, matmul=native.matmul(config))
+            if wide:
+                plan.update(prefill_window=4096, expert_cache_bytes=BANK_BYTES - EXPERT_BYTES)
+            return SimpleNamespace(config=config, plan=plan)
+
+        offer = recommend(HOST, [GPU], cfg, baseline=full)[1]
+        row, picked = preview_fast(offer, balanced, [GPU], [], "guarded", preview)
+        self.assertEqual(attempts, [(True, "guarded"), (False, "guarded")])
+        self.assertEqual(picked.plan["prefill_window"], 1024)
+        self.assertEqual(row["config"], picked.config)
+        self.assertIn("常驻专家", row["reason"])
+
+    def test_volta_keeps_phase_and_only_shrinks_window_to_retain_mtp(self):
+        card = dict(GPU, sm=70, vram_bytes=32 << 30, free_bytes=31 << 30)
+        cfg = native.defaults(HOST, [card], WEIGHTS)
+        full = dict(stages=[dict(end=40)], max_expert_h2d_per_step=0, resident_expert_layers=40,
+                    expert_full_bytes=BANK_BYTES, expert_cache_bytes=BANK_BYTES, mtp_max=2,
+                    projection_cache_bytes=0, prefill_window=1024)
+
+        def preview(config):
+            cfg = native.configuration(config, HOST, [card])
+            window = 4096 if cfg["inference"].get("wide_cache") else 1024
+            mtp = admitted if window == 4096 else 2
+            return SimpleNamespace(config=cfg, plan=dict(full, mtp_max=mtp, prefill_window=window, matmul=native.matmul(cfg)))
+
+        offer = recommend(HOST, [card], cfg, baseline=full)[1]
+        balanced = SimpleNamespace(config=cfg, plan=full)
+        for admitted, window in ((2, 4096), (0, 1024)):
+            _, result = preview_fast(offer, balanced, [card], [], "staged", preview)
+            self.assertEqual((result.config["codec_policy"], result.plan["prefill_window"]), ("phase", window))
+
+    def test_mapped_volta_keeps_adaptive_verification_when_the_draft_fits(self):
+        from tools.studio_recommend import _draft_choice
+        sample = dict(device_gbps=810, fp32_tflops=12, mapped_gbps=6.6)
+        def preview(cfg):
+            auto = cfg["inference"]["mtp"] == "auto"
+            plan = dict(expert_full_bytes=BANK_BYTES, prefill_window=1024,
+                        expert_cache_bytes=(12 << 30) - (cost if auto else 0),
+                        adaptive_mtp=auto, mtp_max=2 if auto else 0)
+            return SimpleNamespace(plan=plan, config=cfg)
+        for cost, expected in ((900 << 20, "auto"), (3 << 30, "0")):
+            initial = preview(dict(codec_policy="mapped", inference=dict(mtp="0")))
+            result, _ = _draft_choice(initial, sample, preview, adaptive=True)
+            self.assertEqual(result.config["inference"]["mtp"], expected)
+
     def test_default_pin_stays_small_and_guidance_accounts_for_free_ram(self):
         card = dict(GPU, vram_bytes=12 << 30, free_bytes=11 << 30)
         cfg = native.defaults(HOST, [card], WEIGHTS)
@@ -84,6 +159,80 @@ class StudioRecommendTest(unittest.TestCase):
         note = recommend(low, [card], cfg)[1]["reason"]
         self.assertIn("主存余量", note)
         self.assertNotIn("锁页", note)
+        self.assertNotIn("pin_offer", recommend(low, [card], cfg)[1])
+        base = dict(expert_full_bytes=BANK_BYTES, expert_cache_bytes=6 << 30)
+        row = recommend(HOST, [card], cfg, baseline=base)[1]
+        self.assertEqual(row["config"]["pinned_mib"], 128)
+        self.assertEqual(row["pin_offer"], dict(ram_mib=32768, pinned_mib=26624))
+        mapped = recommend(HOST, [card], dict(cfg, **row["pin_offer"]), baseline=base)[1]
+        self.assertNotIn("pin_offer", mapped)
+        self.assertEqual(mapped["config"]["codec_policy"], "mapped")
+        self.assertEqual(mapped["config"]["pinned_mib"], 26624)
+
+    def test_sparse_input_uses_only_pre_authorized_and_effective_pin(self):
+        card = dict(GPU, vram_bytes=12 << 30, free_bytes=11 << 30)
+        cfg = native.defaults(HOST, [card], WEIGHTS)
+        base = dict(expert_full_bytes=BANK_BYTES, expert_cache_bytes=6 << 30, prefill_window=1024)
+        balanced = SimpleNamespace(plan=base, config=cfg)
+        offer = recommend(HOST, [card], cfg, baseline=base)[1]
+
+        def preview(config):
+            mapped = available and config["pinned_mib"] >= 576
+            plan = dict(base, matmul=native.matmul(config), mapped_embedding_bytes=(515 << 20) if mapped else 0,
+                        peak_pinned_bytes=(557 if mapped else 42) << 20)
+            return SimpleNamespace(config=config, plan=plan)
+
+        for mode, pin, available, expected in ((None, 576, True, 128), ("guarded", 575, True, 128),
+                                              ("guarded", 576, False, 128), ("guarded", 768, True, 576)):
+            row, result = preview_fast(offer, balanced, [card], [], mode, preview, sparse_pin=pin)
+            self.assertEqual(result.config["pinned_mib"], expected)
+            self.assertEqual("输入词表" in row["reason"], expected == 576)
+
+    def test_small_turing_display_card_can_stream_if_the_native_sweep_fits(self):
+        card = dict(GPU, sm=75, vram_bytes=8 << 30, free_bytes=7 << 30)
+        cfg = native.defaults(HOST, [card], WEIGHTS)
+        base = dict(expert_full_bytes=BANK_BYTES, expert_cache_bytes=720 * EXPERT_BYTES,
+                    expert_cache_slots=720, prefill_window=512)
+        fast = recommend(HOST, [card], cfg, baseline=base)[1]["config"]
+        self.assertEqual(fast["gpus"][0]["vram_mib"], 6144)
+        self.assertEqual((fast["codec_policy"], fast["inference"]["mtp"]), ("elastic", "0"))
+
+    def test_iq3_uses_the_largest_authorized_single_card_without_q6_priors(self):
+        small = dict(GPU, gpu=1, vram_bytes=16 << 30, free_bytes=15 << 30)
+        self.assertIn("IQ3_XXS", qwen4_readiness(HOST, [small], "iq3_xxs")["message"])
+        self.assertEqual(qwen4_readiness(HOST, [dict(small, vram_bytes=12 << 30)], "iq3_xxs")["status"], "warning")
+        cfg = native.defaults(HOST, [GPU, small], WEIGHTS)
+        cfg.update(gpus=[dict(gpu=3, vram_mib=9000), dict(gpu=1, vram_mib=15000)], pinned_mib=26000)
+        for row in recommend(HOST, [GPU, small], cfg, variant="iq3_xxs"):
+            self.assertEqual(row["config"]["gpus"], [dict(gpu=1, vram_mib=14 * 1024)])
+            self.assertEqual(row["config"]["codec_policy"], "baseline")
+            self.assertNotIn("cpu_experts", row["config"]["inference"])
+            self.assertNotIn("pin_offer", row)
+            self.assertIn("GPU 1", row["reason"])
+
+    def test_iq3_speed_recovers_mtp_and_respects_the_pin_grant(self):
+        cfg = native.defaults(HOST, [GPU], WEIGHTS)
+        cfg.update(gpus=[dict(gpu=3, vram_mib=15 << 10)], pinned_mib=128)
+        base = SimpleNamespace(config=cfg, plan=dict(mtp_max=0))
+        attempts = []
+
+        def preview(config):
+            attempts.append(config)
+            direct = config["codec_policy"] == "mapped"
+            plan = dict(graph=True, matmul="guarded", expert_full_bytes=14 << 30,
+                        expert_cache_bytes=12 << 30, host_weights=2 << 30, mtp_max=2,
+                        mapped_expert_bytes=(2 << 30) if direct else 0)
+            return SimpleNamespace(config=config, plan=plan)
+
+        for grant, direct in ((128, False), (1024, False), (3072, True)):
+            attempts.clear()
+            offer, chosen = preview_iq3(dict(config=cfg), base, "guarded", preview, pin_limit=grant)
+            self.assertIs(offer["config"], chosen.config)
+            self.assertTrue(all(c["pinned_mib"] <= grant for c in attempts))
+            self.assertEqual(len(attempts), 1 + direct)
+            self.assertEqual(chosen.config["codec_policy"] == "mapped", direct)
+            self.assertEqual(chosen.config["inference"]["mtp"], "auto")
+            self.assertEqual(chosen.config["inference"]["lookup"], 0 if direct else 7)
 
     def test_selected_order_and_free_memory_are_independent_limits(self):
         devices = [GPU, dict(GPU, gpu=4, free_bytes=None), dict(GPU, gpu=2, free_bytes=13 << 30)]

@@ -7,6 +7,37 @@ from tools import bunny, bunny_recipe as recipe
 
 
 class RecipeTest(unittest.TestCase):
+    def test_layout_start_compares_mtp_on_the_same_storage(self):
+        actions = dict(codec=["phase", "elastic", "mapped", "adaptive"], lookup=[0, 7, 15],
+                       mtp=["0", "1", "2", "auto"], cpu_experts=[1, 2, 3, 4], window=[1024, 4096])
+        current = dict(codec="phase", cache="auto", window=4096)
+        actions["cache"] = ["auto", "off"]
+        plan = dict(model_id="qwen4-35b-a3b", parallel=1, prefill_window=4096, lookup_max=7,
+                    bunny_capabilities=actions, bunny_recipe=current, adaptive_mtp=True, mtp_max=2)
+        names = recipe.propose(plan, "decode", None, "")
+        self.assertIn("v2:cache=auto,codec=phase,lookup=7,mtp=1,window=4096", names)
+        self.assertNotIn("v2:lookup=7,mtp=1", names)
+        current = dict(codec="mapped", lookup=0, mtp="2", cpu_experts=3)
+        profile = recipe.name(current)
+        self.assertEqual(recipe.initial_layout(profile), profile)
+        names = recipe.propose(dict(plan, bunny_recipe=current), "complete", None, "")
+        self.assertIn("v2:codec=mapped,cpu_experts=3,lookup=0,mtp=1", names)
+        self.assertIn("v2:codec=mapped,lookup=0,mtp=2", names)
+        adaptive = profile.replace("mtp=2", "mtp=auto")
+        self.assertNotIn(adaptive, names)
+        self.assertEqual(recipe.initial_layout(adaptive), adaptive)
+        plan["bunny_recipe"] = current
+        def first(**changes):
+            return recipe.propose(plan | changes, "complete", None, "", stream_boost=True)[0]
+        self.assertEqual(first(), adaptive)
+        self.assertEqual(first(bunny_recipe=dict(current, mtp="auto")), profile)
+        self.assertNotEqual(first(parallel=2), adaptive)
+        self.assertNotEqual(first(bunny_capabilities=dict(actions, mtp=["1", "auto"])), adaptive)
+        for invalid in (profile.replace("mapped", "elastic"), profile.replace("lookup=0", "lookup=7"),
+                        profile + ",split=4", "v2:codec=phase,codec=phase", "v2:mtp=auto"):
+            with self.assertRaises(ValueError):
+                recipe.initial_layout(invalid)
+
     def test_local_proposal_has_no_control_over_owner_settings(self):
         plan = {"bunny_capabilities": dict(lookup=[0, 7], mtp=["auto"], window=[512, 4096])}
         data = dict(context="here", format=recipe.FORMAT,
@@ -47,12 +78,41 @@ class RecipeTest(unittest.TestCase):
         pair = ["v2:codec=mapped,cpu_experts=4,lookup=0,mtp=2,stream_owner=",
                 "v2:codec=mapped,lookup=0,mtp=2,stream_owner="]
         self.assertEqual(names[:4], [prefix + owner for owner in ("2", "1") for prefix in pair])
+        self.assertEqual(recipe.propose(dict(plan, matmul="staged"), "complete", None, "")[:4], names[:4])
         self.assertLessEqual(len(names), recipe.MAX_CANDIDATES)
         self.assertIn("mtp=0", recipe.propose(plan, "prefill", None, "")[0])
         for changes in (dict(parallel=2), dict(matmul="boost"), dict(stages=stages[:1]),
                         dict(bunny_capabilities=dict(actions, mtp=["0", "1"])),
                         dict(stages=[dict(s, cold_bytes=0) for s in stages])):
             self.assertFalse(any("mtp=2" in n for n in recipe.propose(plan | changes, "decode", None, "")))
+
+    def test_streamed_boost_keeps_a_control_without_pinned_weights(self):
+        actions = dict(codec=["baseline", "phase", "elastic", "mapped", "adaptive"], lookup=[0, 7],
+                       mtp=["0", "1", "2", "auto"], cpu_experts=[1, 2, 3, 4])
+        plan = dict(model_id="qwen4-35b-a3b", bunny_capabilities=actions, parallel=1, matmul="guarded", prefill_window=1024,
+                    lookup_max=0, stages=[dict(gpu=0, begin=0, end=40, cold_bytes=1)], max_expert_h2d_per_step=1)
+        names = recipe.propose(plan, "complete", None, "")
+        self.assertEqual(names[:2], ["v2:codec=mapped,cpu_experts=4,lookup=0,mtp=2",
+                                     "v2:codec=mapped,lookup=0,mtp=2"])
+        self.assertIn("v2:codec=mapped,cpu_experts=4,lookup=0,mtp=auto",
+                      recipe.propose(plan, "complete", None, "", stream_boost=True))
+        for codec in ("adaptive", "elastic"):
+            self.assertIn(f"v2:codec={codec},lookup=0,mtp=2", names)
+        for depth in (1, 2):
+            self.assertIn(f"v2:lookup=0,mtp={depth}", names)
+        del actions["cpu_experts"]
+        gpu = recipe.propose(plan, "ttft", None, "")
+        self.assertIn("v2:codec=mapped,lookup=0,mtp=0", gpu)
+        self.assertFalse(any("cpu_experts" in name for name in gpu))
+        plan.update(bunny=dict(pinned=128 << 20, sm=70), expert_full_bytes=40*(630 << 20), matmul="staged")
+        unpinned = recipe.propose(plan, "complete", None, "")
+        self.assertFalse(any("mapped" in name or "adaptive" in name for name in unpinned))
+        self.assertIn("v2:codec=elastic,lookup=0,mtp=2", unpinned)
+        plan["max_expert_h2d_per_step"] = 0
+        actions["window"] = [512, 1024, 2048, 4096]
+        resident = recipe.propose(plan, "complete", None, "")
+        self.assertIn("v2:codec=phase", resident)
+        self.assertIn("v2:codec=phase,window=4096", resident)
 
     def test_phase_keeps_smaller_cpu_control_and_respects_new_limits(self):
         actions = dict(codec=["baseline", "phase"], cpu_experts=[1, 2, 4, 8], sgemm=["on"],

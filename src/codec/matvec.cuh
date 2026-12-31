@@ -6,26 +6,27 @@
 
 namespace ae::cuda {
 
-enum class Encoding { Q6_K, Q8_0, F32, F16, BF16, Q8x4, Q6x4 };
+enum class Encoding { Q6_K, Q8_0, F32, F16, BF16, Q8x4, Q6x4, IQ3_XXS, IQ3_S, IQ4_XS, IQ4_NL, Q4_K, Q5_K };
 
 Encoding encoding(std::string_view type);
 std::size_t row_bytes(Encoding type, int cols);
 
 // GGUF rows are packed with no padding. The optional device index maps
-// each output group to one expert. Strides count floats, not bytes.
-// Without an index array the input matrices are packed in group order.
+// each output group to one expert. slot_bytes overrides the distance
+// between expert matrices for a padded bank. X and Y strides count floats.
 // A zero x stride broadcasts one input; a zero y stride packs outputs.
 void matvec(Encoding type, const void* weights, const float* x, float* y,
             int cols, int rows, cudaStream_t stream, int count = 1,
-            const int* indices = nullptr, int x_stride = 0, int y_stride = 0);
+            const int* indices = nullptr, int x_stride = 0, int y_stride = 0,
+            int slot_bytes = 0);
 
 // Qwen4 MTP proposals only. One verified score row per active lane.
 struct DraftGuides {
     static constexpr int prefix = 8192, ways = 8, capacity = 4;
     const float* previous[capacity];
 };
-void draft_q8(const void* weights, const float* x, DraftGuides, float* logits,
-              int rows, int n, cudaStream_t stream);
+void draft_projection(Encoding, const void* weights, const float* x, DraftGuides, float* logits,
+                      int rows, int n, cudaStream_t stream);
 // Same guide mask with the two lossless Q8 planes produced by bounded::pack.
 void draft_split_q8(const void* panel, const float* x, DraftGuides, float* logits,
                     int rows, int n, cudaStream_t stream);

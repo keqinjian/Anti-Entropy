@@ -2,7 +2,7 @@
 import unittest
 
 from tools import studio_runtime as native
-from tools.studio_partition import suggest
+from tools.studio_partition import fixed, reprice, suggest
 
 
 def schedule(ends, goal="prefill", budget=32 * 1024):
@@ -65,6 +65,20 @@ class StageSuggestions(unittest.TestCase):
         samples[0]["copy_gbps"], samples[1]["copy_gbps"] = 20, 4
         self.assertGreater(suggest(cfg, plan, devices, samples)["cuts"][0], 20)
 
+    def test_boost_split_retains_arithmetic_and_rechecks_actual_allocation(self):
+        cfg, plan, devices, samples = schedule((20, 40), "balanced", 10 * 1024)
+        cfg["inference"] = dict(model_id=native.QWEN, matmul="guarded", mtp="engine", lookup=None)
+        plan.update(matmul="guarded", resident_expert_layers=0)
+        samples[0]["copy_gbps"] = 4
+        proposed = suggest(cfg, plan, devices, samples)
+        selected = fixed(cfg, proposed["cuts"])
+        self.assertEqual(native.matmul(selected), "guarded")
+        _, actual, _, _ = schedule((*proposed["cuts"], 40), "balanced", 10 * 1024)
+        actual.update(matmul="guarded", resident_expert_layers=0)
+        self.assertIsNotNone(reprice(cfg, plan, actual, devices, samples))
+        for other in (plan, dict(actual, matmul="strict"), dict(actual, ssd_backing_bytes=1 << 30)):
+            self.assertIsNone(reprice(cfg, plan, other, devices, samples))
+
     def test_reversed_native_pair_is_priced_in_grant_order(self):
         cfg, plan, devices, samples = schedule((20, 40), "decode")
         plan["stages"][0]["gpu"], plan["stages"][1]["gpu"] = 0, 5
@@ -74,6 +88,23 @@ class StageSuggestions(unittest.TestCase):
         self.assertEqual(result["gpu_order"], [5, 0])
         self.assertGreater(result["cuts"][0], 20)
         self.assertEqual([s["gpu"] for s in plan["stages"]], [0, 5])
+
+    def test_measured_volta_pair_compares_the_same_fast_layout(self):
+        cfg, plan, devices, samples = schedule((20, 40), "balanced")
+        for device, sample, sm, rate in zip(devices, samples, (89, 70), (85, 11)):
+            device["sm"] = sample["sm"] = sm
+            sample["fp32_tflops"] = rate
+        cfg.update(codec_policy="phase", inference=dict(model_id=native.QWEN, matmul="guarded"))
+        plan.update(codec_policy="phase", matmul="guarded", resident_expert_layers=40)
+        cuts = suggest(cfg, plan, devices, samples)["cuts"]
+        chosen = fixed(cfg, cuts)
+        self.assertEqual((chosen["codec_policy"], native.matmul(chosen)), ("phase", "guarded"))
+        _, actual, _, _ = schedule((*cuts, 40))
+        actual = dict(plan, stages=actual["stages"], vram_bytes=sum(s["bytes"] for s in actual["stages"]))
+        native.check_stage_cuts(chosen, actual)
+        self.assertIsNotNone(reprice(cfg, plan, actual, devices, samples))
+        actual["codec_policy"] = "baseline"
+        self.assertIsNone(reprice(cfg, plan, actual, devices, samples))
 
     def test_incomplete_or_conflicting_inputs_do_not_override_native(self):
         cfg, plan, devices, samples = schedule((10, 40))

@@ -103,6 +103,7 @@ class DoctorTest(unittest.TestCase):
         advice = doctor.inventory(json.dumps(host))
         self.assertEqual(advice["status"], "warning")
         self.assertIn("锁页", advice["message"])
+        self.assertIn("IQ3_XXS", doctor.inventory(json.dumps(host), variant="iq3_xxs")["message"])
 
     def test_missing_gpu_and_invalid_inventory_are_blocked_without_driver_output(self):
         host = dict(physical_cores=4, ram_bytes=32 << 30, available_bytes=16 << 30, cuda=PRIVATE, devices=[])

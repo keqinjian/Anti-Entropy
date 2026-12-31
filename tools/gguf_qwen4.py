@@ -8,8 +8,13 @@ class Incompatible(ValueError):
     """Only fixed, public messages are safe to include in a Doctor report."""
 
 
-F32, F16, Q8_0, Q6_K, BF16 = 0, 1, 8, 14, 30
-BLOCKS = {F32: (1, 4), F16: (1, 2), Q8_0: (32, 34), Q6_K: (256, 210), BF16: (1, 2)}
+F32, F16, Q8_0, Q4_K, Q5_K, Q6_K, BF16 = 0, 1, 8, 12, 13, 14, 30
+IQ3_XXS, IQ4_NL, IQ3_S, IQ4_XS = 18, 20, 21, 23
+BLOCKS = {F32: (1, 4), F16: (1, 2), Q8_0: (32, 34), BF16: (1, 2), IQ4_NL: (32, 18),
+          Q4_K: (256, 144), Q5_K: (256, 176), Q6_K: (256, 210),
+          IQ3_XXS: (256, 98), IQ3_S: (256, 110), IQ4_XS: (256, 136)}
+# GGUF file types and per-tensor GGML type IDs are separate namespaces.
+FILE_TYPES = {18: "q6_k_xl", 23: "iq3_xxs"}
 VOCAB, PLE_ROWS = 248320, 160003584
 SCALARS = {i: struct.Struct("<" + fmt) for i, fmt in enumerate("BbHhIifBxxQqd") if fmt != "x"}
 U64 = SCALARS[10]
@@ -67,6 +72,25 @@ def tensor_layout():
 
 
 TENSORS = tensor_layout()
+
+
+def iq3_layout():
+    """The IQ3 release shares all 912 shapes, with a mixed schedule in groups of eight."""
+    kinds = {"token_embd.weight": Q5_K, "output.weight": Q6_K, "per_layer_token_embd.weight": IQ4_NL}
+    for layer in range(40):
+        p = f"blk.{layer}."
+        kinds[p + "ffn_gate_exps.weight"] = kinds[p + "ffn_up_exps.weight"] = IQ3_XXS if layer < 8 else IQ3_S
+        kinds[p + "ffn_down_exps.weight"] = (IQ3_S, IQ4_XS, Q4_K, IQ4_XS, IQ3_S)[layer // 8]
+        if layer % 4 == 3:
+            kinds[p + "attn_q.weight"] = kinds[p + "attn_output.weight"] = Q6_K
+        else:
+            kinds[p + "attn_qkv_gate.weight"] = Q5_K
+    # All NextN matrices stored as Q8_0 in Q6_K_XL become Q4_K here.
+    kinds.update({name: Q4_K for name, spec in TENSORS.items() if name.startswith("blk.40.") and spec[0] == Q8_0})
+    return {**TENSORS, **{name: (kind, *TENSORS[name][1:]) for name, kind in kinds.items()}}
+
+
+LAYOUTS = {"q6_k_xl": TENSORS, "iq3_xxs": iq3_layout()}
 
 
 class Directory:
@@ -136,17 +160,17 @@ class Directory:
         for _ in range(count):
             name, rank = self.string(), self.read(4)
             if not 1 <= rank <= 4 or name not in remaining:
-                raise Incompatible("Qwen4 张量重复或名称、维数不符。请检查分片是否来自同一套 UD-Q6_K_XL。")
+                raise Incompatible("Qwen4 张量重复或名称、维数不符。请检查分片是否来自同一套量化权重。")
             dims = tuple(self.read(10) for _ in range(rank))
             kind, offset = self.read(4), self.read(10)
             if remaining.pop(name) != (kind, *dims):
                 if name.startswith("blk.40."):
-                    raise Incompatible("Qwen4 NextN 草稿头布局不符。请使用包含 Q8_0 草稿专家的 UD-Q6_K_XL。")
+                    raise Incompatible("Qwen4 NextN 草稿头布局与主干量化版本不符。")
                 if name.endswith("_exps.weight"):
-                    raise Incompatible("Qwen4 主干专家布局不符。40 层均需 256 个 Q6_K 专家。")
+                    raise Incompatible("Qwen4 主干专家布局与 UD-Q6_K_XL 或 UD-IQ3_XXS 的逐层类型不符。")
                 if name.endswith("token_embd.weight"):
-                    raise Incompatible("Qwen4 词嵌入或 PLE 表布局不符。请使用带 Q8_0 嵌入表的 UD-Q6_K_XL。")
-                raise Incompatible("Qwen4 张量类型或形状不符。请使用 35B A3B 的 UD-Q6_K_XL。")
+                    raise Incompatible("Qwen4 词嵌入或 PLE 表布局与主干量化版本不符。")
+                raise Incompatible("Qwen4 张量类型或形状不符。请使用 35B A3B 的 UD-Q6_K_XL 或 UD-IQ3_XXS。")
             block, size = BLOCKS[kind]
             ranges.append((offset, offset + math.prod(dims) // block * size))
         base = (self.pos + alignment - 1) & -alignment
@@ -173,8 +197,9 @@ def check_metadata(meta):
             or any(meta.get("qwen4exp." + key) != value for key, value in expected.items())
             or not isinstance(eps, float) or not math.isclose(eps, 1e-6, rel_tol=1e-7)):
         raise Incompatible("模型架构或层参数不符。请选择 Qwen4 35B A3B（40 层主干和 1 层 NextN）。")
-    if meta.get("general.file_type") != 18:
-        raise Incompatible("Qwen4 量化类型不符。请使用 UD-Q6_K_XL 的完整 GGUF。")
+    kind = meta.get("general.file_type")
+    if type(kind) is not int or kind not in FILE_TYPES:
+        raise Incompatible("Qwen4 量化类型不符。请使用 UD-Q6_K_XL 或 UD-IQ3_XXS 的完整 GGUF。")
     if (meta.get("tokenizer.ggml.pre") != "qwen4"
             or meta.get("tokenizer.ggml.tokens") != dict(kind=8, count=VOCAB)
             or meta.get("tokenizer.ggml.token_type") != dict(kind=5, count=VOCAB)
@@ -189,11 +214,12 @@ def check_metadata(meta):
             or any(not size or start + size > limit for start, size, limit
                    in zip(offsets, sizes, offsets[1:] + (PLE_ROWS,)))):
         raise Incompatible("Qwen4 的 PLE 索引与嵌入表不匹配。请使用同一版本的完整权重。")
+    return FILE_TYPES[kind]
 
 
-def matches(parts, *, required=False):
+def identify(parts, *, required=False):
     """Check every GGUF header. Inspect Qwen4 internals only for the preview model."""
-    remaining = None
+    remaining = variant = None
     for index, (path, length) in enumerate(parts):
         if length < 24:
             raise struct.error
@@ -210,10 +236,10 @@ def matches(parts, *, required=False):
             if index == 0:
                 if meta is None:
                     if required:
-                        raise Incompatible("请选择 Qwen4 35B A3B UD-Q6_K_XL。其他模型请使用手动预览。")
+                        raise Incompatible("请选择 Qwen4 35B A3B UD-Q6_K_XL 或 UD-IQ3_XXS。其他模型请使用手动预览。")
                     continue
-                check_metadata(meta)
-                remaining = TENSORS.copy()
+                variant = check_metadata(meta)
+                remaining = LAYOUTS[variant].copy()
             if len(parts) > 1 or any(key.startswith("split.") for key in meta):
                 if (meta.get("split.no") != index or meta.get("split.count") != len(parts)
                         or meta.get("split.tensors.count") != len(TENSORS)):
@@ -221,4 +247,8 @@ def matches(parts, *, required=False):
             directory.tensors(count, meta.get("general.alignment", 32), length, remaining)
     if remaining:
         raise Incompatible("Qwen4 缺少必需张量。请检查 40 层主干、NextN 草稿头和 PLE 嵌入表是否齐全。")
-    return remaining is not None
+    return variant
+
+
+def matches(parts, *, required=False):
+    return identify(parts, required=required) is not None

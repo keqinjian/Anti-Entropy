@@ -39,7 +39,7 @@ class StudioBenchmarkTest(unittest.TestCase):
                         dict(inference=dict(model_id=native.QWEN, mtp="0", lookup=0))):
             self.assertFalse(benchmark.eligible(cfg | changes, self.plan))
         for changes in (dict(model_id=native.FLASH), dict(matmul="boost"), dict(bunny_profile="v2"),
-                        dict(parallel=2), dict(context_per_lane=4096)):
+                        dict(parallel=2), dict(context_per_lane=4096), dict(variant="iq3_xxs")):
             self.assertFalse(benchmark.eligible(cfg, self.plan | changes))
         with self.assertRaises(native.Error):
             self.submit(port=8888)

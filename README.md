@@ -14,21 +14,21 @@ C++20 / CUDA 本地推理引擎。可以混用不同型号的显卡，分别设�
 
 逆熵把压缩、搬运和计算放在一起设计。权重尽量以紧凑形式传输，在计算时按需展开。不同代的显卡可以分担预填和生成，显存放不下的权重由主存和磁盘接力。哪些取舍值得做，交给本机实测。
 
-同一套权重在 RTX 4090 48 GiB 上，给引擎 44 GiB 显存，开启 Boost，单路首轮预填 **8,740 tok/s**，解码 **310.4 tok/s**。[实测条件、严格档对照与复现方法](docs/performance.md)
+同一套权重在 RTX 4090 48 GiB 上，给引擎 44 GiB 显存，开启 Boost，单路首轮预填 **8,725 tok/s**，解码 **314.1 tok/s**。同一张卡把预算收紧到 22 GiB，Q6 解码 **217.9 tok/s**，换用 UD-IQ3_XXS 后为 **283.6 tok/s**。[实测条件、质量对照与复现方法](docs/performance.md)
 
 我们想做一款**属于每个研究者的推理引擎**。你有自由决定资源上限和计算精度，也可以让[自己的 Agent](examples/bunny/README.md) 提出新策略，交给逆熵在本机验证。是否采用、何时撤回，由你决定。个人方案与引擎源码分开保存。
 
 ## 安装
 
-下载 [Windows 预编译包](https://github.com/keqinjian/Anti-Entropy/releases/download/v0.1.0-preview.5/Anti-Entropy-v0.1.0-preview.5-windows-x64.zip)，完整解压，双击 **`Install.cmd`**。源码包会在本机编译。首次使用可能需要联网，安装系统组件前会询问。
+下载 [Windows 预编译包](https://github.com/keqinjian/Anti-Entropy/releases/download/v0.1.0-preview.6/Anti-Entropy-v0.1.0-preview.6-windows-x64.zip)，完整解压，双击 **`Install.cmd`**。源码包会在本机编译。首次使用可能需要联网，安装系统组件前会询问。
 
-首发模型为 **Qwen4 35B A3B**。首次打开 Studio，跟随「新手引导」一键下载 Qwen4 或选择本地权重。顶部的「?」可以重新打开引导。
+首发模型为 **Qwen4 35B A3B**。首次打开 Studio，跟随「新手引导」一键下载或选择本地权重。默认使用 UD-Q6_K_XL。显存有限也可以试用 [UD-IQ3_XXS](docs/preview.md#iq3)，共 26.84 GiB，支持单卡单路和原生 MTP。顶部的「?」可以重新打开引导。
 
 手动下载时，请把 [Unsloth UD-Q6_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c/UD-Q6_K_XL) 的两片 GGUF 放在同一目录，共 48.63 GiB，已含 Q8_0 嵌入表。在「部署」页选择目录，或将目录拖到 `Install.cmd`。
 
-选好显卡和资源上限，点「测量并推荐」，或直接「预览预算」。通过后点「启动服务」，在「运行」页按 Ctrl+Enter 发送问题。常用部署可以保存到「配置库」。
+选好显卡和资源上限，点「测量并推荐」。首次部署 Qwen4 优先采用 Boost，可切回严格计算。预览通过后点「启动服务」，在「运行」页按 Ctrl+Enter 发送问题。常用部署可以保存到「配置库」。
 
-想先检查环境，运行 `.\Install.cmd -Doctor`。已有权重可用 `.\Install.cmd -Recommend balanced -Weights D:\models\Qwen4` 填入均衡档，再预览启动。想比较本机的实际速度，可做[首次实测调优](docs/preview.md#tune)。
+想先检查环境，运行 `.\Install.cmd -Doctor`。已有 Q6 权重可用 `.\Install.cmd -QuickTune -Weights D:\models\Qwen4` 做[首次实测调优](docs/preview.md#tune)。想看自己的显卡在不同预算下如何取舍，可以[对照实测](docs/field.md)。
 
 在[逆熵观测站](https://keqinjian.github.io/Anti-Entropy-Observatory/)查找相近配置的实测结果。也可以在 Studio 的「调优」页，[测一测自己的机器](docs/preview.md#observatory)，自愿分享结果。
 
@@ -40,7 +40,7 @@ C++20 / CUDA 本地推理引擎。可以混用不同型号的显卡，分别设�
 
 ```powershell
 $ae = if (Test-Path .\bin\ae.exe) { '.\bin\ae.exe' } else { '.\out\studio\ae.exe' }
-& $ae run 'D:\models\Qwen4' --gpu 0 --vram-mib 45056 --cores 4 --context 8192 --goal balanced --prompt '用三句话解释前缀缓存。'
+& $ae run 'D:\models\Qwen4' --gpu 0 --vram-mib 45056 --cores 4 --context 8192 --goal balanced --matmul boost --prompt '用三句话解释前缀缓存。'
 ```
 
 上例给 0 号卡分配 44 GiB。显存较少时请先用 Studio 查看可行配置。[从源码构建](docs/server.md#自行构建) · [引擎设计](docs/architecture.md) · [接入自己的 Agent](examples/bunny/README.md)

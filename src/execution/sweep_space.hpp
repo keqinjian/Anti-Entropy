@@ -43,6 +43,12 @@ struct SweepSpace {
     constexpr size_t offset(unsigned i,unsigned tile) const {
         return ((i%planes+1)*bytes()-(i/planes+1)*row*tile)/sizeof(float);
     }
+    // The last tile stays in workspace. Earlier tiles share three banks,
+    // with one complete expert layer reserved even at the end of history.
+    static constexpr unsigned slots_for(unsigned rows,unsigned tile) {
+        const auto per_bank=((rows-1)/tile+2)/3;
+        return 256+unsigned((per_bank*row*tile+expert_bytes-1)/expert_bytes);
+    }
     unsigned limit(unsigned start,unsigned remaining,unsigned tile) const {
         const unsigned banks=3*unsigned((slots-256)*expert_bytes/(tile*row));
         // End of live KV increases with sweep size. Find the last full

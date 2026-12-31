@@ -174,11 +174,15 @@ def stop_service(child, *, notified=False, timeout=12):
         return child.wait(timeout=5)
 
 
-@contextmanager
 def launch(args, *, env=None, deadline=None, observer=None):
+    return launch_command(serve_command(args), env=env, deadline=deadline, observer=observer)
+
+
+@contextmanager
+def launch_command(cmd, *, env=None, deadline=None, observer=None):
+    """Run an isolated local benchmark using an already composed serve command."""
     check_benchmark_host()
     token = secrets.token_hex(24)
-    cmd = serve_command(args)
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == 'nt' else 0
     started = time.perf_counter()
     child = subprocess.Popen(cmd, stderr=subprocess.PIPE, encoding='utf-8', errors='replace',

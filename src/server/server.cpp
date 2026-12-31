@@ -122,6 +122,7 @@ class Queue {
     const unsigned slots, parallel;
     const bool single_flash;
     unsigned active = 0, counting = 0, submitting = 0;
+    Clock::time_point last_work = Clock::now();
     std::string_view phase = "ok";
     Ticket projecting, paused, borrower;
 
@@ -258,6 +259,7 @@ public:
     void submitted() {
         std::lock_guard lock(mutex);
         --submitting;
+        last_work = Clock::now();
         change.notify_all();
     }
 
@@ -335,6 +337,7 @@ public:
     std::size_t release(const Ticket& job, qwen::Completion& result, unsigned thoughts, const Json& visible_ms) {
         std::lock_guard lock(mutex);
         if (!std::erase(line, job)) return result.generated.size();
+        last_work = Clock::now();
         if (job->started) --active;
         if (borrower == job) borrower.reset();
         if (projecting == job) projecting.reset();
@@ -501,7 +504,11 @@ public:
         }
         struct Reader {
             Queue& q;
-            ~Reader() { std::lock_guard lock(q.mutex); --q.counting; }
+            ~Reader() {
+                std::lock_guard lock(q.mutex);
+                --q.counting;
+                q.last_work = Clock::now();
+            }
         } reader{*this};
         return options.count_input(request);
     }
@@ -510,11 +517,21 @@ public:
     // Never hold that lock while waiting for a device or the file system.
     Json control(std::string_view action, const Options& options) {
         std::unique_lock lock(mutex);
+        // Check all principals and close admission in the same critical section.
+        // A quiet poll on Studio's own account cannot establish global idleness.
+        const bool idle = action == "try-unload";
+        if (idle && (phase != "ok" || !line.empty() || counting || submitting ||
+                     Clock::now() - last_work < 90s)) {
+            auto result = status();
+            result["acquired"] = false;
+            return result;
+        }
         if (phase == "loading" || phase == "unloading")
             throw Error{409, "transition_in_progress", "A weight transition is in progress."};
         if (action == "drain" || action == "resume") {
             if (phase == "unloaded") throw Error{409, "model_unloaded", "Load the model first."};
             phase = action == "drain" ? "draining" : "ok";
+            last_work = Clock::now();
             return status();
         }
         const bool load = action == "load";
@@ -545,7 +562,10 @@ public:
             load_ms = elapsed;
         }
         phase = load ? "ok" : "unloaded";
-        return status();
+        last_work = Clock::now();
+        auto result = status();
+        if (idle) result["acquired"] = true;
+        return result;
     }
 
     Json stats(const std::string& user) {
@@ -932,7 +952,7 @@ void serve(const Options& options, Generate generate, std::stop_token stop) {
     http.Get("/health", [&](const In&, Out& out) { reply(out, service.queue.health()); });
     if (!options.control_key.empty()) {
         http.Get("/v1/admin/stats", [&](const In&, Out& out) { reply(out, service.queue.stats({})); });
-        http.Post(R"(/v1/admin/(drain|resume|load|unload))", [&](const In& req, Out& out) {
+        http.Post(R"(/v1/admin/(drain|resume|load|unload|try-unload))", [&](const In& req, Out& out) {
             try { reply(out, service.queue.control(req.matches[1].str(), options)); }
             catch (const Error& error) { reject(out, error); }
         });

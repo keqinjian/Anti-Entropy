@@ -11,49 +11,48 @@ constexpr size_t tail_width = 3 * qsa_pool_width;
 static_assert(width == 2048 && vocab >= DraftGuides::prefix &&
               (vocab - DraftGuides::prefix) % DraftGuides::ways == 0);
 
-// The drafter has its own quantization policy. In particular the three expert
-// banks in this build are Q8_0 while all 40 backbone banks are Q6_K.
+// The draft block has its own quantization, independent of the backbone.
+constexpr std::string_view draft_prefix = "blk.40.";
 class DraftWeights {
     struct View { const Tensor* tensor; const std::byte* data; };
     std::unordered_map<std::string, View> map_;
 public:
-    DraftWeights(const Model& model, std::byte* dest, size_t capacity) {
-        constexpr std::string_view prefix = "blk.40.";
+    DraftWeights(const Model& model, std::byte* dest) {
         constexpr size_t chunk = 8 * MiB;
         auto staging = std::make_unique_for_overwrite<std::byte[]>(chunk);
         for (auto& part : model.parts) {
             BinaryFile file(part.path);
             for (auto& t : part.tensors) {
-                if (!t.name.starts_with(prefix)) continue;
-                if (t.bytes > capacity) throw std::runtime_error("oversize MTP block");
-                map_.emplace(t.name.substr(prefix.size()), View{&t, dest});
+                if (!t.name.starts_with(draft_prefix)) continue;
+                map_.emplace(t.name.substr(draft_prefix.size()), View{&t, dest});
                 for (size_t p = 0; p < t.bytes; p += chunk) {
                     size_t bytes = std::min(chunk, t.bytes - p);
                     file.read(t.offset + p, staging.get(), bytes);
                     check(cudaMemcpy(dest + p, staging.get(), bytes, cudaMemcpyHostToDevice));
                 }
                 dest += t.bytes;
-                capacity -= t.bytes;
             }
         }
-        if (capacity) throw std::runtime_error("incomplete Qwen4 Q8_0 MTP block");
     }
 
-    const std::byte* weight(const std::string& name, std::initializer_list<uint64_t> shape,
-                            std::string_view format) const {
+    View weight(const std::string& name, std::initializer_list<uint64_t> shape,
+                std::string_view format) const {
         auto [t, data] = map_.at(name + ".weight");
-        if (t->type != format || !std::equal(shape.begin(), shape.end(), t->dims.begin(), t->dims.end()))
+        if ((!format.empty() && t->type != format) ||
+            !std::equal(shape.begin(), shape.end(), t->dims.begin(), t->dims.end()))
             throw std::runtime_error("unexpected MTP tensor: " + t->name);
-        return data;
+        return {t, data};
     }
     const float* vec(const std::string& name, unsigned size) const {
-        return reinterpret_cast<const float*>(weight(name, {size}, "F32"));
+        return reinterpret_cast<const float*>(weight(name, {size}, "F32").data);
     }
-    Matrix matrix(const std::string& name, unsigned in, unsigned out, std::string_view type = "Q8_0") const {
-        return {weight(name, {in, out}, type), encoding(type), int(in), int(out)};
+    Matrix matrix(const std::string& name, unsigned in, unsigned out, std::string_view type = {},
+                  bool bank = false) const {
+        const auto [t, data] = bank ? weight(name, {in, out, 256}, type) : weight(name, {in, out}, type);
+        return {data, encoding(t->type), int(in), int(out)};
     }
     Matrix experts(const std::string& name, unsigned in, unsigned out) const {
-        return {weight(name, {in, out, 256}, "Q8_0"), Encoding::Q8_0, int(in), int(out)};
+        return matrix(name, in, out, {}, true);
     }
     Mixer mixer(const std::string& prefix, bool head = false) const {
         return {vec(prefix + "norm", 8192),
@@ -72,14 +71,23 @@ size_t cache_bytes(unsigned ctx,bool pooled) {
 }
 }
 
-uint64_t Mtp::bytes(unsigned ctx,unsigned lanes,bool pooled) {
-    return weights_bytes + Workspace(window,nullptr,1,true).bytes + lanes*cache_bytes(ctx,pooled);
+uint64_t Mtp::weight_bytes(const Model& model) {
+    uint64_t total = 0;
+    for (const auto& part : model.parts)
+        for (const auto& t : part.tensors)
+            if (t.name.starts_with(draft_prefix)) total += t.bytes;
+    if (!total) throw std::runtime_error("missing Qwen4 MTP block");
+    return total;
+}
+
+uint64_t Mtp::workspace_bytes(unsigned ctx,unsigned lanes,bool pooled) {
+    return Workspace(window,nullptr,1,true).bytes + lanes*cache_bytes(ctx,pooled);
 }
 
 Mtp::Mtp(const Model& model, Matrix input, Vocabulary output, unsigned ctx,KvView kv)
-    : context_(ctx), weights_(weights_bytes), scratch_(Workspace(window,nullptr,1,true).bytes),
+    : context_(ctx), weights_(weight_bytes(model)), scratch_(Workspace(window,nullptr,1,true).bytes),
       cache_(cache_bytes(ctx,kv.pages!=nullptr)), w_(window, scratch_.data(),1,true), input_(input), output_(output) {
-    DraftWeights d(model, weights_.data(), weights_bytes);
+    DraftWeights d(model, weights_.data());
     hnorm_ = d.vec("nextn.hnorm", 8192);
     eh_ = d.matrix("nextn.eh_proj", 4096, 2048);
     head_ = d.mixer("nextn.hc_head_", true);
@@ -88,7 +96,7 @@ Mtp::Mtp(const Model& model, Matrix input, Vocabulary output, unsigned ctx,KvVie
     l.ffn = d.mixer("hc_ffn_");
     l.projection = d.matrix("attn_output", 4096, 2048);
     l.router = d.matrix("ffn_gate_inp", 2048, 256, "F32");
-    l.shared_router = {d.weight("ffn_gate_inp_shexp", {2048}, "F32"), Encoding::F32, 2048, 1};
+    l.shared_router = {d.weight("ffn_gate_inp_shexp", {2048}, "F32").data, Encoding::F32, 2048, 1};
     l.experts = {d.experts("ffn_gate_exps", 2048, 512), d.experts("ffn_up_exps", 2048, 512),
                  d.experts("ffn_down_exps", 512, 2048)};
     l.shared = {d.matrix("ffn_gate_shexp", 2048, 512), d.matrix("ffn_up_shexp", 2048, 512),
@@ -277,7 +285,7 @@ const float* Mtp::propose_lanes(std::span<Mtp*> lanes, const float* prior, const
     // The preceding target scores remain live until the new target pass.
     // Reuse the retired expert phase for guided proposals.
     static_assert((window/2)*8*width>=DraftGuides::capacity*vocab);
-    if (n<=DraftGuides::capacity && m.output_.format==Encoding::Q8_0 &&
+    if (n<=DraftGuides::capacity && m.output_.guided() &&
         std::all_of(guides.previous,guides.previous+n,[](const auto* p){ return p; })) {
         m.output_.draft(w.x,guides,w.routed,n,s);
         return w.routed;
@@ -326,7 +334,7 @@ const float* Mtp::predict(int pos, const int* cursor, cudaStream_t s, const floa
     inject(w.residual, w.y, w.low, s);
     experts(w,s);
     mixer(head_, w, s);
-    if (guide && output_.format == Encoding::Q8_0)
+    if (guide && output_.guided())
         output_.draft(w.x,DraftGuides{guide},w.logits,1,s);
     else output_(w.x, w.logits, s);
     return w.residual;

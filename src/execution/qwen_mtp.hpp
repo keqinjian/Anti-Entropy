@@ -9,7 +9,6 @@ namespace ae::qwen {
 // output_hc) with token[i+1] and predicts token[i+2]. All arrays are on-device.
 class Mtp {
     static constexpr unsigned window = 256;
-    static constexpr uint64_t weights_bytes = 915168256; // blk.40, Q8_0 + BF16 index + FP32 norms
     unsigned context_;
     cuda::Buffer weights_, scratch_, cache_;
     Workspace w_;
@@ -35,7 +34,8 @@ class Mtp {
 
 public:
     // Extra device storage. Input embedding and vocabulary projection are borrowed.
-    static uint64_t bytes(unsigned ctx,unsigned lanes=1,bool pooled=false);
+    static uint64_t weight_bytes(const Model&);
+    static uint64_t workspace_bytes(unsigned ctx,unsigned lanes=1,bool pooled=false);
     // One execution stream. Borrow the leader's weights and temporary storage
     // while retaining independent mutable K/V, pools and rollback cursors.
     struct Share {};

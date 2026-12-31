@@ -3,6 +3,8 @@
 #include "backends/cpu_features.hpp"
 #include "execution/qwen_mtp.hpp"
 #include "codec/matvec.cuh"
+#include "codec/ple.hpp"
+#include "core/resources.hpp"
 #include "planner/stage_cost.hpp"
 #include "planner/vram.hpp"
 #include "execution/qwen_recovery.hpp"
@@ -57,18 +59,18 @@ struct StageFootprint {
 
 // Cut selection and materialization must use the same exact byte counts.
 // No device memory or weight bindings are needed to price an interval.
-inline StageFootprint footprint(const Request& req,Segment seg,int sm,KvPacking packing={}) {
+inline StageFootprint footprint(const Request& req,Segment seg,int sm,uint64_t draft_weights,KvPacking packing={}) {
     const Context state(req,seg,packing);
     const auto prior=seg.drafts(req)?row_bytes*(1+draft_queue(req)+int(req.prefix_cache)):0;
     const bool pooled=req.kv_pool_tokens!=0;
     auto lane=state.bytes+int(req.prefix_cache)*state.recurrent_bytes;
-    if (prior) lane+=Mtp::bytes(req.context,2,pooled)-Mtp::bytes(req.context,1,pooled)+prior;
+    if (prior) lane+=Mtp::workspace_bytes(req.context,2,pooled)-Mtp::workspace_bytes(req.context,1,pooled)+prior;
     const auto shared=Context::shared_bytes(req,seg);
     const auto rows=replay_rows(req);
     const auto work=Workspace(req.window,nullptr,output_rows(req),false,sm).bytes+shared+state.scratch_bytes+
         req.parallel*(state.bytes+int(req.prefix_cache)*state.recurrent_bytes)+
         (req.sgemm?cuda::Dense::bytes:0)+rollback_bytes(req,state)+RecoveryTape::bytes(state,rows)+
-        (prior?Mtp::bytes(req.context,req.parallel,pooled)+req.parallel*prior:0);
+        (prior?draft_weights+Mtp::workspace_bytes(req.context,req.parallel,pooled)+req.parallel*prior:0);
     return {lane,shared,state.scratch_bytes,work};
 }
 
@@ -105,6 +107,14 @@ constexpr KvPacking residency_kv(KvFormat format,unsigned layers,unsigned capaci
 // A CPU gate slot is transient. Count fixed layers and reusable GPU slots,
 // excluding borrowed KV, workspace, draft weights and prefill replicas.
 inline void account_experts(Plan& plan,const Layout& mem) {
+    if (mem.mixed) {
+        const auto streamed=unsigned(mem.segment.end-mem.resident)*256;
+        const auto cold=streamed ? mem.host_weights*(streamed-mem.slots)/streamed : 0;
+        plan.stages.back().cold_bytes=cold;
+        plan.expert_full_bytes+=mem.expert_total;
+        plan.expert_cache_bytes+=mem.expert_total-cold;
+        return;
+    }
     const auto full=(mem.segment.end-mem.segment.begin)*layer_bytes;
     const auto fixed=(mem.resident-mem.segment.begin)*layer_bytes;
     const auto cached=std::min(full,fixed+3*expert_bytes*(mem.slots-mem.gate_slots));
@@ -139,6 +149,50 @@ inline void grow_host_slab(Layout& stage,unsigned slots,uint64_t budget) {
     stage.row_slab=goal;
 }
 
+// One copy of each seeded expert remains available in RAM. Keep both
+// sweep banks and any transient CPU slots free on first use.
+inline void seed_slots(Layout& mem,const Request& req) {
+    const int layers=mem.seed_end()-mem.resident;
+    if (layers<=0 || !mem.elastic || mem.preload || mem.disk_weights) return;
+    if (mem.adaptive) {
+        mem.seed_per_layer=(mem.slots-256*mem.adaptive)/layers;
+    } else if ((mem.map_bytes || mem.load_pinned) && req.window>=256 && stream_boost(req.matmul)) {
+        const unsigned reserve=mem.gate_slots+(mem.overlap ? 512u : 256u);
+        if (mem.slots>reserve) mem.seed_per_layer=std::min(256u,(mem.slots-reserve)/layers);
+    }
+}
+
+// Prefer a direct input mapping. Without a draft head, a small staging
+// tile can also serve the selected rows from ordinary RAM or the shard.
+inline std::string elastic_input(Layout& mem,const WeightIndex& index,const Model& model,const Request& req,
+                                 int sm,uint64_t cap,uint64_t ram,uint64_t pin,uint64_t table) {
+    if (!mem.elastic || mem.mapped_input) return {};
+    const bool sparse=sparse_input_boost(req);
+    auto place=[&](Layout& bank) {
+        if (sparse) if (auto n=index.map_input(bank,req,cap,ram,pin,table)) return n;
+        return bank.stage_input(model,req,cap,ram,pin);
+    };
+    auto extra=place(mem);
+    std::string note;
+    if (!extra && sparse && !mem.disk_weights && !req.cpu_experts) {
+        // A 630 MiB layer no longer needs its RAM mirror once fixed.
+        // Try exchanging that mirror for the 515 MiB input table. Keep
+        // the existing context sweep, double buffering and PLE allocation.
+        const auto floor=std::max(mem.overlap?512u:256u,SweepSpace::slots_for(req.context,req.window));
+        if (mem.slots<=floor) return {};
+        auto trial=mem;
+        trial.promote_experts(1);
+        extra=place(trial);
+        if (!extra || trial.slots<floor) return {};
+        trial.q6x4=trial.q6x4 || sm==70 || sm>=80;
+        mem=std::move(trial);
+        note=mem.q6x4 ? ", fixed one more Q6x4 layer" : ", fixed one more Q6_K layer";
+    }
+    if (!extra) return {};
+    note+=mem.mapped_input ? ", mapped input" : mem.host_input ? ", RAM input" : ", file input";
+    return note+" adds "+std::to_string(extra)+" slots ("+std::to_string(mem.slots)+" total)";
+}
+
 // Full mapped backing is optional. When the user grants less pinned RAM,
 // fix the smallest complete prefix needed to fit the remaining compressed
 // layers. Keep at least 256 reusable slots and charge both map mirrors.
@@ -148,9 +202,9 @@ inline std::string map_experts(Layout& mem,const WeightIndex& index,const Reques
     const bool pooled=req.kv_pool_tokens && req.codec_policy==CodecPolicy::mapped &&
         req.residency==Residency::automatic && !req.batch_decode && !req.mtp && !req.lookup &&
         !req.prefill_helper && mem.segment.begin==0 && mem.segment.end==blocks;
-    if ((!pooled && req.parallel!=1) || req.window<32 || req.matmul!=MatmulMode::strict ||
-        req.dispatch==Dispatch::eager ||
-        verify_rows(req)>codec::PullMap::max_rows) return "unchanged: mapped needs strict graphs and one lane or unbatched pooled lanes without drafts";
+    if ((req.parallel!=1 && !(pooled && req.matmul==MatmulMode::strict)) ||
+        req.window<32 || !stream_math(req.matmul) ||
+        req.dispatch==Dispatch::eager) return "unchanged: mapped needs graphs and one strict/guarded/staged lane or strict pooled lanes without drafts";
 
     const auto ceiling=codec::PullMap::bytes(blocks*256,mem.slots);
     // The backing itself is pinned. DMA can use it in place of both
@@ -160,7 +214,7 @@ inline std::string map_experts(Layout& mem,const WeightIndex& index,const Reques
     const size_t slab=host_gate && !mem.segment.owns(1) ? req.window*sizeof(Tile) : 0;
     // The loader retires before the host directory and runtime slabs are allocated.
     const auto runtime=mem.pinned-6*expert_bytes*mem.upload_slots+slab+ceiling;
-    const auto overhead=std::max(runtime,mem.load_pinned);
+    const auto overhead=std::max(runtime,mem.load_pinned+mem.mapped_input);
     const auto budget=std::min(pinned,ram-host_reserve);
     const unsigned depth=mem.segment.end-mem.resident;
     auto layers=budget>overhead ? std::min<uint64_t>(depth,(budget-overhead)/layer_bytes) : 0;
@@ -202,15 +256,10 @@ inline std::string map_experts(Layout& mem,const WeightIndex& index,const Reques
     // this layer's attention and routing with the incoming experts.
     if (adaptive && req.window>=512) next.adaptive=std::min(2u,next.slots/256);
     unsigned extra=0;
-    if (!adaptive && !req.mtp && !req.prefill_helper && depth==blocks) {
-        // Preserve the PLE read strategy. Both a full mapping and a rolling
-        // view use memory beyond the pinned allocation.
-        const auto spare=ram-host_reserve-next.pinned;
-        const auto view=req.ple_source==PleSource::file ? 0 :
-                        spare>=table ? table :
-                        req.compact && req.window>=256 ? std::min<uint64_t>(spare,256*MiB) : 0;
-        extra=index.map_input(next,cap,std::min(pinned,ram-host_reserve-view));
-    }
+    // MTP gathers the selected token rows from this table. Its full
+    // vocabulary projection uses the separate, device-resident output.
+    if (!adaptive && !req.prefill_helper && depth==blocks && (!req.mtp || sparse_input_boost(req)))
+        extra=index.map_input(next,req,cap,ram,pinned,table);
     // Host jobs borrow transient slots from the physical pitch. Count
     // the input table rebate before deciding how many sweep banks fit.
     if (host_gate) {
@@ -275,7 +324,7 @@ inline void add_helpers(ExecutionPlan& result,const Model& model,const WeightInd
         const unsigned i=(stage+1)%count;
         const Segment segment{int(a),int(b)};
         if (i && b>p.helper_limits[stage]) return {};
-        if (i && index.size(segment,req)+footprint(req,segment,devices[i]->sm).work>budget(i)) return {};
+        if (i && index.size(segment,req)+footprint(req,segment,devices[i]->sm,0).work>budget(i)) return {};
         // All weights needed by the last stage are already on the primary.
         return planner::StageCost{0.,effort(segment,*devices[i])};
     });
@@ -293,7 +342,7 @@ inline void add_helpers(ExecutionPlan& result,const Model& model,const WeightInd
         const auto cap=budget(i);
         const auto& d=*devices[i];
         const Segment seg{begin,int(route.ends[i-1])};
-        const auto shape=footprint(req,seg,d.sm);
+        const auto shape=footprint(req,seg,d.sm,0);
         auto mem=index.layout(cap,host-p.pinned,limits.pinned-p.pinned,shape.work,req,seg);
         mem.q6x4=d.sm>=80 || (d.sm==70 && req.codec_policy==CodecPolicy::phase);
         if (req.projection_cache && req.window>=32) {
@@ -436,6 +485,13 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
     if (limits.pinned<bridge || host_cap<bridge)
         throw std::runtime_error("inter-device bridge exceeds host or pinned budget");
     const WeightIndex index(m,req.context>cuda::qsa_dense_limit);
+    if (index.mixed && (count!=1 || req.parallel!=1 || req.cpu_experts || req.batch_decode ||
+                        req.prefill_helper || req.residency!=Residency::automatic ||
+                        (req.codec_policy!=CodecPolicy::baseline && req.codec_policy!=CodecPolicy::mapped)))
+        throw std::invalid_argument("UD-IQ3_XXS needs one GPU, one lane and the baseline or mapped codec");
+    if (index.mixed && req.codec_policy==CodecPolicy::mapped && verify_rows(req)>codec::PullMap::max_rows)
+        throw std::invalid_argument("mapped IQ experts require --lookup 0..2 and --mtp 0..2 or auto");
+    const auto draft_weights=req.mtp ? Mtp::weight_bytes(m) : 0;
     const auto table=m.find("per_layer_token_embd.weight").bytes;
     auto candidate=[&](StageCuts cuts,bool reverse) {
         ExecutionPlan result;
@@ -443,6 +499,7 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
         // reduction contract tied to the user's first GPU across those cuts.
         result.reduction_device=limits.gpus.front();
         auto& p=result.summary;
+        p.mixed=index.mixed;
         p.graph=true;
         p.window=req.window;
         p.sgemm=req.sgemm;
@@ -478,12 +535,12 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
             const auto format=req.kv_format;
             const bool prefix=format==KvFormat::prefix8;
             KvPacking packing{format==KvFormat::f16?banks:0,(format==KvFormat::i8 || prefix)?banks:0,prefix};
-            auto shape=footprint(req,seg,d.sm,packing);
+            auto shape=footprint(req,seg,d.sm,draft_weights,packing);
             if (format==KvFormat::fit || format==KvFormat::fit_i8 || format==KvFormat::adaptive) {
                 const auto full=index.size(seg,req)+shape.work;
                 if (full>cap) {
                     packing=residency_kv(format,banks,physical,full-cap);
-                    if (packing.half || packing.i8) shape=footprint(req,seg,d.sm,packing);
+                    if (packing.half || packing.i8) shape=footprint(req,seg,d.sm,draft_weights,packing);
                 }
             }
             p.kv_prefix8=packing.prefix;
@@ -499,9 +556,16 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
             const bool streams_here=req.stream_owner==j+1;
             if (req.stream_owner && streams_here!=(mem.resident<seg.end))
                 throw std::runtime_error("streamed experts do not fit on the selected GPU grant");
-            mem.q6x4=resident && !mem.slots && (d.sm>=80 || (phase_policy(req.codec_policy) && d.sm==70));
-            if (req.codec_policy!=CodecPolicy::baseline) {
-                if (phase_policy(req.codec_policy)) {
+            const bool automatic=req.auto_codec && req.codec_policy==CodecPolicy::baseline;
+            if (!mem.mixed && count==1 && (mem.slots || mem.mapped_input)) p.codec_policy=stream_codec(req);
+            mem.q6x4=!mem.mixed && resident && !mem.slots &&
+                     (d.sm>=80 || (d.sm==70 && (automatic || phase_policy(req.codec_policy))));
+            if (mem.mixed) {
+                p.codec_decision=resident ? "resident mixed IQ" : mem.map_bytes ?
+                    "mixed IQ prefix with GPU pulls" : "mixed IQ prefix with native expert uploads";
+                if (mem.mapped_input) p.codec_decision+=", mapped input";
+            } else if (p.codec_policy!=CodecPolicy::baseline) {
+                if (phase_policy(p.codec_policy)) {
                     if (!p.codec_decision.empty()) p.codec_decision+="; ";
                     // Trial device ordinals can differ from the restored service's.
                     p.codec_decision+="stage "+std::to_string(i)+" "+std::to_string(seg.begin)+".."+
@@ -511,9 +575,10 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
                         const bool gate=owner && req.codec_policy==CodecPolicy::mapped && d.sm>=70 &&
                             req.cpu_experts && req.cpu_experts<=codec::GateTask::capacity &&
                             limits.cores>=4 && cpu::supports_avx2() &&
-                            verify_rows(req)<=codec::PullMap::max_rows &&
                             !req.prefill_helper && req.residency==Residency::automatic;
-                        if (req.cpu_experts && !gate && !p.cpu_gate_slots)
+                        if (verify_rows(req)>codec::PullMap::max_rows)
+                            p.codec_decision+="unchanged: mapped experts require --lookup 0..2 and --mtp 0..2";
+                        else if (req.cpu_experts && !gate && !p.cpu_gate_slots)
                             p.codec_decision+="unchanged: host assistance unavailable";
                         else p.codec_decision+=map_experts(mem,index,req,cap,host_cap-p.host_weights-p.pinned,
                                                           limits.pinned-p.pinned,table,gate);
@@ -530,20 +595,24 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
                         }
                     } else if (mem.slots) {
                         p.codec_decision+=mem.select_codec(m,req,d.sm,cap,limits.cores);
-                        if (count==1 && req.codec_policy==CodecPolicy::elastic) {
+                        if (count==1 && p.codec_policy==CodecPolicy::elastic) {
                             if (req.cpu_experts && req.parallel==1 && limits.cores>=4 && cpu::supports_avx2() &&
                                 mem.host_weights>=layer_bytes && mem.row_slab) {
                                 grow_host_slab(mem,req.cpu_experts,std::min(limits.pinned,host_cap-host_reserve-mem.host_weights));
                                 p.codec_decision+=", paired host prefill";
                             }
-                            if (auto extra=mem.stage_input(m,req,cap,host_cap,limits.pinned))
-                                p.codec_decision+=", file input adds "+std::to_string(extra)+
-                                                  " slots ("+std::to_string(mem.slots)+" total)";
+                            p.codec_decision+=elastic_input(mem,index,m,req,d.sm,cap,host_cap,limits.pinned,table);
                         }
-                    } else p.codec_decision+=resident ? "resident" : "fixed prefix";
+                    } else p.codec_decision+=resident ? (mem.q6x4 ? "resident Q6x4" : "resident Q6_K") : "fixed prefix";
+                    seed_slots(mem,req);
+                    if (mem.seed_per_layer)
+                        p.codec_decision+=", "+std::to_string(mem.seed_per_layer)+" seeded slots/layer";
                 } else if (depth!=1 || req.prefill_helper) p.codec_decision="unchanged: multi-device placement";
                 else if (mem.slots) p.codec_decision=mem.select_codec(m,req,d.sm,cap,limits.cores);
                 else p.codec_decision=resident ? "unchanged: all experts resident" : "unchanged: fixed prefix";
+            } else if (resident && stream_boost(req.matmul)) {
+                if (!p.codec_decision.empty()) p.codec_decision+="; ";
+                p.codec_decision+="stage "+std::to_string(i)+(mem.q6x4 ? " resident Q6x4" : " resident Q6_K");
             }
             if (req.batch_decode && !resident) {
                 // Only one directory may resolve the raw Q6_K routes.
@@ -583,10 +652,13 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
             }
             spare[i]=cap-mem.device_total();
             interleave&=parked<=spare[i];
-            // While a mapped stage gathers experts on the main graph, the
-            // shared branch uses the two retired attention projections.
-            bool branch=graph && d.sm==89 && !req.serial_experts;
+            // The shared expert reuses the retired K/V projections while
+            // the main graph routes and evaluates the selected experts.
+            const bool branch=graph && !req.serial_experts &&
+                              (d.sm==89 || mem.volta_decode(d.sm) ||
+                               mem.volta_stream(d.sm,req.matmul,"AE_VOLTA_STREAM_FORK"));
             p.stages.push_back({d.ordinal,seg.begin,seg.end,mem.device_total(),mem.slots,graph,branch});
+            p.stages.back().sm=d.sm;
             account_experts(p,mem);
             if (mem.elastic && mem.slots && (mem.map_bytes || (req.parallel==1 && !req.cpu_experts)) &&
                 req.window>1 && req.residency==Residency::automatic) {
@@ -620,16 +692,16 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
             p.projection_cache_bytes+=mem.projection_bytes;
             p.workspace+=mem.workspace;
             if (mem.map_bytes) p.mapped_weights+=mem.host_weights;
-            else p.host_weights+=mem.host_weights;
+            else p.host_weights+=mem.host_weights+mem.host_input;
             p.mapped_embedding+=mem.mapped_input;
             p.file_embedding+=mem.input_backing;
             p.embedding_staging+=mem.input_tile;
             // Locked weights coexist with the loader. The temporary upload
             // buffers retire before this stage allocates runtime slots.
-            const auto loading=mem.load_pinned+(mem.map_bytes?mem.host_weights+mem.mapped_input:mem.input_tile);
+            const auto loading=mem.load_pinned+mem.locked_payload();
             p.pinned_peak=std::max(p.pinned_peak,p.pinned+std::max(loading,mem.pinned));
             p.pinned+=mem.pinned;
-            p.expert_h2d+=(seg.end-mem.resident)*bundle_bytes;
+            p.expert_h2d+=mem.mixed ? mem.host_weights/32 : (seg.end-mem.resident)*bundle_bytes;
             p.slots+=mem.slots;
             if (mem.elastic) p.elastic_slots+=mem.slots;
             p.preload_layers+=mem.preload;
@@ -640,7 +712,7 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
         // streamed stages can retain a window across layer visits.
         result.sweep=p.slots && req.window>1 && req.residency==Residency::automatic &&
             (depth==1 || (req.parallel==1 && req.window>=256 && phase_policy(req.codec_policy) &&
-                           req.matmul==MatmulMode::strict));
+                           stream_math(req.matmul)));
         if (result.sweep && depth>1)
             for (size_t i=0;i<depth;++i) if (result.stages[i].memory.slots)
                 p.codec_decision+="; layer sweep on stage "+std::to_string(i);
@@ -679,7 +751,10 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
         }
         // Budget the worst case, even though the OS faults in only touched
         // pages. Expert backing has priority over this optional acceleration.
-        const auto room=host_cap-p.host_weights-p.pinned;
+        // Row storage is allocated before loading. Count transient loader
+        // stripes even when the running service needs fewer pinned pages.
+        require_budget("RAM",p.host_weights+p.pinned_peak+host_reserve,host_cap);
+        const auto room=host_cap-p.host_weights-p.pinned_peak;
         if (req.ple_source!=PleSource::file && table+host_reserve<=room) {
             p.ple_mapping_bytes=table;
         } else if (req.ple_source==PleSource::map) {
@@ -690,6 +765,16 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
             // syscall path even when the full table would violate the cap.
             p.ple_mapping_bytes=std::min<uint64_t>(room-host_reserve,256*MiB);
         }
+        // The host reserve already includes a small row cache per reader.
+        // With a rolling view every decode miss is a file read. Retain
+        // packed rows in spare RAM without shrinking a sweep or a KV loan.
+        size_t extra_rows=0;
+        if (p.ple_mapping_bytes && p.ple_mapping_bytes<table && p.expert_h2d &&
+            result.stages.size()==1 && result.helpers.empty()) {
+            const auto spare=room-host_reserve-p.ple_mapping_bytes;
+            extra_rows=std::min<uint64_t>(32*MiB,spare)/PleTable::row_bytes;
+        }
+        p.ple_cache_bytes=(PleTable::base_rows+extra_rows)*PleTable::row_bytes;
         if (!result.helpers.empty()) {
             // Independent GGUF readers can overlap PCIe uploads. Account
             // for both temporary slabs before admitting a second loader.
@@ -706,23 +791,25 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
                 p.pinned_peak=std::max(p.pinned_peak,peak_load);
             }
         }
-        // Ordinary resident stages load one at a time. Each can use the
-        // whole reader budget. Streaming and replica loaders have their own
-        // worker assignments and may be active concurrently.
-        if (p.resident==blocks && !p.slots && result.helpers.empty()) {
-            for (auto& stage:result.stages)
-                if (stage.memory.load_pinned) stage.memory.file_readers=std::min(4u,limits.cores);
+        // With no helpers, stages load sequentially. The file readers
+        // retire before any streamed expert or CPU compute workers start.
+        if (result.helpers.empty()) for (auto& stage:result.stages) {
+            auto& mem=stage.memory;
+            if (mem.load_pinned && ((p.resident==blocks && !p.slots) ||
+                                    (req.parallel==1 && mem.elastic && req.matmul!=MatmulMode::strict)))
+                mem.load_readers=std::min(4u,limits.cores);
         }
         // Lock the two tiny command blocks only after model loading.
         // A skewed split or a tight host budget retains joint verification.
         constexpr auto wires=2*sizeof(BatchControl);
-        const auto assigned=p.ple_mapping_bytes?p.ple_mapping_bytes+host_reserve:0;
+        const auto assigned=p.ple_mapping_bytes+host_reserve+extra_rows*PleTable::row_bytes;
         if (stripe && peak<=1.5*(total-peak) &&
             room>=assigned+wires && limits.pinned>=p.pinned+wires) {
             p.duplex=true;
             p.pinned+=wires;
             p.pinned_peak=std::max(p.pinned_peak,p.pinned);
         }
+        p.peak_host_bytes=p.host_weights+p.pinned_peak+assigned;
         return std::pair{penalty+peak+0.5*total,std::move(result)};
     };
     if (fixed) return candidate(*fixed,false).second;
@@ -747,7 +834,7 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
                 const Segment seg{int(a),int(b)};
                 const auto cap=gpu_budget(d,limits.caps[j],limits.reserve);
                 const auto bytes=index.size(seg,req);
-                if (bytes>cap || footprint(req,seg,d.sm).work+reserve>cap-bytes) return {};
+                if (bytes>cap || footprint(req,seg,d.sm,draft_weights).work+reserve>cap-bytes) return {};
                 const auto t=effort(seg,d);
                 return waves.stage(t,t);
             });

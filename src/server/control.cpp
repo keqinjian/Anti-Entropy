@@ -38,7 +38,8 @@ std::string control(int port, const std::string& action, unsigned wait_seconds, 
     if (personal) return request("/v1/" + action).dump();
     if (action == "totals") return request("/v1/admin/stats").dump();
     auto command = [&](const std::string& op) { return request("/v1/admin/" + op, true); };
-    if (action == "drain" || action == "resume" || action == "load") return command(action).dump();
+    if (action == "drain" || action == "resume" || action == "load" || action == "try-unload")
+        return command(action).dump();
     if (action != "unload" && action != "reload") throw std::invalid_argument("unknown control action");
 
     auto state = request("/health");

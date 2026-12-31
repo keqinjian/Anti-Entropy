@@ -5,6 +5,10 @@
 - **Windows 预编译包**包含 `bin\ae.exe`。安装器优先使用已有的 Python 3.10+，缺少时下载项目专用版本。缺少 cuBLAS 12 时，会询问是否下载约 538 MiB 的 NVIDIA 组件。
 - **源码包**会在本机编译。需要 Visual Studio 2022 的 C++ 桌面开发工具、Windows SDK、CUDA Toolkit、CMake 和 Ninja。安装器可按提示补齐工具，安装系统组件可能需要管理员权限。也可[自行构建](server.md#自行构建)。
 
+**使用 V100 或 TITAN V**　Windows 包内含 SM70 原生代码。源码编译请选择 CUDA 12.8 或 12.9。[NVIDIA 从 CUDA 13 开始移除了 Volta 的离线编译支持](https://developer.nvidia.com/blog/navigating-gpu-architecture-support-a-guide-for-nvidia-cuda-developers)。多版本共存时可在本次 PowerShell 窗口设置 `$env:CUDACXX = "$env:CUDA_PATH_V12_8\bin\nvcc.exe"`。
+
+在「部署」中选中单张 V100 后，可按卡容量试算 Qwen4。16 GiB 档流式读取专家，32 GiB 档优先让全部专家留在显存。预算较紧的 32 GiB 卡同样可以走流式路径。先用常规锁页额度，主存宽裕时再确认是否启用 GPU 直读。[两档的上限和复测命令](field.md#v100)。
+
 <a id="practice"></a>
 
 ## 准备 Qwen4 权重
@@ -13,6 +17,20 @@
 
 - **首次下载**　建议在 SSD 上预留 50 GiB。在「部署」页点「一键下载 Qwen4」，选择下载源和目录。两片通过 SHA-256 校验后，点「配置部署」填入路径。也可以从 [Hugging Face 固定版本](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c/UD-Q6_K_XL) 下载 `00001-of-00002` 和 `00002-of-00002` 两片。也可以用 [ModelScope](https://modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF) 的 `0cf55b45d14d0748b18b60b317acef3f8acf6091` 版本。上游同名文件有过更新，请勿混用不同版本的分片。
 - **已有权重**　在「部署」页选择整套分片所在的目录。目录里有多套权重时，选其中一片带编号的 GGUF。也可以把文件或目录直接拖到 `Install.cmd` 上。要核对文件完整性，可用 PowerShell 的 `Get-FileHash` 对照[两片的 SHA-256](../tools/studio_weights.py)。
+
+<a id="iq3"></a>
+
+### 小显存选项 · UD-IQ3_XXS
+
+「一键下载」中切换到 **UD-IQ3_XXS**。两片共 26.84 GiB，包含 40 层主干、原生 MTP 和 10.73 GiB 的 IQ4_NL 分层嵌入表。可从 [Hugging Face](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda/UD-IQ3_XXS) 或 [ModelScope](https://modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF) 获取。ModelScope 对应版本为 `4f337fc72572913dbcadce9390076d255c6586e0`。与 Q6 分目录存放。
+
+选择一张显卡、一路会话和 FP32 KV。先比较「速度优先」与「均衡」。低锁页预算使用普通上传，授权足够且需要分层时可由 GPU 直接读取主存中的压缩专家。直读时用自动 MTP、关闭原文查找。Studio 支持硬件标定、预算预览和推荐。Q6 的调优方案、观测站标准分数与 IQ3 分开。
+
+命令行可将下列 `--plan` 去掉启动服务。按实际显卡编号和可用内存修改额度。
+
+```powershell
+.\bin\ae.exe serve D:\Models\Qwen4-IQ3 --gpu 0 --context 16384 --vram-mib 11264 --ram-mib 24576 --pinned-mib 128 --cores 8 --matmul boost --mtp auto --lookup 7 --codec-policy baseline --plan
+```
 
 ## 第一次对话
 
@@ -26,12 +44,14 @@
 
 首次使用可在引导中点「测量并推荐」。Studio 会在所选显卡上测量显存读取、计算、上传和直读主存的速度，再按资源上限比较方案。尚未下载权重也可在「部署」或「调优」页单独测量硬件。需要至少两个 CPU 物理核，先卸载正在运行的模型。
 
-在完整部署页可直接比较方案。Studio 优先读取本机匹配的测量记录，缺少记录时按容量配置。使用 PowerShell 时，`-Recommend` 支持以下三档。默认都用单路、严格计算和 FP32 历史。Boost 需手动选择，可能改变回答。
+首次部署 Qwen4 默认「Boost 优先」，也可以点「严格计算」。Studio 按本机测量结果和资源预算预览，已有配置保留原精度。Boost 让部分预填走混合精度，回答可能变化。命令行直接运行 `ae run` 或 `ae serve` 默认仍用严格档，追加 `--matmul boost` 可按硬件选路。
+
+在完整部署页可直接比较方案。PowerShell 的 `-Recommend` 支持以下三档，均以单路、FP32 历史起步。
 
 | 档位 | 适用场景 |
 |---|---|
-| 均衡 `balanced` | 日常对话，兼顾首字等待和连续生成。首次做本机调优时从这里开始。 |
-| 速度优先 `fast` | 依照资源上限选择缓存、草稿或 GPU 直读专家。小显存直读可能占用大量锁页内存，先看预览。 |
+| 速度优先 `fast` | 优先 Boost。按显存和链路选择投影缓存、专家驻留方式与草稿深度。直读专家可能需要较大的锁页预算，先看预览。 |
+| 均衡 `balanced` | 日常对话，兼顾首字等待和连续生成，保留严格计算。 |
 | 节省资源 `economy` | 减少 CPU 用量，缩短上下文并关闭草稿和原文查找。 |
 
 把下例的路径换成本机目录，启动后到「部署」页预览并确认。
@@ -46,17 +66,25 @@
 
 ## 首次实测调优（可选）
 
-用一张或两张卡预览均衡档，保持模型未加载。已有服务请先「卸载模型」或「停止服务」。在「调优」页选择快速实测，或用下面的命令从本地权重直接开始。
+用一张或两张卡预览部署方案。已有服务请先「卸载模型」或「停止服务」。在「调优」页选择快速实测，或用下面的命令从本地权重直接开始。
 
 ```powershell
 .\Install.cmd -QuickTune -Weights "D:\models\Qwen4"
 ```
 
-快速实测以两轮总耗时为目标，在指定的资源和计算精度内挑选一个候选。最多 180 秒、6 次运行。前两次先筛选，未胜出就保留原方案。胜出后用另外两份材料交叉验证。试验会占用所选显卡，可随时取消，通过后由你决定是否应用。第一次建议用均衡档和 FP32 KV。完整试验可另选目标和预算。
+命令默认采用速度优先，追加 `-Recommend balanced` 可从严格档开始。快速实测在指定的资源和精度内挑选一个候选，最多 180 秒、6 次运行。试验会占用所选显卡，可在工作台取消。
 
 [Bunny](../tools/README-bunny.md) 会在本机加载模型，对比当前策略和候选的首问与追问总耗时。初选胜出后，再换两组题并交换测试顺序。两组复测均达标后，可手动点「应用」。取消或未达标时沿用原策略。
 
 想恢复原方案，可在「调优」页撤回。应用或撤回后，停止仍保留的旧服务，重新预览并启动。
+
+### 日常调优
+
+- **随推理调整**是默认选项。支持自适应 MTP 的方案会根据草稿接受情况调整验证量。
+- **卸载后实测**适合只在收工时测一次。手动卸载后启动实测，结束后模型保持卸载。
+- **空闲时重载**会在原生服务确认连续空闲 90 秒后暂时中断推理，完成一次实测，再加载原配置。预约在本次工作台会话内有效，实测候选仍需手动应用。
+
+单卡 Qwen4 可在停止服务后做[算子标定](../tools/README-bunny.md#operators)。快速标定直接比较本机内核。深度标定另行编译候选，需要完整源码和编译工具。下次启动前可以清除本机选型。
 
 ### 多卡分层对照
 

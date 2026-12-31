@@ -4,7 +4,7 @@ from http.client import HTTPException, HTTPSConnection
 import json
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from time import monotonic
+from time import monotonic, time
 from urllib.parse import urlsplit
 
 if __package__:
@@ -13,8 +13,9 @@ else:
     import observation
 
 
-CATALOG = urlsplit("https://keqinjian.github.io/Anti-Entropy-Observatory/data.json")
-FORMAT = "ae-catalog-v1"
+CATALOG = urlsplit("https://keqinjian.github.io/Anti-Entropy-Observatory/data-v2.json")
+FORMAT = "ae-catalog-v2"
+PRIOR_MAX_AGE = 30 * 86400
 MAX_BYTES = 4 << 20
 MAX_ROWS = 4096
 TIMEOUT = 8
@@ -60,7 +61,7 @@ def _catalog(raw):
     if len(raw) > MAX_BYTES:
         raise ValueError("公开数据大小超出限制。")
     doc = json.loads(raw.decode("utf-8"), object_pairs_hook=observation.unique, parse_constant=_invalid_number)
-    if (not isinstance(doc, dict) or doc.keys() != {"format", "records"} or doc["format"] != FORMAT
+    if (not isinstance(doc, dict) or doc.keys() != {"format", "records"} or doc["format"] not in (FORMAT, "ae-catalog-v1")
             or not isinstance(doc["records"], list) or len(doc["records"]) > MAX_ROWS):
         raise ValueError("公开数据格式不符。")
     rows = {}
@@ -69,13 +70,15 @@ def _catalog(raw):
             raise ValueError("公开记录格式不符。")
         report = row["report"]
         key = observation.digest(report)  # Validates before hashing the canonical form.
+        if doc["format"] != FORMAT and report.get("engine") != observation.LEGACY_ENGINE:
+            raise ValueError("旧版目录只能包含硬件标定或标准跑分。")
         metrics = observation.metrics(report)
         supplied = row["metrics"]
         if row["id"] != key or supplied != metrics:
             raise ValueError("公开记录摘要或统计值不符。")
-        # Python considers True equal to 1. A pass count must be an integer.
-        if supplied is not None and (type(supplied["passed"]) is not int
-                                    or any(type(n) not in (int, float) for n in supplied.values())):
+        # JSON booleans compare equal to integers in Python.
+        if metrics is not None and any(type(supplied[k]) not in ((int,) if type(v) is int else (int, float))
+                                       for k, v in metrics.items()):
             raise ValueError("公开记录统计值类型不符。")
         rows[key] = dict(id=key, report=report, metrics=metrics)
     return [rows[key] for key in sorted(rows)]
@@ -117,6 +120,21 @@ class Community:
     @property
     def records(self):
         return self._reports or []
+
+    def prior(self):
+        """Only use an explicitly refreshed local copy. Never fetch during tuning."""
+        if not self._reports:
+            return None
+        try:
+            if not 0 <= time() - self.path.stat().st_mtime <= PRIOR_MAX_AGE:
+                return None
+        except OSError:
+            return None
+        if __package__:
+            from . import community_advice
+        else:
+            import community_advice
+        return community_advice.prior(self._reports)
 
     def update(self, enabled: bool):
         if type(enabled) is not bool:

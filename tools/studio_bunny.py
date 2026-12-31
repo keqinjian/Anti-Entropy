@@ -10,17 +10,18 @@ import tempfile
 import threading
 
 if __package__:
-    from . import bunny, helper_tune, studio_recommend
+    from . import bunny, bunny_placement, helper_tune, studio_recommend
     from .gguf_files import gguf_files
     from .studio_runtime import (BONSAI27, FLASH, PERFORMANCE, QWEN, Error, LIMITS, bunny_layout,
-                                 bunny_owner_options, compact_config, helpers, integer)
+                                 bunny_owner_options, compact_config, helpers, integer, qwen_initial_layout)
 else:
     import bunny
+    import bunny_placement
     import helper_tune
     import studio_recommend
     from gguf_files import gguf_files
     from studio_runtime import (BONSAI27, FLASH, PERFORMANCE, QWEN, Error, LIMITS, bunny_layout,
-                                bunny_owner_options, compact_config, helpers, integer)
+                                bunny_owner_options, compact_config, helpers, integer, qwen_initial_layout)
 
 
 TRIAL_ID = re.compile(r"[0-9a-f]{64}")
@@ -76,9 +77,13 @@ def prefill_notes(config, plan):
 def codec_policies(plan, devices):
     """Advertise only layouts possible with this model and the real baseline."""
     modes = ["baseline"]
-    if not plan or "codec_policy" not in plan or plan.get("matmul", "strict") != "strict":
+    if not plan or "codec_policy" not in plan:
         return modes
     model = plan.get("model_id")
+    mixed = plan.get("matmul", "strict") != "strict"
+    if mixed and (model != QWEN or plan.get("parallel") != 1 or
+                  plan.get("matmul") not in (PERFORMANCE, "guarded")):
+        return modes
     if model == BONSAI27:
         return [*modes, "representation"]
     if model == QWEN and (head := plan.get("prefill_helper")):
@@ -95,7 +100,9 @@ def codec_policies(plan, devices):
             modes.append("mapped")
         if model == QWEN and plan["parallel"] == 1:
             sms = {d["gpu"]: d.get("sm", 0) for d in devices}
-            if (slots or len(plan["stages"]) > 1) and all(sms.get(s["gpu"], 0) >= 70 for s in plan["stages"]):
+            # Volta can keep the resident bank in Q6x4 even without a cache.
+            stages = [sms.get(s["gpu"], 0) for s in plan["stages"]]
+            if (slots or len(stages) > 1 or stages == [70]) and min(stages) >= 70:
                 modes.append("phase")
                 if slots and "elastic_slots" in plan:
                     modes.append("elastic")
@@ -112,6 +119,8 @@ def codec_policies(plan, devices):
                 modes.append("phase")
         elif model == FLASH and 0 < slots < 512 and "mapped_expert_bytes" in plan:
             modes.append("phase")
+    if mixed:
+        return modes
     if model == QWEN:
         stages = plan["stages"]
         if (len(stages) != 1 or plan["parallel"] != 1 or not slots
@@ -141,7 +150,8 @@ def check_codec(plan, mode):
     applied = plan.get("codec_policy") == mode
     if mode in ("elastic", "mapped", "adaptive"):
         field = "elastic_slots" if mode == "elastic" else "mapped_expert_bytes"
-        applied = (applied and model == QWEN and plan.get(field, 0) > 0
+        full = mode != "adaptive" and bunny_placement.resident_via_embedding(plan)
+        applied = (applied and model == QWEN and (plan.get(field, 0) > 0 or full)
                    and (mode != "adaptive" or plan.get("adaptive_layers", 0) > 0)
                    and "unchanged:" not in plan.get("codec_decision", ""))
         if not applied and mode in ("mapped", "adaptive"):
@@ -307,7 +317,10 @@ class Workspace:
     def __init__(self, root, ae, config, devices, cases=()):
         self.ae, self.config, self.cases = ae, config, cases
         self.initial = bunny.START
-        if config.get("inference", {}).get("wide_cache") and bunny_owner_options(config) is not None:
+        self.layout = qwen_initial_layout(config)
+        if self.layout:
+            self.initial = bunny.initial_recipe(None, bunny.recipe.name(self.layout))
+        elif config.get("inference", {}).get("wide_cache") and bunny_owner_options(config) is not None:
             self.initial = bunny.initial_recipe(bunny.WIDE_CACHE)
         if config.get("inference", {}).get("ahead") and bunny_owner_options(config) is not None:
             self.initial = bunny.initial_recipe(bunny.FLASH_AHEAD)
@@ -441,7 +454,9 @@ class Workspace:
             argv += ["--v2", *owner]
             if kv != "f32":
                 argv += ["--kv-format", kv]
-            if c["inference"].get("wide_cache"):
+            if self.layout:
+                argv += ["--initial-layout", self.initial["profile"]]
+            elif c["inference"].get("wide_cache"):
                 argv += ["--wide-cache"]
             if c["inference"].get("matmul"):
                 argv += ["--matmul", "boost"]
@@ -513,13 +528,15 @@ class Workspace:
             args.visible_devices = [visible[gpu] for gpu in self.cards]
         return args
 
-    def execute(self, action, data, observer, recent=(), *, v2=False, calibration=None):
+    def execute(self, action, data, observer, recent=(), *, v2=False, calibration=None,
+                knowledge=None, operators=None):
         command = "plan" if action == "trial_plan" else action
         quick = data.get("quick", False)
         if type(quick) is not bool or (quick and command not in ("plan", "trial")):
             raise Error("invalid_quick", "快速实测仅适用于预览校准和开始校准。")
         with bunny.exclusive(self.folder), self.trial_cases(quick) as cases:
             args = self.arguments(command, data, v2=v2, cases=cases)
+            args.operator_table = operators
             args.local_view = True
             args.observer = observer
             args.recent_trials = [row["trial"] for row in recent if not row.get("aborted")]
@@ -528,6 +545,8 @@ class Workspace:
                 if args.search == "active":
                     args.quick = quick
                     args.calibration = calibration
+                    if knowledge:
+                        args.prior, args.knowledge = True, knowledge
             try:
                 result = bunny.execute(args)
             except ValueError as exc:

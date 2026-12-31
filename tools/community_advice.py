@@ -5,11 +5,54 @@ from math import isfinite, log2
 from statistics import median
 
 if __package__:
-    from . import observation, studio_partition, studio_runtime as native
+    from . import bunny_transfer as transfer, observation, studio_partition, studio_runtime as native
 else:
+    import bunny_transfer as transfer
     import observation
     import studio_partition
     import studio_runtime as native
+
+
+def _effects(report):
+    # The trial contract requires the same number of fresh and generated tokens
+    # on both sides, so time ratios equal the corresponding throughput ratios.
+    fresh, follow = report["cases"]
+
+    def ratio(key, turns):
+        a, b = (sum(row[side][key] for row in turns) for side in ("base", "candidate"))
+        return a / b
+
+    ratios = dict(complete=ratio("total_ms", report["cases"]), decode=ratio("decode_ms", report["cases"]),
+                  ttft=ratio("ttft_ms", [fresh]), follow_ttft=ratio("ttft_ms", [follow]),
+                  first_prefill=ratio("prompt_ms", [fresh]), prefill=ratio("prompt_ms", [follow]))
+    pair = dict(ratios=ratios, regression=min(ratios.values()) < .95)
+    effects = transfer._effects(pair)
+    if report["action"].keys() <= {"mtp", "lookup"}:
+        anchor = {"verification": {"batches": report["base_batches"]}}
+        effects["decode_effect"] = transfer._draft_vote(anchor, pair)
+    return effects
+
+
+def prior(records):
+    """At most one vote per coarse context and change, including negative results."""
+    groups = defaultdict(list)
+    for report in records:
+        if report["kind"] != "paired":
+            continue
+        observation.validate(report)
+        cards = list(map(transfer._arch, report["sm"]))
+        context = dict(report["context"], goal="complete", workload=report["workload"], lanes="one",
+                       gpu=cards[0], helper=cards[1] if len(cards) == 2 else "none")
+        groups[tuple(sorted(context.items())), tuple(sorted(report["action"].items()))].append(_effects(report))
+    rows = []
+    for (context, action), votes in sorted(groups.items()):
+        # Without a machine identifier, repeated uploads cannot establish
+        # independent support. Conflicting signs cancel instead of multiplying.
+        effects = {k: votes[0][k] if all(v[k] == votes[0][k] for v in votes) else "tie" for k in transfer.EFFECTS}
+        counts = dict.fromkeys(transfer.COUNTS, 0)
+        counts[effects["complete_effect"]] = 1
+        rows.append(dict(context, action=dict(action), **effects, **counts))
+    return transfer._check(dict(format=transfer.FORMAT, rows=rows)) if rows else None
 
 
 def _local(config, devices, calibration):
@@ -105,9 +148,10 @@ def advise(records, config, devices, calibration):
     if not cohorts:
         return
 
-    # Choose comparable evidence before looking at speed. Break equal matches
-    # by coverage, and prefer repeated measurements to a single fast outlier.
-    key = min(cohorts, key=lambda k: (median(d for d, _, _ in cohorts[k]), -len(cohorts[k]), k))
+    # Compare hardware before speed. At the same distance prefer this release,
+    # then coverage. Don't mix times across engine versions.
+    key = min(cohorts, key=lambda k: (median(d for d, _, _ in cohorts[k]), k[0] != observation.ENGINE,
+                                     -len(cohorts[k]), k))
     layouts = defaultdict(list)
     for _, b, metrics in cohorts[key]:
         layouts[tuple(b["layers"])].append(metrics)
@@ -117,7 +161,7 @@ def advise(records, config, devices, calibration):
     b = cohorts[key][0][1]
     label = "标定结果相近" if calibration else "型号相同"
     sample = "单次实测" if len(rows) == 1 else f"{len(rows)} 份实测的中位数"
-    message = (f"社区中{label}的设备通过了两道标准题。{sample}，合计 {times['total_ms']/1000:.2f} 秒，"
+    message = (f"社区中{label}的设备用 {key[0]} 通过了两道标准题。{sample}，合计 {times['total_ms']/1000:.2f} 秒，"
                f"平均首字 {times['ttft_ms']:.0f} 毫秒，"
                f"预填 {times['prefill']:.0f}、解码 {times['decode']:.1f} 词元/秒。")
     cuts = None

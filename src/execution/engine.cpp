@@ -71,11 +71,30 @@ std::optional<MatmulMode> boost_matmul(const Model& model,const Host& host,const
     const auto family=identify(model);
     if (family==Family::flash_next && !r.cpu_experts && flash::iq_devices(host,limits))
         return MatmulMode::flash_iq;
-    if (family!=Family::qwen4 || r.cpu_experts || mapped_policy(r.codec_policy) ||
-        limits.gpus.empty() || (limits.gpus.size()!=1 && !r.prefill_helper)) return {};
-    const auto primary=std::ranges::find(host.devices,limits.gpus.front(),&Device::ordinal);
-    if (primary!=host.devices.end() && primary->sm>=80)
-        return primary->sm==89 && !r.prefill_helper ? MatmulMode::guarded : MatmulMode::staged;
+    if (family!=Family::qwen4 || limits.gpus.empty()) return {};
+    auto capability=[&](int id) {
+        const auto d=std::ranges::find(host.devices,id,&Device::ordinal);
+        return d==host.devices.end() ? 0 : d->sm;
+    };
+    if (r.prefill_helper) {
+        // The helper planner also admits a Volta device for the FP32 prefix.
+        if (!r.cpu_experts && !mapped_policy(r.codec_policy) && capability(limits.gpus.front())>=80)
+            return MatmulMode::staged;
+        return {};
+    }
+    if (limits.gpus.size()>2) return {};
+    if ((limits.gpus.size()>1 || mapped_policy(r.codec_policy) || r.codec_policy==CodecPolicy::elastic) &&
+        r.parallel!=1) return {};
+    if (r.cpu_experts && r.codec_policy!=CodecPolicy::mapped) return {};
+    // Each stage resolves the guarded schedule against its own kernels:
+    // Volta uses paired FP16, Ampere and newer use integer digits.
+    auto mode=MatmulMode::staged;
+    for (int id:limits.gpus) {
+        const auto sm=capability(id);
+        if (sm<70) return {};
+        if (sm==70 || sm>=80) mode=MatmulMode::guarded;
+    }
+    return mode;
 #endif
     return {};
 }
@@ -164,7 +183,10 @@ Request recommend(const Model& model, const Host& host, const Limits& limits, Re
             if (attempt) {
                 candidate.mtp=2;
                 candidate.adaptive_mtp=true;
-                if (tune.lookup && window>=8) candidate.lookup=7;
+                // A mapped directory accepts at most two speculative rows.
+                // Do not silently disable it by adding a seven-token lookup.
+                if (tune.lookup && window>=8)
+                    candidate.lookup=q4 && mapped_policy(r.codec_policy) ? 0 : 7;
             }
             if (batch) candidate.batch_decode=true;
 

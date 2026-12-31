@@ -25,6 +25,7 @@ const nxObservatory = (() => {
         if (!idle(s)) return '请先卸载模型或停止服务。';
         if (!nxDeploy.clean(s)) return '部署页有未预览的修改，请先预览或撤销。';
         if (s.capabilities.server === false) return '标准跑分需要带服务支持的引擎。';
+        if (nxOpt.isIQ3XXS(s)) return '标准跑分请使用 UD-Q6_K_XL。';
         if (!s.config.weights || (nxOpt.modelOf(s) && nxOpt.modelOf(s) !== nxOpt.QWEN))
             return '请选择 Qwen4 35B A3B 官方两片权重。';
         if (s.config.cores < 2 || !s.config.gpus.length) return '请至少分配 2 个 CPU 物理核和 1 张显卡。';

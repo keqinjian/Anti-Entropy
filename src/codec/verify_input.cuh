@@ -7,6 +7,14 @@ namespace ae::cuda::verify_input {
 // raw Q8 V and the two BF16 index matrices. Outputs keep native strides.
 struct Weights { const void *q, *k, *v = nullptr, *iq = nullptr, *ik = nullptr; };
 struct Outputs { float *q, *k, *v = nullptr, *iq = nullptr, *ik = nullptr; };
+// Resolve once per stage before graph capture. Each bit denotes a row count.
+struct Plan {
+    unsigned qsa, gdn;
+    constexpr bool allows(bool attention, int n) const {
+        return n >= 2 && n <= 12 && ((attention ? qsa : gdn) & (1u << n));
+    }
+};
+Plan plan(int sm);
 // The original 2048-column Q8x4 bank and all FP32
 // input rows must be 16-byte aligned. False leaves every output untouched.
 bool project(Weights, const float* x, Outputs, int n, cudaStream_t);

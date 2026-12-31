@@ -192,6 +192,112 @@ class RecommendApiTest(unittest.TestCase):
             self.cli()
             preview.assert_called_once()
 
+    def test_native_boost_preview_applies_only_to_speed_on_supported_builds(self):
+        self.app.caps["engine"] = "fixture +server +cublas"
+
+        def plan(cmd):
+            math = cmd[cmd.index("--matmul") + 1]
+            codec = cmd[cmd.index("--codec-policy") + 1] if "--codec-policy" in cmd else "baseline"
+            return dict(model_id=native.QWEN, matmul=math, kv_format="f32", parallel=1, sgemm=True,
+                        stages=[dict(gpu=1, end=40, bytes=10 << 30)], vram_bytes=10 << 30,
+                        prefill_window=1024, expert_cache_bytes=7 << 30, expert_full_bytes=25 << 30,
+                        expert_cache_slots=3000, codec_policy=codec, elastic_slots=3000 if codec == "elastic" else 0,
+                        flash_fused_fp32=False, ssd_backing_bytes=0, mtp_max=0, lookup_max=0, adaptive_mtp=False)
+
+        for sm, marker in ((89, "qwen-stream-boost"), (70, "qwen-stream-boost"),
+                           (75, "qwen-stream-boost"), (120, "qwen-stream-boost"), (89, "")):
+            with self.subTest(sm=sm, marker=marker):
+                self.card["sm"] = sm
+                help_text = f"--kv-format f32 guarded staged {marker}"
+                with patch.object(native, "probe_selected", return_value=([self.card], help_text)), \
+                        patch.object(native, "preview", side_effect=plan):
+                    task = self.submit("recommend", config=self.app.config)
+                rows = task["result"]["recommendations"]
+                self.assertTrue(all(row["ok"] for row in rows), rows)
+                expected = native.qwen_boost_mode(rows[1]["config"], [self.card]) if marker else "strict"
+                if marker:
+                    self.assertIn(expected, native.MIXED)
+                self.assertEqual([r["plan"]["matmul"] for r in rows], ["strict", expected, "strict"])
+                self.assertEqual(rows[1]["plan"]["codec_policy"], "elastic")
+                self.assertEqual(native.matmul(self.app.config), "strict")
+
+    def test_volta_pair_prices_phase_in_both_orders_and_rechecks_the_draft(self):
+        self.app.caps["engine"] = "fixture +server +cublas"
+        self.app.devices = [self.card, dict(self.card, gpu=4, pci="03:00.0", sm=70, vram_bytes=32 << 30)]
+        probed = self.app.devices, "--kv-format f32 guarded staged qwen-stream-boost"
+        stages = [dict(gpu=1, begin=0, end=12, bytes=11 << 30), dict(gpu=4, begin=12, end=40, bytes=21 << 30)]
+
+        def plan(cmd):
+            phase = "--codec-policy" in cmd
+            return dict(model_id=native.QWEN, matmul=cmd[cmd.index("--matmul") + 1], kv_format="f32",
+                        parallel=1, sgemm=True, flash_fused_fp32=False, stages=stages, vram_bytes=32 << 30,
+                        prefill_window=1024, codec_policy="phase" if phase else "baseline", codec_decision="resident",
+                        expert_full_bytes=25 << 30, expert_cache_bytes=25 << 30, resident_expert_layers=40,
+                        max_expert_h2d_per_step=0, mtp_max=depth if phase else 2, lookup_max=7)
+
+        for order, depth in (((1, 4), 2), ((4, 1), 2), ((1, 4), 0)):
+            grants = [dict(gpu=g, vram_mib=(14 if g == 1 else 28) * 1024) for g in order]
+            cfg = dict(self.app.config, gpus=grants)
+            offers = studio_server.studio_recommend.recommend(self.app.host, self.app.devices, cfg)
+            with patch.object(native, "preview", side_effect=plan):
+                control = self.app.preview_offer(offers[0], probed)
+                _, fast = self.app.evaluate_offer(offers[1], probed, cfg, [], control)
+            self.assertEqual(fast.plan["codec_policy"], "phase" if depth else "baseline")
+            self.assertEqual((fast.plan["matmul"], fast.plan["mtp_max"]), ("guarded", 2))
+            self.assertEqual(fast.config["gpus"], grants)
+            self.assertNotIn("stage_cuts", fast.config["inference"])
+
+    def test_quick_tune_defaults_to_speed_but_respects_explicit_strict(self):
+        with patch.object(studio_server.Studio, "prefill_recommendation") as prefill:
+            self.cli("--quick-tune")
+            self.assertEqual(prefill.call_args.args[0].recommend, "fast")
+            self.cli("--quick-tune", "--recommend", "balanced")
+            self.assertEqual(prefill.call_args.args[0].recommend, "balanced")
+
+    def test_iq3_single_gpu_keeps_mtp_and_skips_q6_only_trials(self):
+        self.check.return_value = dict(status="ok", variant="iq3_xxs")
+        self.app.caps["engine"] = "fixture +server +cublas"
+        self.card["sm"] = 75
+        probed = [self.card], "--kv-format f32 guarded staged bunny-service-v2 qwen-stream-boost --prefill-helper"
+
+        def plan(cmd):
+            self.assertNotIn("--codec-policy", cmd)
+            self.assertNotIn("--cpu-experts", cmd)
+            self.assertNotIn("--bunny-state", cmd)
+            wide = "--window" in cmd
+            math = cmd[cmd.index("--matmul") + 1]
+            return dict(model_id=native.QWEN, variant="iq3_xxs", matmul=math, boost_matmul="staged",
+                        stages=[dict(gpu=1, begin=0, end=40, bytes=14 << 30)], vram_bytes=14 << 30,
+                        parallel=1, sgemm=True, codec_policy="baseline", prefill_window=4096 if wide else 1024,
+                        expert_full_bytes=12 << 30, expert_cache_bytes=12 << 30, resident_expert_layers=40,
+                        max_expert_h2d_per_step=0, mtp_max=0 if wide or "--mtp" in cmd else 2,
+                        lookup_max=0, adaptive_mtp=False)
+
+        with patch.object(native, "probe_selected", return_value=probed), patch.object(native, "preview", side_effect=plan):
+            rows = self.submit("recommend", config=self.app.config)["result"]["recommendations"]
+            self.assertTrue(all(r["ok"] for r in rows), rows)
+            self.assertEqual([r["plan"]["matmul"] for r in rows], ["strict", "staged", "strict"])
+            self.assertEqual(rows[1]["plan"]["variant"], "iq3_xxs")
+            self.assertEqual(rows[1]["plan"]["mtp_max"], 2)
+            self.assertNotIn("wide_cache", rows[1]["config"]["inference"])
+            for row in rows[:2]:
+                self.assertEqual(self.submit("plan", config=row["config"])["status"], "done")
+                self.assertFalse(self.app.caps["bunny"] or self.app.caps["quick"] or self.app.caps["prefill_helper"])
+                self.assertEqual(self.app.caps["codec_policies"], ["baseline"])
+                self.assertEqual(self.submit("trial_plan", config=row["config"])["code"], "unsupported_model")
+            with patch.object(native, "Service") as service:
+                svc = service.return_value
+                svc.start.return_value = self.app.plan.copy()
+                svc.model = dict(id=native.QWEN, model_id=native.QWEN, matmul="staged")
+                self.assertEqual(self.submit("start", config=rows[1]["config"])["status"], "done")
+                self.assertNotIn("ops", service.call_args.kwargs)
+                self.assertFalse(self.app.caps["bunny"])
+
+            with patch.object(native, "probe_selected", side_effect=lambda ae, cfg, devices, _: (devices, probed[1])):
+                state = self.cli("--quick-tune", "--recommend-gpu", "1")
+            self.assertIsNone(state["task"])
+            self.assertIn("IQ3_XXS 暂不参加自动调优", state["diagnostics"][0]["message"])
+
     def test_cli_requires_explicit_weights_and_recommendation(self):
         with patch.object(studio_server, "serve") as serve, redirect_stderr(io.StringIO()):
             for options in (["--recommend", "fast"], ["--cores", "4"],

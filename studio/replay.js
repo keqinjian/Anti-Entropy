@@ -439,7 +439,7 @@ const replay = (() => {
         const mode = raw.format ? raw.matmul : raw.plan.matmul;
         const matmul = ['strict','guarded','progressive','staged','flash-iq'].includes(mode) ? mode : '';
         const devices = [];
-        const model = /^(?:NVIDIA (?:GeForce )?)?(?:RTX \d{4}(?: Ti)?(?: SUPER)?|Tesla V100-SXM2-32GB)$/;
+        const model = /^(?:NVIDIA (?:GeForce )?)?(?:RTX \d{4}(?: Ti)?(?: SUPER)?|(?:Tesla )?V100S?(?:-(?:PCIE|PCIe|SXM[23]|DGXS))?-(?:16|32)GB)$/;
         for (const d of Array.isArray(raw.devices) ? raw.devices : []) {
             if (valid(d?.gpu) && typeof d.name === 'string' && model.test(d.name)) devices.push({gpu:d.gpu, name:d.name});
         }

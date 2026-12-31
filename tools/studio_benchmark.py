@@ -8,7 +8,7 @@ else:
 
 def eligible(config, plan):
     """Only the default strict layout or an explicit set of ordinary stage cuts."""
-    if not plan or plan.get("model_id") != native.QWEN:
+    if not plan or plan.get("model_id") != native.QWEN or plan.get("variant", "q6_k_xl") != "q6_k_xl":
         return False
     opts = config["inference"]
     fixed = (opts.get("stage_cuts") and opts.get("model_id") == native.QWEN

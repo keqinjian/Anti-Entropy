@@ -37,7 +37,7 @@ window.nxDemo = (() => {
             return st;
         });
         const resident = v.cpu_experts ? 26 : RESIDENT[policy] ?? 28, cold = (LAYERS - resident) / LAYERS;
-        const fixed = v.mtp && !['engine','auto'].includes(v.mtp), mtp = v.cpu_experts ? 0 : fixed ? Number(v.mtp) : 3;
+        const fixed = v.mtp && !['engine','auto'].includes(v.mtp), mtp = fixed ? Number(v.mtp) : v.mtp === 'auto' ? 2 : v.cpu_experts ? 0 : 3;
         const kv = c.context * c.parallel * 20 * 1024, adaptive = c.kv_format === 'adaptive';
         const p = {model_id:'qwen4-35b-a3b', vram_bytes:need, stages, context_per_lane:c.context, parallel:c.parallel, kv_pool_tokens:c.kv_pool_tokens,
             prefill_window:v.window || (c.goal === 'prefill' ? 8192 : 4096), expert_cache_slots:policy === 'joint' ? 352 : 384,
@@ -46,11 +46,11 @@ window.nxDemo = (() => {
             boost_matmul:'staged', codec_policy:policy, resident_expert_layers:resident, host_weights:Math.round(9.6 * GiB * cold),
             ssd_backing_bytes:['joint','phase'].includes(policy) ? 0 : Math.round(1.8 * GiB * cold), max_expert_h2d_per_step:Math.round(420 * MiB * cold),
             expert_full_bytes:12 * GiB, expert_cache_bytes:Math.round(12 * GiB * resident / LAYERS),
-            mtp_max:mtp, adaptive_mtp:!fixed && !v.cpu_experts, lookup_max:v.cpu_experts ? 0 : v.lookup ?? 16, batch_verify:!!v.batch_verify,
+            mtp_max:mtp, adaptive_mtp:!fixed && mtp > 0, lookup_max:v.cpu_experts ? 0 : v.lookup ?? 16, batch_verify:!!v.batch_verify,
             kv_format:adaptive ? 'mixed' : 'f32', kv_bytes:adaptive ? kv * .7 : kv, kv_f32_bytes:kv, kv_layers:10, kv_fp16_layers:adaptive ? 4 : 0, kv_i8_layers:adaptive ? 2 : 0,
             kv_pool_bytes:c.kv_pool_tokens * 20 * 1024, mapped_expert_bytes:policy === 'mapped' ? 3.2 * GiB : 0,
             codec_decision:`policy=${policy} resident=${resident}/${LAYERS} slots=${policy === 'joint' ? 352 : 384}`};
-        if (v.cpu_experts) Object.assign(p, {cpu_gate_slots:v.cpu_experts * 8, cpu_gate_workers:c.cores - 2});
+        if (v.cpu_experts) Object.assign(p, {cpu_gate_slots:v.cpu_experts, cpu_gate_workers:c.cores - (mtp ? 1 : 2)});
         if (policy === 'phase') p.adaptive_layers = 6;
         if (helper) {
             const following = c.gpus.slice(2).map((g, i) => ({gpu:g.gpu, begin:12 + i * 8, end:20 + i * 8, bytes:3.1 * GiB}));

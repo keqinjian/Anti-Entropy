@@ -158,10 +158,7 @@ public:
     ExpertPanels(const Layout& plan,const Weights& w,ExpertSlots& slots,cudaStream_t copy,
                  cuda::Routes* tail,ExpertLoans& loans)
         : weights_(w),slots_(slots),copy_(copy),tail_(tail),first_(plan.resident),end_(plan.segment.end),
-          pitch_(plan.slots),loans_(loans) {
-        const int count=plan.seed_per_layer();
-        for (int i=first_;i<plan.seed_end();++i) slots_.seed((i-first_)*count,i,count);
-    }
+          pitch_(plan.slots),loans_(loans) {}
 
     bool active() const { return active_; }
     const std::array<Matrix,3>* panel(int layer,cudaStream_t main) {

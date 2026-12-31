@@ -270,7 +270,7 @@ public:
             Callbacks preview;
             preview.on_plan=[&](const qwen::Plan& p) {
                 if (p.resident!=qwen::blocks || p.expert_h2d || p.disk_weights || p.mapped_embedding ||
-                    p.pinned_peak>budget.pinned || p.pinned_peak+p.ple_mapping_bytes+qwen::host_reserve>budget.ram)
+                    p.pinned_peak>budget.pinned || p.peak_host_bytes>budget.ram)
                     throw std::runtime_error("replica "+std::to_string(i)+" exceeds resident memory limits");
                 auto entry=Json::parse(describe(p,r));
                 entry["replica"]=i;

@@ -19,6 +19,7 @@
 #include "codec/verify_input.cuh"
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -117,6 +118,8 @@ class Stage {
     uint64_t rows_revision_=0;
     Dense dense_;
     const PrefillSchedule schedule_;
+    const bool slot_mma_,iq_quartets_;
+    const bool volta_decode_,direct_slots_;
     const bool tiled_attention_;
     const int first_sparse_mma_;
     Weights model_;
@@ -160,10 +163,12 @@ class Stage {
     } partial_[2],joint_[2];
     const int verify_count_,draft_count_;
     const int sm_;
+    const verify_input::Plan input_plan_;
     const bool adaptive_,joint_auto_,solo_,carry_pairs_,draft_from_input_;
     bool small_pairs_=false;
     const unsigned queue_limit_,draft_pairs_;
     const bool progressive_;
+    const float continuation_floor_;
     const bool calibrate_;
     bool observed_=false;
     std::unique_ptr<ExpertCache> cache_;
@@ -238,7 +243,7 @@ class Stage {
         // Selection-only batches all belong to one request. Only their
         // random variates differ. Grammar and ranking may need other scores.
         const unsigned k=draws.empty()?0:greedy_only?1:draws.front().top_k;
-        const bool screened=selection_only && model_.output.split && k && k<=bounded::max_k && n==rows &&
+        const bool screened=selection_only && model_.output.split() && k && k<=bounded::max_k && n==rows &&
                             (rows==2 || rows==3) && ranked.empty() && !confidence;
         if (screened) {
             // All possible top-k scores are exact. Other scores may
@@ -385,8 +390,8 @@ class Stage {
         const int targets=prompts.empty()?n:prompts.front()->offset;
         const int group_steps=group.empty()?0:targets/int(group.size());
         const bool verify=prompts.empty() && !OperatorProbe::active && !distinct &&
-            (group.empty() ? start<0 && n>=2 && ((sm_==89 && n<=4) || (sm_==70 && n<=3))
-                           : sm_==89 && n>=2);
+            (group.empty() ? start<0 && n<=4 : sm_>=80) &&
+            input_plan_.allows(i%4==3,n);
         clock_.mark(s);
         if (i%4==3) {
             auto& a=l.attention;
@@ -465,7 +470,7 @@ class Stage {
                 a.qkvz(w.y,w.attn,s,distinct);
                 copy_rows(w.attn,q,w.order,a.qkvz.rows,n,s);
             }
-            const bool joined=verify && (sm_==89 || n>=3) &&
+            const bool joined=verify &&
                 a.qkvz.format==Encoding::Q8x4 && a.ba.format==Encoding::Q8_0 &&
                 verify_input::project({a.qkvz.data,a.ba.data},w.x,{q,k},n,s);
             if (!joined && !distinct) a.qkvz(w.x,q,s,n);
@@ -532,7 +537,10 @@ class Stage {
     }
 
     ExpertPath expert_path(int layer,Encoding bank,int n) const {
-        return dense_.experts(bank,n,schedule_.at(layer).routed);
+        auto math=schedule_.at(layer).routed;
+        if (!slot_mma_ && bank==Encoding::Q6_K && (math==RoutedMath::i8x2 || math==RoutedMath::i8x3))
+            math=RoutedMath::fp32;
+        return dense_.experts(bank,n,math);
     }
 
     void experts(const Layer& l,int layer,int n,SharedFork* fork=nullptr,bool tail=false,bool defer=false) {
@@ -557,12 +565,21 @@ class Stage {
         else if (cache) cache->start(w,n,s);
         else if (streamed) gather(l);
         auto path=expert_path(layer,bank[0].format,n);
+        const bool iq_panel=plan_.mixed && bank[0].format==bank[1].format &&
+            (bank[0].format==Encoding::IQ3_S || bank[0].format==Encoding::IQ3_XXS) &&
+            (bank[2].format==Encoding::IQ3_S || bank[2].format==Encoding::IQ4_XS || bank[2].format==Encoding::Q4_K);
+        if (plan_.mixed && !iq_panel) path.math=RoutedMath::fp32;
         clock_.experts(path.math);
         auto* probe=n>1 && !cache_ && !streamed?OperatorProbe::active:nullptr;
         if (probe) probe->router(layer,n,w,path,s);
         const bool packed=bank[0].format==Encoding::Q6x4;
-        const bool direct=packed && n>1 && n<=4 && !probe && path.math==RoutedMath::fp32;
-        int* offsets=direct?nullptr:w.offsets;
+        const bool slots_mma=!packed && (path.math==RoutedMath::i8x2 || path.math==RoutedMath::i8x3);
+        const bool direct=packed && n<=4 && !probe && path.math==RoutedMath::fp32;
+        const bool volta=volta_decode_ && direct && n<=3;
+        const bool slot_route=direct_slots_ && cache && n>=2 && n<=3 &&
+                              bank[0].format==Encoding::Q6_K && path.math==RoutedMath::fp32;
+        const bool direct_iq_rows=iq_panel && n<=4 && !probe;
+        int* offsets=(direct && n>1) || slot_route || direct_iq_rows ? nullptr : w.offsets;
         if (n>1 && offsets) group_routes(w.top,n,offsets,w.order,w.scores,s);
         clock_.mark(s);
         if (!fork) shared_expert(l,w,s,n);
@@ -574,15 +591,32 @@ class Stage {
             if (n==1) {
                 const auto* src=cache?cache->projection(p):streamed?bundle_.data()+p*8*expert_bytes:weight.data;
                 matvec(weight.format,src,in,out,weight.cols,weight.rows,s,8,
-                       cache?w.slots:streamed?nullptr:w.top->ids,p==2?512:0);
+                       cache?w.slots:streamed?nullptr:w.top->ids,p==2?512:0,0,cache?cache->slot_bytes():0);
             } else {
                 const auto* src=cache?cache->projection(p):weight.data;
                 const int* slots=cache?w.slots:nullptr;
-                path.grouped_raw(src,in,out,weight.cols,weight.rows,n*8,w.offsets,w.order,slots,p==2?1:8,s);
+                if (slot_route) down_slots_q6(src,in,out,n,w.top,slots,s);
+                else if (slots_mma && plan_.mixed)
+                    path.iq_projection(weight.format,p,src,in,out,n,w.offsets,w.order,slots,cache?cache->slot_bytes():0,s);
+                else if (slots_mma && !plan_.mixed) path.slot_projection(p,src,in,out,n,w.top,w.offsets,w.order,slots,s);
+                else if (weight.format!=Encoding::Q6_K)
+                    grouped_iq(weight.format,src,in,out,weight.cols,weight.rows,n*8,w.offsets,w.order,
+                               slots,p==2?1:8,s,cache?cache->slot_bytes():0);
+                else path.grouped_raw(src,in,out,weight.cols,weight.rows,n*8,w.offsets,w.order,slots,p==2?1:8,s);
             }
         };
         if (probe) probe->experts(layer,n,l,w,s);
-        if (packed) {
+        if (direct_iq_rows) {
+            if (cache && !pull) {
+                cache->stage(layer,0,s);
+                cache->stage(layer,1,s);
+            }
+            direct_iq(bank[0].format,cache?cache->projection(0):bank[0].data,
+                      cache?cache->projection(1):bank[1].data,w.x,w.hidden,n,w.top,
+                      cache?w.slots:nullptr,s,cache?cache->slot_bytes():0,iq_quartets_);
+        } else if (volta) {
+            volta_q6x4(bank[0].data,bank[1].data,w.x,w.hidden,n,w.top,s);
+        } else if (packed) {
             path.gate(bank[0].data,bank[1].data,w.x,w.hidden,w.up,n,w.top,offsets,w.order,s);
         } else if (n>=2 && n<=16 && bank[0].format==Encoding::Q6_K && bank[1].format==Encoding::Q6_K) {
             if (cache && !pull) {
@@ -591,13 +625,13 @@ class Stage {
             }
             gated_q6(cache?cache->projection(0):bank[0].data,
                      cache?cache->projection(1):bank[1].data,w.x,w.hidden,n,
-                     w.offsets,w.order,cache?w.slots:nullptr,s);
+                     offsets,w.order,cache?w.slots:nullptr,s,slot_route?w.top:nullptr);
         } else {
             project(0,w.x,w.hidden);
-            project(1,w.x,w.up);
+            project(1,w.x,slots_mma?w.hidden:w.up);
             if (pull && n==1) cache->finish_gates(w,s);
             else if (cache && !pull) cache->finish_prefill(layer);
-            swiglu(w.hidden,w.up,n*4096,s);
+            if (!slots_mma) swiglu(w.hidden,w.up,n*4096,s);
         }
         clock_.mark(s);
         if (packed && defer && !cache && !fork &&
@@ -606,7 +640,12 @@ class Stage {
             clock_.mark(s,1);
             return;
         }
-        if (packed) path.down(bank[2].data,w.hidden,w.routed,n,w.top,offsets,w.order,s);
+        if (direct_iq_rows) {
+            if (cache && !pull) cache->stage(layer,2,s);
+            direct_iq(bank[2].format,cache?cache->projection(2):bank[2].data,nullptr,w.hidden,w.routed,
+                      n,w.top,cache?w.slots:nullptr,s,cache?cache->slot_bytes():0,iq_quartets_);
+        } else if (volta) volta_q6x4(bank[2].data,nullptr,w.hidden,w.routed,n,w.top,s);
+        else if (packed) path.down(bank[2].data,w.hidden,w.routed,n,w.top,offsets,w.order,s);
         else project(2,w.hidden,w.routed);
         clock_.mark(s);
         if (cache && !pull) cache->join(w,s);
@@ -702,7 +741,7 @@ public:
     uint64_t payload() const {
         if (!cache_) return transferred;
         const auto c=cache_->meter();
-        return cache_->bytes+(3*c.loads-2*c.host_gates-c.down_hits)*expert_bytes;
+        return cache_->bytes+(plan_.mixed ? c.packed_bytes : (3*c.loads-2*c.host_gates-c.down_hits)*expert_bytes);
     }
     uint64_t shadow() const { return cache_?cache_->meter().swaps*3*expert_bytes:0; }
     uint64_t down_hits() const { return cache_?cache_->meter().down_hits:0; }
@@ -718,12 +757,17 @@ public:
           const std::function<bool()>& cancelled)
         : device_(a.device),plan_(a.memory),dense_(stream_,req.sgemm,reference,prefill_math(req.matmul)),
           schedule_(prefill_schedule(req.matmul)),
+          slot_mma_(stream_boost(req.matmul,"AE_Q6_STREAM_MMA")),
+          iq_quartets_(plan_.mixed && stream_boost(req.matmul)),
+          volta_decode_(plan_.volta_decode(a.sm) || plan_.volta_stream(a.sm,req.matmul,"AE_VOLTA_STREAM_HEAD")),
+          direct_slots_(plan_.volta_stream(a.sm,req.matmul,"AE_VOLTA_STREAM_DIRECT")),
           tiled_attention_(req.matmul==MatmulMode::tiled && gdn_block_supported()),
           // Protect the first two sparse layers. Boost keeps GDN in FP32
           // and compresses only transient K/V reads, never the saved cache.
           first_sparse_mma_(tiled_attention_ ? schedule_.half_start :
                             req.matmul==MatmulMode::guarded && a.sm>=80 ? 8 : blocks),
-          model_(model,plan_,a.device,cancelled,req.sgemm?&dense_:nullptr,req.matmul),compact_(req.compact),
+          model_(model,plan_,a.device,cancelled,req.sgemm?&dense_:nullptr,req.matmul,volta_decode_),
+          compact_(req.compact),
           index_(model.parts.front()),rows_(plan_.row_slab),
           upload_(plan_.transfer),bundle_(plan_.transfer),
           scratch_(Workspace(req.window,nullptr,output_rows(req),false,a.sm).bytes),
@@ -732,7 +776,8 @@ public:
           wide_(req.window,scratch_.data(),output_rows(req),false,a.sm),
           narrow_(plan_.borrows_workspace() ? Workspace::decode_view(req.window,scratch_.data(),output_rows(req),a.sm) : wide_),
           w_(narrow_),state_(req,plan_.segment,a.packing),
-          verify_count_(verify_rows(req)),draft_count_(req.mtp),sm_(a.sm),adaptive_(req.adaptive_mtp),
+          verify_count_(verify_rows(req)),draft_count_(req.mtp),sm_(a.sm),input_plan_(verify_input::plan(a.sm)),
+          adaptive_(req.adaptive_mtp),
           joint_auto_(req.batch_verify && adaptive_),solo_(journal_solo(req)),
           carry_pairs_(a.sm==89 && a.graph && req.batch_verify && !req.prefill_helper && !plan_.slots &&
                        plan_.resident==blocks && plan_.segment.begin==0 && plan_.segment.end==blocks),
@@ -741,8 +786,11 @@ public:
                             plan_.resident==blocks && !plan_.slots && !plan_.segment.begin && !req.prefill_helper),
           queue_limit_(plan_.segment.drafts(req)?draft_queue(req):0),
           draft_pairs_(draft_pairs(req)),
-          progressive_(adaptive_ && a.sm==89 && a.graph && !plan_.slots &&
-                       plan_.resident==blocks && !plan_.segment.begin && !req.replay),
+          progressive_(adaptive_ && a.graph && !req.replay && !plan_.segment.begin && plan_.segment.end==blocks &&
+                       (((a.sm==89 || volta_decode_) && !plan_.slots && plan_.resident==blocks) ||
+                        plan_.volta_stream(a.sm,req.matmul,"AE_VOLTA_STREAM_MTP"))),
+          continuation_floor_(progressive_ && req.parallel==1 && plan_.map_bytes &&
+                              plan_.volta_stream(a.sm,req.matmul,"AE_VOLTA_STREAM_CUT") ? .80f : .30f),
           calibrate_(progressive_ && req.parallel==1 && req.mtp==2),
           rollback_(rollback_bytes(req,state_)),
           journal_(state_,verify_count_,req.batch_verify,req.batch_verify || solo_ ? rollback_.data() : nullptr),
@@ -757,7 +805,7 @@ public:
             // A declined gate-only request must not silently run a full
             // expert (including its activation function) on the CPU.
             const auto cpu=req.codec_policy==CodecPolicy::mapped ? plan_.host_slots : req.cpu_experts;
-            cache_=std::make_unique<ExpertCache>(plan_,model_,req.window,cpu,std::max(1u,cores-1),spare);
+            cache_=std::make_unique<ExpertCache>(plan_,model_,req,cpu,std::max(1u,cores-1),spare);
         }
         for (unsigned i=0;i<req.parallel;++i) {
             lanes_.push_back(std::make_unique<Lane>(req,state_,kv_.data<float>(),attention_scratch_.data(),a.interleave));
@@ -974,24 +1022,22 @@ public:
 
     // Each draft consumes the preceding ID directly. Only the first
     // shifted pair is certain, so restore the index tail after that pair.
-    // MTP owns separate scratch. The target's idle FFN slab keeps
-    // the ID and its probability bound in one readback.
+    // Token controls keep their address when the mapped cache borrows
+    // the wide workspace. Capture and read back the same ID/score pair.
     struct DraftPick { int id; float upper; };
-    DraftPick* draft_pick() const { return reinterpret_cast<DraftPick*>(w_.shared); }
+    DraftPick* draft_pick() const { return reinterpret_cast<DraftPick*>(w_.tokens); }
     bool progressive_draft() const { return progressive_; }
 
     void propose(int n,bool guided,int queued) {
         auto& mtp=*lane_->mtp;
-        // The two automatic graphs may represent consecutive steps. Resume
-        // from the queried row after the committed pairs, not row zero.
-        const bool resume=progressive_ && n==2;
-        const float* prior=resume?mtp.hidden()+queued*8192:lane_->prior.data<float>();
+        const int first=progressive_ && n==2 ? 1 : 0;
+        const float* prior=first ? mtp.hidden()+queued*8192 : lane_->prior.data<float>();
         auto* pick=progressive_?draft_pick():nullptr;
         auto token=[&](int i) { return pick?&pick->id:w_.tokens+i; };
-        for (int i=resume;i<n;++i) {
+        for (int i=first;i<n;++i) {
             if (i==1) mtp.checkpoint(stream_);
             const auto* ids=i?token(i-1):w_.position+(progressive_?2:n)+queued;
-            const auto* positions=i?w_.position+queued+i:w_.position;
+            const auto* positions=w_.position+(i ? queued+i : 0);
             prior=mtp.propose(prior,ids,positions,stream_,guided?w_.logits:nullptr,i?0:queued);
             greedy(mtp.logits(),token(i),vocab,1,stream_,w_.scores,pick?&pick->upper:nullptr);
             if (calibrate_ && !i) mtp.adjust_forecast(queued,stream_);
@@ -1013,7 +1059,7 @@ public:
         // The split graphs share the same two positions, even at the last
         // token where the generation limit allows only the first guess.
         const int n=progressive_?2:int(guesses.size());
-        std::array<int,draft_controls> args;
+        std::array<int,draft_controls> args{};
         std::iota(args.begin(),args.begin()+n+queued,int(history.size())-1-queued);
         std::copy(history.end()-queued,history.end(),args.begin()+n+queued);
         args[n+2*queued]=pending;
@@ -1039,9 +1085,10 @@ public:
             check(cudaMemcpyAsync(&pick,draft_pick(),sizeof(pick),cudaMemcpyDeviceToHost,stream_));
             stream_.wait();
             id=checked_id(pick.id);
-            // Measured extra target rows cost about 20% and 30% of a
-            // delivered token. A second forward also needs a strong first.
-            const auto step=result.confidence.append(pick.upper,result.issued==1?.20f:.30f,.60f);
+            // A mapped verification row can require another PCIe transfer.
+            // Joint confidence never increases, so skip unreachable continuations.
+            const auto step=result.confidence.append(pick.upper,result.issued==1 ? .20f : continuation_floor_,
+                                                      std::max(.60f,continuation_floor_));
             result.retained+=step.keep;
             if (!step.extend || (cost && result.issued<guesses.size() &&
                                  !cost->extend(result.issued,result.confidence))) break;
@@ -1651,7 +1698,7 @@ public:
         activate();
         int pos=int(history.size())-n;
         auto& w=w_;
-        if (cache_ && plan_.elastic) {
+        if (cache_ && (plan_.elastic || plan_.map_bytes)) {
             // A parked prefill owns the host directory and the wide workspace.
             const bool short_step=n<=codec::PullMap::max_rows && !cache_->sweeping();
             cache_->step(short_step,stream_,unsigned(history.size()),state_,pool_end);

@@ -2,10 +2,13 @@
 import hashlib
 import json
 import re
+from statistics import median
 
 
 FORMAT = "ae-observation-v1"
-ENGINE = "0.1.0-preview.5"
+ENGINE = "0.1.0-preview.6"
+LEGACY_ENGINE = "0.1.0-preview.5"
+EXPERIMENT = "ae-experiment-v1"
 INPUT_TOKENS = (1069, 1953)
 CONDITIONS = dict(suite="qwen4-code-v1", model="qwen4-35b-a3b", weights="ud-q6-k-xl-85a51187",
                   precision="strict", kv="f32", context=8192)
@@ -63,6 +66,10 @@ def check_case(row):
     integer(row["cached_tokens"], 0, row["input_tokens"] - 1, "cached_tokens")
     integer(row["output_tokens"], 2, 128, "output_tokens")
     require(type(row["passed"]) is bool, "passed")
+    check_timing(row)
+
+
+def check_timing(row):
     for key in ("prompt_ms", "decode_ms", "total_ms", "ttft_ms"):
         number(row[key], 3600000, 3, key)
     # The first token ends prefill. Decode starts there, and total also includes server overhead.
@@ -94,11 +101,104 @@ def check_benchmark(bench, cards):
         require(row["input_tokens"] == expected, "suite input length")
 
 
+# A trial describes a change relative to the local default. No recipe, file,
+# case ID or private input/output hash is part of the public protocol.
+_pressure = ("resident", "mapped", "ram", "disk")
+_panels = ("one", "few", "many", "unknown")
+_bands = "flops_per_byte bus_ratio map_ratio relative_compute relative_memory prefill_share " \
+         "acceptance upload_share deep_share headroom"
+CONTEXT = dict(family=("qwen4", "flash", "bonsai2", "bonsai27"), math=("strict", "guarded", "staged"),
+               pressure=_pressure, pressure_after=_pressure, first=("primary", "helper"),
+               panels=_panels, follow_panels=_panels, draft=("native", "external"),
+               baseline_mtp=("off", "one", "fixed", "adaptive", "cost", "unknown"),
+               projection=("less", "same", "low", "mid", "high", "unknown"),
+               **dict.fromkeys(_bands.split(), ("low", "mid", "high", "unknown")))
+ACTIONS = dict(window=("narrower", "wider"), slice=("smaller", "larger"), lookup=("less", "more"),
+               split=("earlier", "later"), cache=("off", "auto"), sgemm=("off", "on"),
+               batch=("off", "decode", "verify"), mtp=("0", "1", "2", "auto", "cost"),
+               codec=("baseline", "residency", "representation", "joint", "phase", "adaptive", "mapped", "elastic"))
+
+
+def check_pair(report):
+    fields(report, "format kind workload sm context action matched base_batches cases")
+    integer(report["base_batches"], 0, 1 << 21, "verification batches")
+    require(report["workload"] == "http-followup-v2" and report["matched"] is True, "matched two-turn trial")
+    cards, context, action = report["sm"], report["context"], report["action"]
+    require(type(cards) is list and 1 <= len(cards) <= 2, "device count")
+    for sm in cards:
+        integer(sm, 50, 199, "sm")
+    require(type(context) is dict and context.keys() == CONTEXT.keys() and
+            all(v in CONTEXT[k] for k, v in context.items()), "trial context")
+    require(type(action) is dict and action and all(v in ACTIONS.get(k, ()) for k, v in action.items()), "action")
+    require(len(cards) == 2 or context["first"] == "primary" and "split" not in action, "single device")
+    cases = report["cases"]
+    require(type(cases) is list and len(cases) == 2, "two turns")
+    for row in cases:
+        fields(row, "input_tokens output_tokens cached_tokens base candidate")
+        integer(row["input_tokens"], 1, 1 << 22, "input_tokens")
+        integer(row["cached_tokens"], 0, row["input_tokens"] - 1, "cached_tokens")
+        integer(row["output_tokens"], 2, 1 << 20, "output_tokens")
+        for side in ("base", "candidate"):
+            fields(row[side], "prompt_ms decode_ms total_ms ttft_ms")
+            check_timing(row[side])
+    fresh, follow = cases
+    require(not fresh["cached_tokens"] and follow["cached_tokens"] >=
+            fresh["input_tokens"] + fresh["output_tokens"] - 1, "continuous history")
+
+
+OP_CONTRACTS = dict(hc="hc-packed4-f32-v1", q8="q8x4-digits3-v1")
+OP_REFERENCE = dict(hc=0, q8=5)
+
+
+def check_operator(report):
+    fields(report, "format kind sm capture op contract m n k retained graph layers rounds exact candidates")
+    require(report["capture"] in ("weight-slice-v1", "prompt-v1"), "operator capture")
+    require(report["op"] in ("hc", "q8") and report["contract"] == OP_CONTRACTS[report["op"]], "contract")
+    integer(report["sm"], 50, 199, "sm")
+    for key in ("m", "n", "k"):
+        integer(report[key], 1, 65536, key)
+    hc = report["op"] == "hc"
+    require(type(report["retained"]) is bool and report["graph"] is hc and report["exact"] is True, "execution")
+    if hc:
+        require(report["m"] == 260 and report["n"] in (2, 3) and report["k"] == 8192
+                and not report["retained"], "HC shape")
+    else:
+        require(report["k"] == 2048 and 1024 <= report["n"] <= 4096, "Q8 shape")
+    layers, rounds, candidates = report["layers"], report["rounds"], report["candidates"]
+    integer(rounds, 3, 101, "rounds")
+    require(rounds % 2 == 1, "odd round count")
+    require(type(layers) is list and 1 <= len(layers) <= 40, "layers")
+    for layer in layers:
+        integer(layer, 0, 39 if hc else 15, "layer")
+        if not hc:
+            require(report["m"] == (8192 if layer % 4 == 3 else 12288), "Q8 layer width")
+    require(layers == sorted(set(layers)), "layer order")
+    require(type(candidates) is list and 2 <= len(candidates) <= 5, "candidates")
+    ids = []
+    for item in candidates:
+        fields(item, "id us")
+        integer(item["id"], 0 if hc else 1, 3 if hc else 5, "candidate")
+        ids.append(item["id"])
+        require(type(item["us"]) is list and len(item["us"]) == len(layers), "sampled layers")
+        for times in item["us"]:
+            require(type(times) is list and len(times) == rounds, "sample count")
+            for t in times:
+                number(t, 1_000_000, 3, "microseconds")
+    require(ids == sorted(set(ids)) and OP_REFERENCE[report["op"]] in ids, "reference candidate")
+    if not hc:
+        allowed = (2, 3, 4, 5) if report["n"] % 64 else (1, 5)
+        require(all(i in allowed for i in ids), "Q8 tile candidates")
+
+
 def validate(report):
+    if type(report) is dict and report.get("format") == EXPERIMENT:
+        require(report.get("kind") in ("paired", "operator"), "experiment")
+        (check_pair if report["kind"] == "paired" else check_operator)(report)
+        return report
     require(type(report) is dict and report.get("kind") in ("hardware", "benchmark"), "kind")
     benchmark = report["kind"] == "benchmark"
     fields(report, "format kind engine platform cores gpus" + (" benchmark" if benchmark else ""))
-    require(report["format"] == FORMAT and report["engine"] == ENGINE, "version")
+    require(report["format"] == FORMAT and report["engine"] in (ENGINE, LEGACY_ENGINE), "version")
     require(report["platform"] in ("windows", "linux"), "platform")
     integer(report["cores"], 1, 1024, "cores")
     cards = report["gpus"]
@@ -145,6 +245,16 @@ def digest(report):
 def metrics(report):
     if validate(report)["kind"] == "hardware":
         return None
+    if report["kind"] == "paired":
+        base, trial = (sum(c[side]["total_ms"] for c in report["cases"]) for side in ("base", "candidate"))
+        return dict(base_ms=round(base, 3), candidate_ms=round(trial, 3), saved_pct=round(100*(1-trial/base), 2))
+    if report["kind"] == "operator":
+        # Equal weight per layer. Recompute from paired rounds, never accept a supplied winner.
+        times = {c["id"]: sum(map(median, c["us"])) / len(c["us"]) for c in report["candidates"]}
+        ref = OP_REFERENCE[report["op"]]
+        best = min(times, key=lambda i: (times[i], i != ref))
+        return dict(reference=ref, fastest=best, base_us=round(times[ref], 3), fastest_us=round(times[best], 3),
+                    saved_pct=round(100*(1-times[best]/times[ref]), 2))
     rows = report["benchmark"]["cases"]
     fresh = sum(r["input_tokens"] - r["cached_tokens"] for r in rows)
     generated = sum(r["output_tokens"] - 1 for r in rows)

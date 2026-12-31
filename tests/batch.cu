@@ -4,11 +4,13 @@
 #include "codec/batch.cuh"
 #include "codec/gated.cuh"
 #include "codec/matvec.cuh"
+#include "codec/q6_rows.cuh"
 #include "core/binary_file.hpp"
 #include "model/container.hpp"
 #include <algorithm>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <utility>
@@ -95,28 +97,41 @@ void compare(const Matrix& a, int n, const std::vector<int>& ids = {}, bool mask
                        k, m, nullptr, 8, ind+t*8);
             swiglu(expected.data<float>(), aux.data<float>(), routes*m, nullptr);
         }
+        const bool direct = !interleaved && a.type == Encoding::Q6_K && (up || k == 512) && n == 3 && mask;
+        Buffer top((interleaved || direct) ? n * sizeof(Routes) : 0);
+        if (interleaved || direct)
+            check(cudaMemcpy2D(top.data(), sizeof(Routes), ids.data(), sizeof(Routes::ids),
+                               sizeof(Routes::ids), n, cudaMemcpyHostToDevice));
         if (interleaved) {
             auto pack = [](const Matrix& src, Buffer& dst) {
                 check(cudaMemcpy(dst.data(), src.weights.data(), src.tensor.bytes, cudaMemcpyDeviceToDevice));
                 pack_q6_tiles(dst.data(), int(src.tensor.bytes / (32 * 210)), src.k, nullptr);
             };
-            Buffer bank(a.tensor.bytes), top(n * sizeof(Routes));
+            Buffer bank(a.tensor.bytes), other(up ? up->tensor.bytes : 0);
             pack(a, bank);
-            check(cudaMemcpy2D(top.data(), sizeof(Routes), ids.data(), sizeof(Routes::ids),
-                               sizeof(Routes::ids), n, cudaMemcpyHostToDevice));
             if (n <= 4) off = nullptr;
             check(cudaMemset(actual.data(), 0xff, output.size() * 4));
             if (up) {
-                Buffer other(up->tensor.bytes), tmp(output.size() * 4);
+                Buffer tmp(output.size() * 4);
                 pack(*up, other);
                 gated_q6x4(bank.data(), other.data(), src, actual.data<float>(), tmp.data<float>(),
                            n, top.data<Routes>(), off, ord, nullptr);
             } else {
                 down_q6x4(bank.data(), src, actual.data<float>(), n, top.data<Routes>(), off, ord, nullptr);
             }
+            if (n <= 3) {
+                check(cudaMemcpy(reference.data(), actual.data(), output.size()*4, cudaMemcpyDeviceToHost));
+                check(cudaMemset(actual.data(), 0xff, output.size()*4));
+                volta_q6x4(bank.data(), other.data(), src, actual.data<float>(), n, top.data<Routes>(), nullptr);
+                check(cudaMemcpy(output.data(), actual.data(), output.size()*4, cudaMemcpyDeviceToHost));
+                if (std::memcmp(output.data(), reference.data(), output.size()*4))
+                    throw std::runtime_error("Volta Q6x4 mismatch: " + a.tensor.name);
+            }
         } else if (up) {
             gated_q6(weights, up->weights.data(), src, actual.data<float>(), n, off, ord,
-                     mask ? sl : nullptr, nullptr);
+                     mask ? sl : nullptr, nullptr, top.data<Routes>());
+        } else if (direct) {
+            down_slots_q6(weights, src, actual.data<float>(), n, top.data<Routes>(), sl, nullptr);
         } else {
             grouped(a.type, weights, src, actual.data<float>(), k, m, routes, off, ord,
                     mask ? sl : nullptr, divisor, nullptr);
@@ -150,6 +165,57 @@ void compare(const Matrix& a, int n, const std::vector<int>& ids = {}, bool mask
     std::cout << "bit-exact " << (interleaved ? "Q6x4 " : "") << (up ? "gated " : "") << a.tensor.name
               << " tokens=" << n << " mask=" << mask << '\n';
 }
+
+// Run last so the packed head can reuse the source allocation.
+void packed_head(Matrix& a) {
+    Buffer inputs(3 * a.k * sizeof(float)), scores(6 * a.m * sizeof(float));
+    auto* x = inputs.data<float>();
+    auto* y = scores.data<float>();
+    for (int i = 0; i < 3; ++i) decode_row(a.type, a.weights.data(), x + i*a.k, a.k, i, nullptr);
+    auto run = [&](Encoding type) {
+        check(cudaMemset(y, 0xff, 6 * a.m * sizeof(float)));
+        matmul(type, a.weights.data(), x, y, a.k, a.m, 2, nullptr);
+        matmul(type, a.weights.data(), x, y + 2*a.m, a.k, a.m, 3, nullptr);
+        draft_projection(type, a.weights.data(), x + a.k, DraftGuides{y}, y + 5*a.m, a.m, 1, nullptr);
+        std::vector<float> result(6 * a.m);
+        check(cudaMemcpy(result.data(), y, result.size()*sizeof(float), cudaMemcpyDeviceToHost));
+        return result;
+    };
+    auto reference = run(a.type);
+    // Every kept logit must match the complete second row, including ties.
+    constexpr int prefix = DraftGuides::prefix;
+    const int stride = (a.m - prefix) / DraftGuides::ways;
+    for (int i = 0; i < prefix; ++i)
+        if (reference[5*a.m+i] != reference[a.m+i]) throw std::runtime_error("draft prefix changed");
+    for (int i = prefix; i < prefix + stride; ++i) {
+        int best = i;
+        for (int j = i + stride; j < a.m; j += stride)
+            if (reference[j] > reference[best]) best = j;
+        for (int j = i; j < a.m; j += stride) {
+            const float expected = j == best ? reference[a.m+j] : -std::numeric_limits<float>::infinity();
+            if (reference[5*a.m+j] != expected) throw std::runtime_error("guided draft or mask mismatch");
+        }
+    }
+    if (a.type == Encoding::Q6_K) {
+        auto* w = a.weights.data();
+        q6_rows::pack(w, a.m, nullptr);
+        check(cudaMemset(y, 0xff, 6 * a.m * sizeof(float)));
+        q6_rows::project(w, x, y, a.m, 2, nullptr);
+        q6_rows::project(w, x, y + 2*a.m, a.m, 3, nullptr);
+        q6_rows::draft(w, x + a.k, DraftGuides{y}, y + 5*a.m, a.m, 1, nullptr);
+        std::vector<float> got(6 * a.m);
+        check(cudaMemcpy(got.data(), y, got.size()*sizeof(float), cudaMemcpyDeviceToHost));
+        if (std::memcmp(reference.data(), got.data(), got.size()*sizeof(float)))
+            throw std::runtime_error("packed Q6 vocabulary or guided draft mismatch");
+        std::cout << "bit-exact Q6 vocabulary and guided draft\n";
+        return;
+    }
+    pack_q8_tiles(a.weights.data(), a.m, nullptr);
+    auto output = run(Encoding::Q8x4);
+    if (std::memcmp(reference.data(), output.data(), output.size()*sizeof(float)))
+        throw std::runtime_error("packed vocabulary or guided draft mismatch");
+    std::cout << "bit-exact Q8x4 vocabulary and guided draft\n";
+}
 } // namespace
 
 int main(int argc, char** argv) try {
@@ -169,10 +235,10 @@ int main(int argc, char** argv) try {
         Matrix a(file, model.at(name));
         if (a.k == 2048 && a.type == Encoding::Q6_K) {
             Matrix up(file, model.at("blk.0.ffn_up_exps.weight"));
-            for (int rows : {2, 4, 8}) compare(a, rows, ids, rows == 4, &up);
-            for (int rows : {1, 2, 3, 8, 16, n, prefill}) compare(a, rows, ids, false, &up, true);
+            for (int rows : {2, 3, 4, 8}) compare(a, rows, ids, rows == 3 || rows == 4, &up);
+            for (int rows : {1, 2, 3, 4, 8, 16, n, prefill}) compare(a, rows, ids, false, &up, true);
         } else if (a.type == Encoding::Q6_K) {
-            for (int rows : {1, 2, 3, 8, 16, n, prefill}) compare(a, rows, ids, false, nullptr, true);
+            for (int rows : {1, 2, 3, 4, 8, 16, n, prefill}) compare(a, rows, ids, false, nullptr, true);
         }
         compare(a, 2, ids);
         compare(a, 3, ids, true);
@@ -204,6 +270,7 @@ int main(int argc, char** argv) try {
     Matrix head(file, model.at("output.weight"));
     if (head.type == Encoding::Q8_0) embeddings(head);
     for (int tokens : {2, 3, 4, 5, 8, 16}) compare(head, tokens);
+    if ((head.type == Encoding::Q8_0 || head.type == Encoding::Q6_K) && head.k == 2048) packed_head(head);
     return 0;
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

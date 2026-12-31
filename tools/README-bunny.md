@@ -6,7 +6,43 @@
 
 <a id="operators"></a>
 
-## 算子选型 · M5at
+## 算子选型
+
+### 快速标定与本机专编
+
+将 `$ae` 指向实际使用的程序，旁边要有同一次构建的 `ae_opbench`。脚本从 Qwen4 Q6_K_XL 抽取词嵌入和少量真实矩阵，用公开的代码与中文阅读题生成输入。用 `--vram-mib` 和 `--ram-mib` 指定预算，两者各留 512 MiB 可测 HC，768 MiB 增加 2K 投影，1 GiB 可测到 4K。单卡 V100、strict 和 staged 只测 HC。
+
+```powershell
+$out = '.local/kernel-tune'
+$quick = python tools/bunny_kernels.py --engine $ae --weights $weights --gpu 0 --out $out | ConvertFrom-Json
+$quick | Select-Object status,measured,overrides,elapsed_ms,receipt
+```
+
+脚本只写本机收据和选择表。替代核须逐位一致，平均节时超过 2%，至少 60% 的配对轮次更快，各样本中位耗时最多上升 3%。`unchanged` 表示保留内置实现。若 `$quick.table` 非空，可在当前终端设置 `$env:AE_BUNNY_OPS=$quick.table` 后启动服务，撤回时清除此变量再启动。
+
+预排好的验证面板优先于普通 HC 选核。`$quick.verify_panel` 单列同一组输入下两种布局的执行时间，预排的一次性准备成本另计。整模收益用自己的长短任务复测。收据含本机设备标识，向观测站投稿时请用 `tools/share_experiment.py operator` 导出脱敏条目。
+
+源码版可加 `--mode deep`。需要 CMake、Ninja、CUDA Toolkit、C++ 编译器和[服务端依赖](../docs/server.md)。`AE_DEPS` 使用绝对路径。已有构建目录可通过 `--build $build` 提供工具链位置，专编在 `$out/deep` 单独进行。新程序通过数值与计时筛选后可在同一终端手动试跑，原程序和服务配置保持原样。
+
+专编前会用 `nvcc --list-gpu-code` 核对目标架构。V100 优先使用当前编译器，必要时尝试本机 CUDA 12.9、12.8。设置 `CUDACXX` 可固定编译器。Studio 的候选复测沿用已预览的设备、预算和推理选项，服务型任务请按界面提示单独启动。
+
+```powershell
+$job = python tools/bunny_kernels.py --engine $ae --weights $weights --gpu 0 --out $out --mode deep --seconds 900 | ConvertFrom-Json
+$test = $job.deep
+if ($test.local_selected) {
+    $prevOps, $prevPath = $env:AE_BUNNY_OPS, $env:Path
+    try {
+        $env:AE_BUNNY_OPS = $test.table
+        $env:Path = ($test.runtime_dirs -join ';') + ';' + $prevPath
+        $trialArgs = $test.command | Select-Object -Skip 1
+        & $test.engine @trialArgs
+    } finally {
+        $env:AE_BUNNY_OPS, $env:Path = $prevOps, $prevPath
+    }
+} else { $job.reason; $test.reason }
+```
+
+### 开发者整模回放 · M5at
 
 先做好设备分工和显存预算。若同一种推理会反复运行，再考虑标定算子。下列命令在源码根目录执行，`$build` 指向本机启用 CUDA、cuBLAS 和测试的 Release 构建目录，`$bin` 是其中存放可执行文件的目录，`$weights` 为 Qwen4 Q6_K_XL 目录。选一个未占用的输出名。命令使用公开的固定输入，不读用户请求。
 

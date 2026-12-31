@@ -1,6 +1,7 @@
 """Project Bunny 19C. Bounded local trials over registered AE profiles."""
 import argparse
 from contextlib import nullcontext, suppress
+from functools import cached_property
 import json
 import math
 import os
@@ -68,19 +69,25 @@ WIDE_CACHE = dict(cache="auto", window=4096)
 clock = time.monotonic
 
 
-def initial_recipe(fixed):
+def initial_recipe(fixed, layout=None):
+    if layout:
+        return dict(V2_START, profile=layout)
     return dict(V2_START, profile=recipe.name(fixed)) if fixed else V2_START
 
 
 def initial_control(session, initial):
-    """Use the granted KV layout only when the native FP32 graph cannot fit."""
+    """Keep the operator's layout when the optional projection cache is empty."""
     fmt = session.scope.get("requested_kv_format", "f32")
-    if fmt == "f32":
+    profile = initial["profile"]
+    optional_cache = profile.startswith("v2:cache=auto,codec=")
+    if fmt == "f32" and not optional_cache:
         return initial
     try:
-        session.plan(initial["profile"])
+        session.plan(profile)
     except RuntimeError as error:
-        if "no feasible strategy: Flash graph needs permanent slots" not in str(error):
+        if optional_cache and 'Bunny action not applied: cache resolved to "off"' in str(error):
+            return dict(initial, profile=profile.replace("cache=auto,", "", 1))
+        if fmt == "f32" or "no feasible strategy: Flash graph needs permanent slots" not in str(error):
             raise
         actions = dict(session.scope.get("fixed_recipe", {}), kv=fmt)
         return dict(initial, profile=recipe.name(actions), fp32_control_unavailable=True)
@@ -163,6 +170,10 @@ class Session:
         visible = getattr(a, "visible_devices", selected)
         self.env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID",
                         CUDA_VISIBLE_DEVICES=",".join(map(str, visible)), OMP_NUM_THREADS=str(a.cores))
+        if hasattr(a, "operator_table"):
+            self.env.pop("AE_BUNNY_OPS", None)
+            if a.operator_table:
+                self.env["AE_BUNNY_OPS"] = a.operator_table
         self.limits = {k: getattr(a, k) for k in
                        ("gpu", "cores", "vram_mib", "ram_mib", "pinned_mib", "reserve_mib", "context", "max_tokens")}
         self.service = getattr(a, "service", False)
@@ -248,7 +259,13 @@ class Session:
             raise RuntimeError(msg.strip())
         return p
 
+    @cached_property
+    def stream_boost(self):
+        return b"qwen-stream-boost" in self.invoke([self.command[0], "--help"]).stdout
+
     def plan(self, profile):
+        if "cpu_experts=" in profile and "mtp=auto" in profile and "codec=mapped" in profile and not self.stream_boost:
+            raise RuntimeError("CPU-assisted adaptive drafts require qwen-stream-boost")
         options = ["--bunny-trial", profile] if self.service else PROFILES[profile]
         p = self.invoke([*self.command, *options, "--plan"])
         plan = self.records(p)[0]
@@ -269,12 +286,14 @@ class Session:
             service.check_placement(plan, self.scope)
             if getattr(self.a, "v2", False):
                 expected_math = service.check_recipe(plan, self.a)
+                if getattr(self.a, "initial_layout", None) and plan["model_id"] != "qwen4-35b-a3b":
+                    raise RuntimeError("initial layout needs a Qwen4 model")
                 if any(plan["bunny_recipe"].get(k) != v for k, v in self.scope.get("fixed_recipe", {}).items()):
                     raise RuntimeError("native recipe dropped a fixed deployment setting")
         elif plan["vram_bytes"] > self.a.vram_mib << 20 or [s["gpu"] for s in plan["stages"]] != [0]:
             raise RuntimeError("execution plan outside requested GPU budget")
         pinned = max(plan["pinned_bytes"], plan.get("peak_pinned_bytes", 0))
-        host = plan["host_weights"] + pinned + plan["ple_mapping_bytes"]
+        host = max(plan.get("peak_host_bytes", 0), plan["host_weights"] + pinned + plan["ple_mapping_bytes"])
         if (plan.get("matmul", None if live else "strict") != expected_math or
                 pinned > self.a.pinned_mib << 20 or
                 host > self.a.ram_mib << 20 or plan["context_per_lane"] != self.a.context or
@@ -342,6 +361,14 @@ def compare(a, b, goal, tasks=None, first_ms=None):
 def assess(report, base, challenger):
     prefs = report.get("policy", {})
     pair = compare(base, challenger, report["goal"], prefs.get("tasks_per_load"), prefs.get("workflow_first_ms"))
+    if (pair["matched"] and not pair.get("failures") and challenger.get("plan", {}).get("adaptive_mtp")
+            and recipe.mapped_draft_pair(base.get("plan", {}), challenger["plan"])):
+        # Attribution is possible only when the storage and worker grants
+        # stayed fixed. A short answer can end before the first draft.
+        left, right = (r.get("verification", {}) for r in (base, challenger))
+        work = ("drafted", "proposed", "batches", "rows")
+        if not left or not right or all(left.get(k) == right.get(k) for k in work):
+            pair["failures"] = {challenger["profile"]: {"draft": "no_adaptive_work"}}
     if (report.get("check_mtp_cost") and base["case"] == 0 and pair["matched"]
             and not pair.get("failures") and draft.inactive_cost(base, challenger)):
         pair["inactive_mtp_cost"] = True
@@ -447,7 +474,8 @@ def candidates(session, base, approved=None, context=None, *, fp32_unavailable=F
             # initial_control already tried the default graph. Keep automatic
             # neighbours in the granted layout. External recipes stay literal.
             fixed = dict(fixed or {}, kv=session.scope["requested_kv_format"])
-        names = recipe.propose(anchor, a.goal, a.proposal, context, fixed)
+        stream_boost = not a.proposal and recipe.can_adapt_mapped(anchor) and getattr(session, "stream_boost", False)
+        names = recipe.propose(anchor, a.goal, a.proposal, context, fixed, stream_boost=stream_boost)
         default = recipe.name(fixed)
         # A new native baseline must be able to retire an older personal choice.
         # An explicit proposal has first use of the available trial slots.
@@ -864,7 +892,7 @@ def execute(a):
             raise ValueError("expected a valid v2 trial")
         return public_result(report, a.trial, horizon=a.horizon, load_span=a.load_span)
     pointer = a.state / "active.json"
-    initial = initial_recipe(getattr(a, "fixed_recipe", None)) if v2 else START
+    initial = initial_recipe(getattr(a, "fixed_recipe", None), getattr(a, "initial_layout", None)) if v2 else START
     saved = pointer.exists()
     state = json.loads(pointer.read_text(encoding="utf8")) if saved else initial
     if a.action == "describe" and not v2:
@@ -973,6 +1001,8 @@ def arguments(argv=None):
     p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     p.add_argument("action", choices=("describe", "plan", "trial", "report", "activate", "rollback", "run"))
     add_v2_options(p)
+    p.add_argument("--initial-layout", type=recipe.initial_layout,
+                   help="start a fresh Qwen4 v2 comparison from a deployed recipe, e.g. v2:codec=phase,window=4096")
     p.add_argument("--proposal", type=Path, help="v2 strategy for a service plan or trial")
     p.add_argument("--reload-each", action="store_true", help="restart between every trial instead of pairing isolated dialogues")
     p.add_argument("--recheck", action="store_true", help="one reverse-order repeat per borderline holdout (v2 dialogues)")
@@ -1011,6 +1041,11 @@ def arguments(argv=None):
     p.add_argument("--expect", type=int)
     a = p.parse_args(argv)
     check_v2_options(p, a)
+    if a.initial_layout:
+        if (not a.v2 or a.parallel not in (None, 1) or a.workflow or a.kv_pool_tokens or
+                a.wide_cache or a.flash_draft or a.flash_checkpoint_mib):
+            p.error("--initial-layout needs single-lane Qwen4 --v2 without --wide-cache or Flash settings")
+        a.parallel = 1
     structured = a.session or a.workflow
     a.service |= structured
     planning = a.action in ("plan", "trial")

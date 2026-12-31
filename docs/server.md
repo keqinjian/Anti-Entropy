@@ -1,6 +1,6 @@
 # 本地服务与管理命令
 
-v0.1 首发支持 [Qwen4 35B A3B UD-Q6_K_XL 双分片](preview.md#practice)。下文涉及 Flash Next 和 Bonsai 的命令属于实验性功能。
+v0.1 主推 [Qwen4 35B A3B UD-Q6_K_XL 双分片](preview.md#practice)。[UD-IQ3_XXS](preview.md#iq3)、Flash Next 和 Bonsai 处于实验阶段。
 
 [发送与取消](#发送与取消) · [函数调用与回填](#tools) · [JSON 输出](#json-output) · [服务管理](#用命令行管理)
 
@@ -86,11 +86,11 @@ Bonsai 2B 从 128 行开始，27B 从 512 行开始。带 NextN 的 27B 在单�
 
 对比实测见[四引擎同题](compare.md#m5ai)。[显存紧张时](matrix.md#m5ai)可将 `--projection-cache-mib` 设为 0，保留压缩权重和原有计算档位，临时展开权重。此开关只管投影缓存，KV 与专家预算另计。
 
-默认 **日用**（`--matmul strict`）沿用所选权重的计算精度。Qwen4 和 Flash 可手选 **Boost**（`--matmul boost`），允许混合精度预填，可能改变回答。工作台先预览、再启动，Bunny 不代为授权。切换档位需重载。Bonsai 保持原精度。
+新装 Studio 部署 Qwen4 时优先预览 **Boost**。命令行可显式传入 `--matmul boost`，省略时沿用严格档。已有配置与手选精度保留。Boost 允许混合精度预填，可能改变回答。修改精度需重载，Bunny 在选定精度内调优。Bonsai 保持原精度。
 
 - Flash Next 双 Ada 通过计划预览时可选 `flash-iq`，由引擎根据块长和路由密度选择计算方式。RT 草稿、交错和提前验证分别配置。见[分项结果](matrix.md#m5av)。
-- Qwen4 全驻留单卡 SM89 选 `guarded`。按层、块长和矩阵布局选择三段定点补偿、半精度输入与原精度路径。限制 Q8 早期输出投影的替换范围。对 256–1,023 行的块保留前 16 层原精度，后段仅为大块已允许两段的专家启用三段补偿。更短的块保留原计算。两三行小批验证可用分平面词表筛选，并对候选重新求值。见[数值和实际启用条件](matrix.md#m5av)。
-- 其它适用的 SM80+ 单卡和辅助预填选 `staged`。前 20 层保留 FP32，第 21 层起专家可用三段整数补偿，第 29 层起稠密投影可用 FP16 输入。V100 只承担原精度前段，配 SM89 主卡时需 `--codec-policy phase --window 4096` 和足够锁页预算。
+- Qwen4 单卡、双卡单路支持 SM 70 起的 GPU。含 SM 70 或 SM 80 以上设备的常规部署可用 `guarded`，按层、块长和布局决定稠密投影与专家计算精度。Volta 用半精度分段乘加，较新显卡可用整数张量核。受限显存也可以启用。两三行小批验证可先筛选词表再对候选求值。[查看数值对照](matrix.md#m5av)。
+- 单独使用 SM 75 或启用辅助预填时可以选 `staged`，保留前 20 层 FP32。V100 作为 SM 89 主卡的**辅助预填设备**时只承担前段，需要 `--codec-policy phase --window 4096` 和足够的锁页预算。V100 独立运行或按层分工时可执行完整模型的任意段。
 - `--plan` 的 `boost_matmul` 表示推荐，空值表示没有对应方案。`matmul` 显示实际执行方案。高性能自动打开 SGEMM，guarded 和辅助预填默认用剩余预算缓存投影。可用 `--projection-cache-mib N` 设上限，0 禁用。窗口、MTP 和缓存实际用量看 `prefill_window`、`mtp_max` 和 `projection_cache_bytes`。
 - 固定实验设置时用 `ae --help-matmul` 查看各配方，再用 `--sgemm --matmul 名称` 显式选择。旧配方和参数语义保留。请求的 `prefill_dense_rows` 只统计每层注意力输出投影，`prefill_expert_rows` 可查看各类补偿行数。[精度验收](evaluation.md#precision-review)分别记录分布、交付质量和整题耗时。
 

@@ -277,10 +277,37 @@ void expert_capacity() {
     if (plan.expert_full_bytes!=40*layer_bytes || plan.expert_cache_bytes!=15*layer_bytes ||
         plan.stages[0].cold_bytes || plan.stages[1].cold_bytes!=25*layer_bytes)
         throw std::runtime_error("wrong fixed and cached expert capacity across stages");
+
+    // RAM holds 38 layers. A large bank can eliminate file reads in
+    // balanced mode, while a small bank must preserve its sweep space.
+    Request req;
+    req.window=1024;
+    req.matmul=ae::MatmulMode::guarded;
+    if (stream_codec(req)!=ae::CodecPolicy::baseline)
+        throw std::runtime_error("manual baseline was overridden");
+    for (auto [context,sm]:{std::pair{16384u,89},std::pair{131072u,70}}) for (unsigned slots:{640u,2967u}) {
+        req.context=context;
+        req.auto_codec=sm==70;
+        req.codec_policy=req.auto_codec?ae::CodecPolicy::baseline:ae::CodecPolicy::elastic;
+        Layout bank;
+        bank.resident=0;
+        bank.slots=slots;
+        bank.host_weights=38*layer_bytes;
+        bank.disk_weights=2*layer_bytes;
+        const auto cap=bank.device_total();
+        bank.select_codec({},req,sm,cap,4);
+        const bool fit=slots==2967;
+        if (bank.device_total()!=cap || bank.resident!=(fit?2:0) || bank.q6x4!=fit ||
+            bank.disk_weights!=(fit?0:2*layer_bytes))
+            throw std::runtime_error("elastic placement lost its sweep or left avoidable file reads");
+    }
 }
 
 void loans() {
     using namespace ae::qwen;
+    const SweepSpace bank{8192,SweepSpace::slots_for(8192,1024)};
+    if (bank.limit(0,8192,1024)!=8192)
+        throw std::runtime_error("reserved bank cannot complete its sweep without KV loans");
     static_assert(SweepSpace::loans(64640,9152)==880);
     static_assert(SweepSpace::loans(64640,9153)==860);
     static_assert(!SweepSpace::loans(64640,64639));

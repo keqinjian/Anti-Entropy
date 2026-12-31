@@ -191,7 +191,7 @@ public:
     // Preserve last use within the window. Missing entries are sorted
     // separately by physical slot for contiguous transfers.
     int bind(int layer,std::span<const cuda::Routes> rows,int* map,int* missing,
-             const std::array<bool,256>& bypass,int* evicted=nullptr) {
+             const std::array<bool,256>& bypass,int* evicted=nullptr,size_t payload=3*expert_bytes) {
         auto* directory=index_.data()+layer*256;
         std::array<int,256> counts{};
         int n=0;
@@ -203,9 +203,9 @@ public:
         }
         observe(layer,rows);
         if (rows.size()>=17) {
-            for (int i=0;i<n;++i) demand.add(counts[missing[i]],3*expert_bytes);
+            for (int i=0;i<n;++i) demand.add(counts[missing[i]],payload);
             for (int i=0;i<256;++i) if (bypass[i]) {
-                demand.add(counts[i],3*expert_bytes);
+                demand.add(counts[i],payload);
                 counts[i]=0;
             }
         }

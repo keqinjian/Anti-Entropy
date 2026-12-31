@@ -62,7 +62,7 @@ const L = {
         learning:'本地学习', chat:'发送请求', cancel:'取消任务', save_config:'保存配置', load_config:'载入配置',
         import_config:'导入偏好', delete_config:'删除配置', pick_weights:'选择权重',
         check_weights:'核对权重', calibrate:'硬件标定', recommend:'比较方案', layout_trial:'分层实测',
-        benchmark:'标准跑分', community:'社区经验'},
+        benchmark:'标准跑分', community:'社区经验', kernels:'算子标定', autonomy:'自动调优设置'},
     models: {'qwen4-35b-a3b':'Qwen4 35B A3B', 'ternary-bonsai-2.5-27b':'Bonsai 27B', 'ternary-bonsai-2-2b':'Bonsai 2B',
         'qwen3.8-flash-next-q8g':'Flash Next Q8G'},
     endings: {stop:'完成', length:'达到上限', cancelled:'已取消', canceled:'已取消', error:'失败', tool_calls:'工具调用'},
@@ -72,7 +72,8 @@ const modelName = id => L.models[id] || id || '';
 // Channels in the event strip. Messages stay plain; only the channel column carries the house names.
 const CHANNEL = {plan:'PRTS', start:'PRTS', stop:'PRTS', drain:'PRTS', resume:'PRTS', unload:'PRTS', cancel:'PRTS',
     load:'PENGUIN', pick_weights:'PENGUIN', refresh:'AE', trial_plan:'BUNNY-19C', trial:'BUNNY-19C', activate:'BUNNY-19C',
-    rollback:'BUNNY-19C', learning:'BUNNY-19C', save_config:'AE', load_config:'AE', import_config:'AE', delete_config:'AE', chat:'AE'};
+    rollback:'BUNNY-19C', learning:'BUNNY-19C', kernels:'BUNNY-19C', autonomy:'BUNNY-19C',
+    save_config:'AE', load_config:'AE', import_config:'AE', delete_config:'AE', chat:'AE'};
 
 const nx = (() => {
     const api = '/api/studio/v1/';
@@ -133,7 +134,8 @@ const nx = (() => {
                 (fmt.finite(r.decode_tps) ? ` · ${fmt.dec(r.decode_tps, 1)} tok/s` : ''), r.reason === 'error' ? 'err' : '');
         }
         const d = next.download, pd = prev?.download;
-        if (d && pd && d.status !== pd.status) log('PENGUIN', `模型下载 · ${{running:'进行中', paused:'已暂停', ready:'已就绪', error:'出错', pausing:'暂停中'}[d.status] || d.status}`);
+        if (d && pd && (d.status !== pd.status || d.variant !== pd.variant))
+            log('PENGUIN', `${d.label || '模型'} 下载 · ${{running:'进行中', paused:'已暂停', ready:'已就绪', error:'出错', pausing:'暂停中'}[d.status] || d.status}`);
     }
 
     // ---------- transport ----------
@@ -213,10 +215,10 @@ const nx = (() => {
         }
         return id;
     }
-    async function download(mode, parent, source) {
+    async function download(mode, parent, source, variant) {
         const data = await request('download', {
             method:'POST', headers:{'Content-Type':'application/json', 'X-Studio-CSRF':state.csrf},
-            body:JSON.stringify({mode, parent, source}), signal:AbortSignal.timeout(15000)
+            body:JSON.stringify({mode, parent, source, variant}), signal:AbortSignal.timeout(15000)
         });
         if (mode !== 'inspect') await sync();
         return data;
@@ -237,7 +239,7 @@ const nx = (() => {
         return html`<div class="ban" data-tone="${running ? 'busy' : failed ? 'err' : 'ok'}">
             ${running ? html`<i class="spin"></i>` : ic(failed ? 'alert' : 'check')}
             <div><b>${L.actions[t.action] || t.action} · ${running ? '进行中' : failed ? (t.code === 'cancelled' ? '已取消' : '失败') : '完成'}</b>${message ? html`　<span class="muted">${message}</span>` : ''}</div>
-            ${running && ['trial','layout_trial','benchmark'].includes(t.action) ? html`<button class="b sm dan" data-cancel-task="${t.id}">取消任务</button>` : ''}
+            ${running && ['trial','layout_trial','benchmark','kernels'].includes(t.action) ? html`<button class="b sm dan" data-cancel-task="${t.id}">取消任务</button>` : ''}
             ${running ? '' : html`<button class="nx-iconbtn" data-dismiss-task aria-label="收起">${ic('close')}</button>`}
         </div>`;
     }

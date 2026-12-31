@@ -1,5 +1,6 @@
 #include "matvec.detail.cuh"
 #include "draft_rows.cuh"
+#include "q6_rows.cuh"
 #include "winner.detail.cuh"
 #include "batch.cuh"
 #include "bunny_ops.hpp"
@@ -18,18 +19,18 @@ namespace {
 template<class T>
 __device__ __forceinline__ float dot_lane(const T* w, const float* x, int cols, int lane) {
     float sum = 0;
-    #pragma unroll 4
-    for (int i = lane; i < cols; i += 32)
-        sum = fmaf(value(w, i), x[i], sum);
-    return sum;
-}
-
-__device__ __forceinline__ float dot_lane(const Q6* w, const float* x, int cols, int lane) {
-    float sum = 0;
-    for (int b = 0; b < cols / 256; ++b) {
-        #pragma unroll
-        for (int plane = 0; plane < 8; ++plane)
-            sum = fmaf(q6(w[b], plane, lane), x[b * 256 + plane * 32 + lane], sum);
+    if constexpr (width<T> == 256) {
+        for (int b = 0; b < cols / 256; ++b) {
+            #pragma unroll
+            for (int plane = 0; plane < 8; ++plane) {
+                const int k = plane * 32 + lane;
+                sum = fmaf(plane_value(w[b], plane, lane), x[b * 256 + k], sum);
+            }
+        }
+    } else {
+        #pragma unroll 4
+        for (int i = lane; i < cols; i += 32)
+            sum = fmaf(value(w, i), x[i], sum);
     }
     return sum;
 }
@@ -45,7 +46,7 @@ __device__ __forceinline__ float warp_sum(float sum) {
 
 template<class T>
 __global__ void multiply(const T* weights, const float* x, float* y, int cols,
-                         int rows, int pitch, const int* indices, int sx, int sy) {
+                         int rows, int pitch, const int* indices, int sx, int sy, std::size_t stride) {
     const int row = blockIdx.x * warps + threadIdx.y;
     if (row >= rows) return;
     const int lane = threadIdx.x, group = blockIdx.y;
@@ -54,7 +55,8 @@ __global__ void multiply(const T* weights, const float* x, float* y, int cols,
         if (!lane) y[std::size_t(group)*sy+row]=0;
         return;
     }
-    const T* w = weights + (std::size_t(expert) * rows + row) * pitch;
+    const auto* bank = reinterpret_cast<const char*>(weights) + expert * stride;
+    const T* w = reinterpret_cast<const T*>(bank) + std::size_t(row) * pitch;
     const float sum = warp_sum(dot_lane(w, x + std::size_t(group) * sx, cols, lane));
     if (!lane) y[std::size_t(group) * sy + row] = sum;
 }
@@ -287,6 +289,12 @@ __global__ void expand(const T* w, float* y, int cols) {
 } // namespace
 
 Encoding encoding(std::string_view type) {
+    if (type == "IQ3_XXS") return Encoding::IQ3_XXS;
+    if (type == "IQ3_S") return Encoding::IQ3_S;
+    if (type == "IQ4_XS") return Encoding::IQ4_XS;
+    if (type == "IQ4_NL") return Encoding::IQ4_NL;
+    if (type == "Q4_K") return Encoding::Q4_K;
+    if (type == "Q5_K") return Encoding::Q5_K;
     if (type == "Q6_K") return Encoding::Q6_K;
     if (type == "Q8_0") return Encoding::Q8_0;
     if (type == "F32") return Encoding::F32;
@@ -302,20 +310,24 @@ std::size_t row_bytes(Encoding type, int cols) {
 
 void matvec(Encoding type, const void* weights, const float* x, float* y,
             int cols, int rows, cudaStream_t stream, int count,
-            const int* indices, int x_stride, int y_stride) {
+            const int* indices, int x_stride, int y_stride, int slot_bytes) {
     const dim3 grid((rows + warps - 1) / warps, count);
     dispatch(type, [=](auto p) {
         const auto w = static_cast<decltype(p)>(weights);
+        const int pitch = blocks(p, cols);
+        const auto stride = slot_bytes ? std::size_t(slot_bytes) : sizeof(*w) * pitch * rows;
         multiply<<<grid, dim3(32, warps), 0, stream>>>(
-            w, x, y, cols, rows, blocks(p, cols), indices, x_stride, y_stride ? y_stride : rows);
+            w, x, y, cols, rows, pitch, indices, x_stride, y_stride ? y_stride : rows, stride);
     });
 }
 
 namespace {
-struct DraftQ8 {
-    const Q8* w;
+template<class T>
+struct DraftRows {
+    const T* w;
     __device__ __forceinline__ float dot(int row, const float* x, int lane) const {
-        return warp_sum(dot_lane(w + size_t(row) * 64, x, 2048, lane));
+        constexpr int stride = 2048 / width<T>;
+        return warp_sum(dot_lane(w + size_t(row) * stride, x, 2048, lane));
     }
 };
 
@@ -340,15 +352,89 @@ template<class Weights>
 void launch_draft(Weights w, const float* x, DraftGuides guides, float* logits,
                   int rows, int n, cudaStream_t stream) {
     const int stride = (rows - DraftGuides::prefix) / DraftGuides::ways;
-    // Run the same vocabulary tile on adjacent lanes while its Q8 rows are hot.
+    // Run the same vocabulary tile on adjacent lanes while its rows are hot.
     const dim3 grid(n, (DraftGuides::prefix + stride + warps - 1) / warps);
     draft_head<<<grid, dim3(32, warps), 0, stream>>>(w, x, guides, logits, stride);
 }
 } // namespace
 
-void draft_q8(const void* w, const float* x, DraftGuides guides, float* logits,
-              int rows, int n, cudaStream_t stream) {
-    launch_draft(DraftQ8{static_cast<const Q8*>(w)}, x, guides, logits, rows, n, stream);
+namespace q6_rows {
+namespace {
+using Panel = Tile<8>;
+
+// Read each vocabulary row once for all positions in a verification window.
+// Preserve the native plane order, FP32 accumulators and warp reduction.
+template<int M, int N>
+__device__ __forceinline__ float dot(const Panel* w, int row, const float* x, int lane, int n) {
+    float sum[M * N]{};
+    #pragma unroll 1
+    for (int b = 0; b < 8; ++b) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int k = 256 * b + 32 * j + lane;
+            float input[N];
+            #pragma unroll
+            for (int t = 0; t < N; ++t) input[t] = x[(N >= 4 && t >= n ? 0 : t) * 2048 + k];
+            #pragma unroll
+            for (int m = 0; m < M; ++m) {
+                const float v = weight(w, row + m, b, j, lane);
+                #pragma unroll
+                for (int t = 0; t < N; ++t) sum[m * N + t] = fmaf(v, input[t], sum[m * N + t]);
+            }
+        }
+    }
+    return transpose_sum(sum, lane);
+}
+
+struct Guided {
+    const Panel* w;
+    __device__ __forceinline__ float dot(int row, const float* x, int lane) const {
+        return q6_rows::dot<1, 1>(w, row, x, lane, 1);
+    }
+};
+
+template<int N, int M>
+__global__ void score(const Panel* w, const float* __restrict__ x, float* __restrict__ logits, int rows, int n) {
+    // Wider windows share each input read among four vocabulary rows.
+    const int row = (blockIdx.x * warps + threadIdx.y) * M, lane = threadIdx.x;
+    const int first = blockIdx.y * N, t = lane % N;
+    const float v = dot<M, N>(w, row, x + 2048 * first, lane, n - first);
+    if (lane < M * N && first + t < n)
+        logits[(first + t) * rows + row + lane / N] = v;
+}
+} // namespace
+
+void pack(void* w, int rows, cudaStream_t s) {
+    pack_tiles<<<rows / 8, dim3(32, 8), 0, s>>>(static_cast<Panel*>(w));
+}
+
+void project(const void* w, const float* x, float* logits, int rows, int n, cudaStream_t s) {
+    auto launch = [&](auto window) {
+        constexpr int N = decltype(window)::value, M = N <= 2 ? 2 : 4;
+        const dim3 grid(rows / (warps * M), (n + N - 1) / N);
+        score<N, M><<<grid, dim3(32, warps), 0, s>>>(static_cast<const Panel*>(w), x, logits, rows, n);
+    };
+    if (n == 1) return launch(std::integral_constant<int, 1>{});
+    if (n == 2) return launch(std::integral_constant<int, 2>{});
+    if (n <= 4) return launch(std::integral_constant<int, 4>{});
+    launch(std::integral_constant<int, 8>{});
+}
+
+void draft(const void* w, const float* x, DraftGuides guides, float* logits,
+           int rows, int n, cudaStream_t s) {
+    launch_draft(Guided{static_cast<const Panel*>(w)}, x, guides, logits, rows, n, s);
+}
+} // namespace q6_rows
+
+void draft_projection(Encoding type, const void* w, const float* x, DraftGuides guides, float* logits,
+                      int rows, int n, cudaStream_t stream) {
+    if (type == Encoding::Q6_K)
+        launch_draft(DraftRows<Q6>{static_cast<const Q6*>(w)}, x, guides, logits, rows, n, stream);
+    else if (type == Encoding::Q8x4)
+        launch_draft(DraftRows<Q8x4>{static_cast<const Q8x4*>(w)}, x, guides, logits, rows, n, stream);
+    else if (type == Encoding::Q8_0)
+        launch_draft(DraftRows<Q8>{static_cast<const Q8*>(w)}, x, guides, logits, rows, n, stream);
+    else throw std::invalid_argument("unsupported guided vocabulary encoding");
 }
 
 void draft_split_q8(const void* w, const float* x, DraftGuides guides, float* logits,
@@ -392,7 +478,6 @@ void mix_q8_packed(const void* down, const void* up, const float* normal, float*
                    float* x, int rows, cudaStream_t stream, int n, int candidate, const void* panel, float* packed) {
     const bool short_hc = rows == 260 && (n == 2 || n == 3);
     const bool split_k = candidate == hc_candidate::split8 && (short_hc || (n == 8 && rows == 260));
-    if (short_hc && candidate == hc_candidate::automatic) candidate = bunny::hc(n, stream);
     if (short_hc && panel && packed && candidate == hc_candidate::automatic) {
         const auto* bank = static_cast<const hc_verify::Stripe*>(panel);
         auto project = n == 2 ? hc_verify::down<2> : hc_verify::down<3>;
@@ -402,6 +487,9 @@ void mix_q8_packed(const void* down, const void* up, const float* normal, float*
             bank + hc_verify::down_rows, normal, reinterpret_cast<const float4*>(packed), x);
         return;
     }
+    // The calibrated kernels consume the original Q8 planes. A prepacked
+    // verification panel has its own layout and was never a sweep candidate.
+    if (short_hc && candidate == hc_candidate::automatic) candidate = bunny::hc(n, stream);
     if (split_k) {
         auto split = n == 2 ? hc_low_split8<2> : n == 3 ? hc_low_split8<3> : hc_low_split8<8>;
         split<<<rows, dim3(32, 8), 0, stream>>>(

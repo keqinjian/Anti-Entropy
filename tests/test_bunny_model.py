@@ -196,6 +196,59 @@ class ModelTest(unittest.TestCase):
         rows[1] = dict(turn, expert_demand_bytes=[0,0,0,0,10**9])
         self.assertEqual(rank(r)["assist"]["placement"]["cpu_ceiling_bytes"], 0)
 
+    def test_decode_prices_the_active_link_and_ignores_the_step_ceiling(self):
+        def stages(owner):
+            return [dict(gpu=i, begin=20*i, end=20*(i+1), cold_bytes=10**9 if i == owner else 0)
+                    for i in range(2)]
+        r = trial(dict(expert_probe="q6", stages=stages(0), max_expert_h2d_per_step=10**8),
+                  moved=dict(stages=stages(1), mapped_expert_bytes=10**9, max_expert_h2d_per_step=2*10**8))
+        r["calibration"] = [dict(sm=70, copy_gbps=5, mapped_gbps=5), dict(sm=89, copy_gbps=20, mapped_gbps=25)]
+        r["runs"][0]["turns"] = [dict(decode_ms=400, expert_h2d_bytes=2*10**9, expert_prefill_bytes=10**9)]
+        moved = rank(r)["moved"]
+        self.assertEqual(moved["decode_transfer"]["observed_bytes"], 10**9)
+        self.assertAlmostEqual(moved["decode_transfer"]["saved_ms"], 160)
+        self.assertGreater(moved["estimated_gain"], 0)
+        r["calibration"].reverse()
+        self.assertLess(rank(r)["moved"]["estimated_gain"], 0)
+
+    def test_context_growth_reclaims_loaned_experts(self):
+        stage = dict(gpu=0, begin=0, end=40, cold_bytes=10**9, slots=100)
+        r = trial(dict(expert_probe="q6", context_per_lane=10000, expert_full_bytes=2*10**9,
+                       expert_cache_bytes=10**9, stages=[stage]),
+                  loan=dict(stages=[dict(stage, kv_loan_slots=50)]))
+        r["calibration"] = [dict(copy_gbps=5)]
+        turn = dict(decode_ms=400, expert_h2d_bytes=10**9, expert_prefill_bytes=0)
+        for used, saved in ((1000, 90), (9000, 10)):
+            r["runs"][0]["turns"] = [dict(turn, input_tokens=used)]
+            self.assertAlmostEqual(rank(r)["loan"]["decode_transfer"]["saved_ms"], saved)
+
+    def test_fixed_two_probes_adaptation_without_promising_a_gain(self):
+        base = dict(codec_policy="mapped", cpu_gate_workers=7, lookup_max=0, mtp_max=2, adaptive_mtp=False)
+        r = trial(base, auto=dict(adaptive_mtp=True), gpu=dict(cpu_gate_workers=0))
+        r["runs"][0]["verification"] = dict(batches=293, proposed=586, accepted=353, rejected=233, rows=879)
+        ordinary = rank(r)
+        r["search"] = "active"
+        active = rank(r)
+        self.assertGreater(active["auto"]["priority"], active["gpu"]["priority"])
+        for k in ("estimated_gain", "optimistic_gain", "stop"):
+            self.assertEqual(active["auto"][k], ordinary["auto"][k])
+        r["runs"][0]["verification"].update(accepted=586, rejected=0)
+        self.assertEqual(rank(r), rank(dict(r, search="fixed")))
+
+    def test_pruned_drafts_are_charged_when_testing_fixed_depth(self):
+        r = trial(dict(mtp_max=2, adaptive_mtp=True), fixed=dict(adaptive_mtp=False),
+                  gate=dict(mtp_cost=True))
+        widths = [dict(depth=1, batches=20, verified=20, accepted=5, elapsed_ms=100),
+                  dict(depth=2, batches=80, verified=152, accepted=110, elapsed_ms=560)]
+        bands = [dict(depth=1, accepted=75), dict(depth=2, accepted=40)]
+        r["runs"][0].update(turns=[dict(decode_ms=750, draft_cost=widths, draft_confidence=bands)],
+                             verification=dict(batches=100, proposed=172, accepted=115, confidence=bands))
+        choices = rank(r)
+        self.assertEqual(choices["fixed"]["verification"]["verified_rows"], 172)
+        self.assertLess(choices["fixed"]["estimated_gain"], 0)
+        bands[1]["accepted"] = 80
+        self.assertLess(rank(r)["gate"]["optimistic_gain"], choices["gate"]["optimistic_gain"])
+
     def test_first_read_merges_only_measured_repeat_traffic(self):
         def stream(width, cold):
             return dict(prefill_window=width, cpu_gate_slots=4, sgemm=True, codec_policy="phase",

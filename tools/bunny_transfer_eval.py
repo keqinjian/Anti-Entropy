@@ -19,9 +19,8 @@ def _devices(report):
 def _selection(report, probes):
     """Discard validation, previous choices, hints, history and any unmeasured plans."""
     rows = [r for r in report["runs"] if r["case"] == 0]
-    if (report.get("aborted") or report["baseline"]["profile"] != "v2" or len(rows) < 2
-            or rows[0]["profile"] != "v2"):
-        raise ValueError("need a completed screening contest against the native default")
+    if report.get("aborted") or len(rows) < 2 or rows[0]["profile"] != report["baseline"]["profile"]:
+        raise ValueError("need a completed screening contest starting from its baseline")
     scope = report["scope"]
     calibration = report.get("calibration", ())
     if not calibration:
@@ -40,11 +39,13 @@ def _score(report, goal):
 
 
 def _exportable(report, version):
-    context = transfer._context(report)
+    context = transfer._context(report, version)
     if not context or version == transfer.LEGACY and (context["draft"] != "native" or context["first"] != "primary"):
         return False
     plans = report["plans"]
-    return any(pair["matched"] and not pair.get("failures") and transfer._action(plans["v2"], plans[k])
+    base = plans[report["baseline"]["profile"]]
+    return any(pair["matched"] and not pair.get("failures") and not pair.get("inactive_mtp_cost")
+               and transfer._action(base, plans[k])
                for k, pair in report["decision"]["screening"].items())
 
 
@@ -105,13 +106,14 @@ def evaluate(target, sources, goal=None, *, separate_hosts=False):
                                matched=pair["matched"], regression=pair["regression"])
                     for name, pair in pairs.items()}
     return dict(goal=goal, rescored=goal != target["goal"], separate_hosts=separate_hosts, training_trials=len(training),
-                calibrated=bool(target["calibration"]), best=winner or "v2", observations=observations, **results)
+                calibrated=bool(target["calibration"]), best=winner or target["baseline"]["profile"],
+                observations=observations, **results)
 
 
 def contests(paths, probes):
     """An active-search directory also contains preflight and baseline-only decisions."""
     for r in transfer._reports(paths):
-        if not r.get("aborted") and r["baseline"]["profile"] == "v2" and r["decision"].get("screening"):
+        if not r.get("aborted") and r["decision"].get("screening") and transfer._context(r):
             yield _selection(r, probes)
 
 

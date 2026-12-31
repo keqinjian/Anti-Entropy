@@ -191,7 +191,8 @@ class Presets:
         if cpu := config["inference"].get("cpu_experts"):
             depth = config["inference"]["mtp"]
             if depth != "0":
-                notes.append(f"MTP 固定 {depth} 步。CPU 仅协助预填，使用 {config['cores'] - 1} 个工作线程，分流预算 {cpu}，不占动态专家槽。")
+                strategy = "自动调节，最多 2 步" if depth == "auto" else f"固定 {depth} 步"
+                notes.append(f"MTP {strategy}。CPU 仅协助预填，使用 {config['cores'] - 1} 个工作线程，分流预算 {cpu}，不占动态专家槽。")
             else:
                 notes.append(f"已选 CPU 协助，占用上限 {config['cores']} 核，解码每层最多 {cpu} 个专家。实际采用量见请求详情。")
         # An ordinal can change with CUDA_VISIBLE_DEVICES. Never silently assign

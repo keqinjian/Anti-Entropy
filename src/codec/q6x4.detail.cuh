@@ -1,24 +1,10 @@
 #pragma once
 #include "matvec.detail.cuh"
-#include "backends/qwen_ops.cuh"
+#include "route_groups.cuh"
 #include "backends/warp.cuh"
 #include <type_traits>
 
 namespace ae::cuda::detail {
-// Locate the containing bucket in two ballots. For long gate/up batches
-// bucket e starts at e + floor(offset[e]/width), reserving enough tiles
-// even for unaligned groups. Short batches use the original route offsets.
-template<bool split, int width = 8>
-__device__ __forceinline__ int bucket(const int* offsets, int key) {
-    const int lane = threadIdx.x;
-    int j = (lane + 1) * 8;
-    int boundary = split ? j + offsets[j] / width : offsets[j];
-    int e = 8 * __popc(__ballot_sync(0xffffffffu, boundary <= key));
-    j = e + lane + 1;
-    if (lane < 8) boundary = split ? j + offsets[j] / width : offsets[j];
-    return e + __popc(__ballot_sync(0xffffffffu, lane < 8 && boundary <= key));
-}
-
 namespace q6x4 {
 // Four adjacent output channels share a 32-bit word at each K position.
 // Group eight such quartets so the six bit planes remain sector aligned.
@@ -139,14 +125,16 @@ __device__ __forceinline__ float scale(ushort4 d, char4 s, int r) {
 
 template<int N>
 __device__ __forceinline__ void accumulate(float (&sum)[N][4], const Tile& w, int g, int p,
-                                           int lane, const float (&x)[N]) {
+                                           int lane, const float (&x)[N], const float* scales = nullptr) {
     const auto* bits = w.bits[g];
     const auto lo = reinterpret_cast<const unsigned*>(bits[2 * (p / 4) + p % 2])[lane];
     const auto hi = reinterpret_cast<const unsigned*>(bits[4 + p / 4])[lane];
     const auto four = codes(lo, hi, p);
     #pragma unroll
     for (int r = 0; r < 4; ++r) {
-        const float v = weight(four, r, scale(w.factors[g], w.scales[g][2 * p + lane / 16], r));
+        const float s = scales ? __shfl_sync(0xffffffffu, scales[r], p, 16)
+                               : scale(w.factors[g], w.scales[g][2 * p + lane / 16], r);
+        const float v = weight(four, r, s);
         #pragma unroll
         for (int i = 0; i < N; ++i) sum[i][r] = fmaf(v, x[i], sum[i][r]);
     }
@@ -186,12 +174,12 @@ __device__ __forceinline__ void dot(const Tile* a, const Tile* b, const float* x
     }
 }
 
-// A verification batch has few enough experts that one warp per gate/up
-// pair can leave the device underfilled. Run the two dots independently,
-// then exchange only the reduced up values. Keep the same 32-lane FP32 tree.
-template<int N>
-__device__ __forceinline__ void split_pair(const Tile& w, const float* x, float* y,
-                                           unsigned matches, float (*up)[8]) {
+// One warp per quartet. Gate and Up run independently, exchanging only
+// their reduced values. Down uses all four quartets in one 512-wide tile.
+template<int K, bool broadcast, int N>
+__device__ __forceinline__ void project_routes(const Tile& w, const float* x, float* y,
+                                                unsigned matches, float (*up)[8]) {
+    constexpr int divisor = K == 2048 ? 8 : 1;
     const int lane = threadIdx.x, warp = threadIdx.y;
     int order[N];
     #pragma unroll
@@ -201,15 +189,32 @@ __device__ __forceinline__ void split_pair(const Tile& w, const float* x, float*
     }
     float sum[N][4] = {};
     #pragma unroll 1
-    for (int k = 0; k < 8; ++k) {
+    for (int k = 0; k < K / 256; ++k) {
+        const int g = K == 2048 ? k : 2 * warp + k;
+        // Plane p uses the same scale for all 16 lanes in each half.
+        // Decode all eight planes together, then broadcast from lane p.
+        float scales[4];
+        if constexpr (broadcast) {
+            const auto s = w.scales[g][2 * (lane % 8) + lane / 16];
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) scales[r] = scale(w.factors[g], s, r);
+        }
         #pragma unroll
         for (int p = 0; p < 8; ++p) {
             float xv[N];
             #pragma unroll
             for (int i = 0; i < N; ++i)
-                xv[i] = x[(order[i] / 8) * 2048 + k * 256 + p * 32 + lane];
-            accumulate(sum, w, k, p, lane, xv);
+                xv[i] = x[(order[i] / divisor) * K + k * 256 + p * 32 + lane];
+            accumulate(sum, w, g, p, lane, xv, broadcast ? scales : nullptr);
         }
+    }
+    if constexpr (K == 512) {
+        #pragma unroll
+        for (int i = 0; i < N; ++i) {
+            const float value = transpose_sum(sum[i], lane);
+            if (lane < 4) y[order[i] * 2048 + 4 * warp + lane] = value;
+        }
+        return;
     }
     const int col = 4 * (warp % 2) + lane;
     float value[N];
@@ -228,22 +233,24 @@ __device__ __forceinline__ void split_pair(const Tile& w, const float* x, float*
     }
 }
 
-static __global__ __launch_bounds__(128, 4) void split_gate(
-    const Tile* gate, const Tile* up, const float* x, float* y, const Routes* top) {
+template<int K, bool broadcast>
+__global__ __launch_bounds__(128, 4) void short_routes(
+    const Tile* weights, const Tile* up, const float* x, float* y, const Routes* top) {
     const int lane = threadIdx.x, warp = threadIdx.y, first = blockIdx.y;
     const int id = lane < gridDim.y ? top[lane / 8].ids[lane % 8] : -1;
     const int expert = __shfl_sync(0xffffffffu, id, first);
     const unsigned matches = __ballot_sync(0xffffffffu, id == expert);
     if (__ffs(matches) - 1 != first) return;
 
-    // Top-8 IDs are distinct within each of the two or three input rows.
+    // Top-8 IDs are distinct within each input row.
     const int n = __popc(matches);
-    const auto& w = (warp < 2 ? gate : up)[128 * expert + 2 * blockIdx.x + warp % 2];
+    const auto* bank = K == 2048 && warp >= 2 ? up : weights;
+    const auto& w = bank[128 * expert + (K == 2048 ? 2 * blockIdx.x + warp % 2 : blockIdx.x)];
     __shared__ float exchange[3][8];
-    y += 8 * blockIdx.x;
-    if (n == 1) split_pair<1>(w, x, y, matches, exchange);
-    else if (n == 2) split_pair<2>(w, x, y, matches, exchange);
-    else split_pair<3>(w, x, y, matches, exchange);
+    y += (K == 2048 ? 8 : 16) * blockIdx.x;
+    if (n == 1) project_routes<K, broadcast, 1>(w, x, y, matches, exchange);
+    else if (n == 2) project_routes<K, broadcast, 2>(w, x, y, matches, exchange);
+    else project_routes<K, broadcast, 3>(w, x, y, matches, exchange);
 }
 
 template<int K>
@@ -410,7 +417,9 @@ __device__ __forceinline__ void pair(const Tile& w, const float* x, float* y, co
     const int dst = order[route < n ? route : 0];
     const auto* src = reinterpret_cast<const float4*>(x) + (dst / 8) * 512;
     auto queue = [&](int k) {
+#if __CUDA_ARCH__ != 700
         stage_codes(weights[k & 1], id, w, k);
+#endif
         stage<rows>(cache[k & 1][route], src + k * 64);
     };
     queue(0);
@@ -419,7 +428,13 @@ __device__ __forceinline__ void pair(const Tile& w, const float* x, float* y, co
     for (int k = 0; k < 8; ++k) {
         wait_tile();
         if (k < 7) queue(k + 1);
+#if __CUDA_ARCH__ == 700
+        // Volta copies synchronously. Only this half warp consumes the
+        // quartet, so read it directly and stage just the shared input.
+        result.add(w, k, cache[k & 1]);
+#else
         result.add(weights[k & 1], id, cache[k & 1]);
+#endif
     }
     // The last wait retired all readers of stage 0. Stage 1 holds K=7.
     auto* tmp = reinterpret_cast<float*>(cache[0]);

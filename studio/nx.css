@@ -353,6 +353,12 @@ details.fold > summary::-webkit-details-marker { display: none }
 .seg button:hover:enabled { background: var(--hover); color: var(--ink) }
 .seg button[aria-pressed="true"] { background: var(--ink); color: var(--panel) }
 .seg button:disabled { opacity: .45; cursor: not-allowed }
+#dl-variants button { flex: 1; padding: 10px 6px }
+#dl-variants small { font: 500 12px/1.4 var(--f-mono); opacity: .84; white-space: nowrap }
+@media (max-width: 540px) {
+    #dl-variants small { display: block; margin-top: 3px }
+    #dl-hardware .metrics > div { padding: 9px 10px }
+}
 .chips { display: flex; flex-wrap: wrap; gap: 6px }
 .chips button { border: 1px solid var(--line2); background: transparent; padding: 5px 10px; font: 600 12px/1.2 var(--f-body); color: var(--ink2) }
 .chips button:hover:enabled { border-color: var(--ink); color: var(--ink) }
@@ -407,6 +413,7 @@ dialog::backdrop { background: color-mix(in srgb, var(--rail) 55%, transparent);
 .nx-modal-head::after { content: ""; position: absolute; left: 0; right: 0; bottom: -4px; height: 3px; background: repeating-linear-gradient(-45deg, var(--accent) 0 4px, transparent 4px 8px); opacity: .8 }
 .nx-modal-head h2 { font: 700 17px/1.2 var(--f-disp); letter-spacing: .04em; flex: 1 }
 #nx-modal-body { padding: 18px 20px; max-height: 70vh; overflow-y: auto }
+#nx-modal-body:has(#dl-variants) { max-height: calc(92dvh - 68px) }
 #nx-modal-body p + p { margin-top: 10px }
 .nx-modal-actions:not(:empty) { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 20px 18px }
 .pal-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px,1fr)); gap: 10px }
@@ -689,6 +696,14 @@ dialog::backdrop { background: color-mix(in srgb, var(--rail) 55%, transparent);
 .tn-layout { display: grid; gap: 8px; padding: 14px 0; border-bottom: 1px solid var(--line) }
 .tn-layout .row { flex-wrap: wrap; gap: 8px }
 .tn-layout .bar i { background: var(--accent) }
+#tn-advanced { padding-block: 6px }
+#tn-advanced summary { font: 650 14px/1.45 var(--f-body); color: var(--ink); letter-spacing: .02em }
+#tn-advanced-status { margin-left: auto; font: 500 12px/1.45 var(--f-mono); color: var(--ink2); text-align: right }
+#tn-advanced-body { display: grid; gap: 16px; padding: 4px 0 14px }
+#tn-advanced-body > div { padding-top: 12px; border-top: 1px solid var(--line) }
+#tn-advanced-body .note { margin: 6px 0 10px }
+#tn-advanced-body .note:last-child { margin-bottom: 0 }
+.tn-command { margin-top: 12px }
 .tn-proto { display: grid; gap: 10px; font-size: 12.5px; color: var(--ink2); counter-reset: st }
 .tn-proto li { display: grid; grid-template-columns: 28px minmax(0,1fr); counter-increment: st }
 .tn-proto li::before { content: counter(st, decimal-leading-zero); font: 700 11px/1.6 var(--f-mono); color: var(--ink3) }
@@ -961,10 +976,14 @@ details.hw-details:not([open]) > summary { padding-bottom: 0 }
 .hw-metric span, .hw-metric small { color: var(--ink2); font-size: 11px; font-weight: 400 }
 .hw-metric b { display: block; font: 600 14px/1.4 var(--f-mono) }
 .hw-readout + .dp-offer-grid { margin-top: 14px }
+.dp-direct { margin: 14px 0; padding: 12px 14px; display: flex; align-items: center; flex-wrap: wrap; gap: 10px;
+    border-left: 3px solid var(--accent); background: var(--field) }
+.dp-direct div { display: grid; flex: 1 1 320px; gap: 4px; min-width: 0 }
+.dp-direct span { color: var(--ink2); font-size: 12px; line-height: 1.55 }
 .dp-offer-grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit,minmax(min(100%,218px),1fr)); overflow-wrap: anywhere }
 .dp-offer-grid:has(> :nth-child(4)) { grid-template-columns: repeat(auto-fit,minmax(min(100%,276px),1fr)) }
 .dp-offer-grid [data-kind] { display: flex; flex-direction: column }
-.dp-offer-grid [data-kind=measured] { border-top: 3px solid var(--accent) }
+.dp-offer-grid [data-preferred] { border-top: 3px solid var(--accent) }
 @media (max-width: 680px) {
     .hw-result { grid-template-columns: repeat(2,minmax(0,1fr)) }
     .hw-result > b { grid-column: 1 / -1 }
@@ -1025,6 +1044,8 @@ main[data-setup] #dp-form :is(button,input,summary) { scroll-margin-block: 90px 
 .ng-side { padding: clamp(18px, 1.8vw, 26px) }
 #nx-guide .ng-side h2, #nx-guide .ng-chat h2 { font-size: 23px }
 .ng-side ol { margin: 0; padding: 0; list-style: none }
+.ng-tier { display: grid; justify-items: start; gap: 6px; margin: 0 0 16px }
+.ng-tier small { font-size: 12px; color: var(--ink2); line-height: 1.6 }
 .ng-side li button { width: 100%; display: flex; align-items: center; gap: 12px; padding: 12px; text-align: left; background: transparent; border: 0; border-left: 2px solid var(--line2); font-size: 14px; font-weight: 600 }
 .ng-side button:disabled { cursor: default; color: var(--ink3) }
 .ng-side li button[aria-current], .ng-side li button:enabled:hover { background: color-mix(in srgb, var(--accent) 9%, transparent); color: var(--hi); border-color: var(--accent) }

@@ -1,12 +1,17 @@
 #include "core/resources.hpp"
+#include "backends/qwen_ops.cuh"
 #include "codec/dense.cuh"
 #include "codec/distinct_rows.hpp"
+#include "codec/expert_pull.hpp"
 #include "codec/residency.hpp"
 #include "codec/batch.cuh"
+#include "codec/gated.cuh"
 #include "execution/qwen_weights.hpp"
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <numeric>
 #include <vector>
 
 using namespace ae::cuda;
@@ -62,6 +67,11 @@ static_assert(tiled.at(0).routed==RoutedMath::fp32 && tiled.at(16).routed==Route
 static_assert(guarded.at(0).compressed_q8 && !guarded.at(16).compressed_q8);
 constexpr MatrixPolicy early{ae::MatmulMode::strict,89,1024,true};
 static_assert(early.retained_bytes(packed_type,2048,12288)==27u<<20);
+static_assert(MatrixPolicy{ae::MatmulMode::strict,86,1024,true}.retained_bytes(packed_type,2048,12288)==27u<<20);
+static_assert(MatrixPolicy{ae::MatmulMode::strict,120,1024,true}.prepare(packed_type,2048,8192)==Layout::q8_digits);
+static_assert(MatrixPolicy{ae::MatmulMode::strict,75,1024,true}.prepare(packed_type,2048,8192)==Layout::pair);
+static_assert(MatrixPolicy{ae::MatmulMode::strict,61,1024,true}.prepare(packed_type,2048,8192)==Layout::rows);
+static_assert(MatrixPolicy{ae::MatmulMode::strict,86}.prepare(packed_type,2048,8192)==Layout::columns);
 constexpr MatrixPolicy expanded{ae::MatmulMode::strict,89,1024,true,Q8Kernel::automatic};
 static_assert(early.select(packed_type,2048,12288,4096,true).q8==Q8Kernel::wide);
 static_assert(!early.select(packed_type,2048,12288,1057,true).retained);
@@ -82,7 +92,14 @@ static_assert(tail(2048,8192,1024).q8==Q8Kernel::wide);
 static_assert(tail(4096,2048,4095).q8==Q8Kernel::block32 && !tail(4096,2048,4095).retained);
 static_assert(tail(4096,2048,4096).layout==Layout::columns);
 static_assert(q8_scratch(4096,2048,4095,false,Q8Kernel::block32)==(59u<<20));
-static_assert(MatrixPolicy{ae::MatmulMode::strict,70,1024,true}.prepare(packed_type,2048,8192)==Layout::rows);
+constexpr MatrixPolicy volta{ae::MatmulMode::strict,70,1024,true};
+static_assert(volta.prepare(packed_type,2048,8192)==Layout::pair);
+static_assert(volta.retained_bytes(packed_type,2048,12288)==96u<<20);
+static_assert(!volta.select(packed_type,2048,12288,512,true).retained);
+static_assert(volta.select(packed_type,2048,12288,1071,true).retained);
+static_assert(volta.select(packed_type,2048,12288,4096,true).layout==Layout::pair);
+static_assert(MatrixPolicy{ae::MatmulMode::strict,70}.prepare(packed_type,2048,8192)==Layout::rows);
+static_assert(TensorTile::fit(packed_type,Layout::pair,2048,12288,4096,false,96u<<20,4096).channels==8192);
 static_assert(guarded.at(0).routed==RoutedMath::fp32 && guarded.at(1).routed==RoutedMath::i8x3);
 static_assert(guarded.at(16).routed==RoutedMath::i8x2 && guarded.at(16).half_min_rows==1024);
 
@@ -92,6 +109,12 @@ static_assert(ada.select(RoutedMath::i8x4,Encoding::Q6x4,1024)==RoutedMath::i8x4
 static_assert(ada.select(RoutedMath::i8x4,Encoding::Q6x4,4096)==RoutedMath::i8x4);
 static_assert(ada.select(RoutedMath::i8x4,Encoding::Q6x4,4097)==RoutedMath::fp32);
 static_assert(ada.select(RoutedMath::i8x4,Encoding::Q6_K,4096)==RoutedMath::fp32);
+static_assert(ada.select(RoutedMath::i8x3,Encoding::Q6_K,1024)==RoutedMath::i8x3);
+static_assert(ada.select(RoutedMath::i8x2,Encoding::Q6_K,4096)==RoutedMath::i8x2);
+static_assert(ada.select(RoutedMath::i8x2,Encoding::Q6_K,511)==RoutedMath::i8x3);
+static_assert(ada.select(RoutedMath::i8x2,Encoding::Q6_K,255)==RoutedMath::fp32);
+static_assert(ada.select(RoutedMath::fp32,Encoding::Q6_K,2048)==RoutedMath::fp32);
+static_assert(ExpertPolicy{70,false}.select(RoutedMath::i8x2,Encoding::Q6_K,2048)==RoutedMath::fp32);
 static_assert(ExpertPolicy{89,false}.select(RoutedMath::i8x4,Encoding::Q6x4,4096)==RoutedMath::fp32);
 static_assert(ada.select(RoutedMath::i8x3,Encoding::Q6x4,4096)==RoutedMath::i8x3);
 static_assert(ada.select(RoutedMath::i8x2,Encoding::Q6x4,4096)==RoutedMath::i8x2);
@@ -102,13 +125,366 @@ static_assert(resident_tail.select(guarded.at(16).routed,Encoding::Q6x4,255)==Ro
 static_assert(resident_tail.select(guarded.at(16).routed,Encoding::Q6x4,256)==RoutedMath::i8x3);
 static_assert(resident_tail.select(guarded.at(16).routed,Encoding::Q6x4,1024)==RoutedMath::i8x2);
 static_assert(ExpertPolicy{70,false}.select(RoutedMath::i8x2,Encoding::Q6x4,4096)==RoutedMath::fp32);
+constexpr ExpertPolicy volta_digits{70,false,false,1024};
+static_assert(volta_digits.select(RoutedMath::i8x2,Encoding::Q6x4,1024)==RoutedMath::i8x2);
+static_assert(volta_digits.select(RoutedMath::i8x3,Encoding::Q6_K,4096)==RoutedMath::i8x3);
+static_assert(volta_digits.select(RoutedMath::i8x2,Encoding::Q6_K,1023)==RoutedMath::fp32);
+static_assert(volta_digits.select(RoutedMath::fp32,Encoding::Q6x4,4096)==RoutedMath::fp32);
+constexpr ExpertPolicy volta_short{70,false,false,512};
+static_assert(volta_short.select(RoutedMath::i8x2,Encoding::Q6_K,511)==RoutedMath::fp32);
+static_assert(volta_short.select(RoutedMath::i8x2,Encoding::Q6_K,512)==RoutedMath::i8x2);
+static_assert(volta_short.select(RoutedMath::i8x3,Encoding::Q6x4,975)==RoutedMath::i8x3);
+static_assert(volta_short.select(RoutedMath::fp32,Encoding::Q6_K,512)==RoutedMath::fp32);
+
+// Compare sparse and tiled mixed experts against independent matvec calls.
+// Eight experts share the tokens, one slot belongs to a CPU worker.
+template<int N>
+void mixed_slots(Stream& stream) {
+    constexpr int routes=N*8, m=16, k=N==3 ? 512 : 2048, divisor=k==512 ? 1 : 8;
+    struct Map { int offsets[257],order[routes],slot[256],ids[routes]; } map{};
+    for (int e=0;e<=256;++e) map.offsets[e]=std::min(e,8)*N;
+    for (int e=0;e<8;++e) {
+        map.slot[e]=e==3 ? -1 : 7-e;
+        for (int i=0;i<N;++i) {
+            map.order[e*N+i]=i*8+e;
+            map.ids[i*8+e]=map.slot[e];
+        }
+    }
+    std::vector<float> x(routes*k/divisor), expanded(routes*k), ref(routes*m), got(routes*m);
+    for (size_t i=0;i<x.size();++i) x[i]=float(int(i*47%239)-119)/256.f;
+    for (int i=0;i<routes;++i) std::copy_n(x.data()+i/divisor*k,k,expanded.data()+i*k);
+    Buffer table(sizeof(map)), input(x.size()*4), full(expanded.size()*4), a(ref.size()*4), b(got.size()*4);
+    check(cudaMemcpyAsync(table.data(),&map,sizeof(map),cudaMemcpyHostToDevice,stream));
+    check(cudaMemcpyAsync(input.data(),x.data(),x.size()*4,cudaMemcpyHostToDevice,stream));
+    check(cudaMemcpyAsync(full.data(),expanded.data(),expanded.size()*4,cudaMemcpyHostToDevice,stream));
+    auto* p=table.data<Map>();
+    for (auto type:{Encoding::IQ3_XXS,Encoding::IQ3_S,Encoding::IQ4_XS,Encoding::Q4_K}) {
+        const int stride=m*int(row_bytes(type,k))+(N==3 ? 0 : 32);
+        const int padded=N==3 ? 0 : stride;
+        std::vector<uint16_t> weights(8*stride/2);
+        unsigned seed=71;
+        for (auto& v:weights) v=uint16_t(((seed=1664525*seed+1013904223)>>16)&0xbfff);
+        Buffer bank(weights.size()*2);
+        check(cudaMemcpyAsync(bank.data(),weights.data(),weights.size()*2,cudaMemcpyHostToDevice,stream));
+        matvec(type,bank.data(),full.data<float>(),a.data<float>(),k,m,stream,routes,p->ids,k,m,padded);
+        check(cudaMemsetAsync(b.data(),0,got.size()*4,stream));
+        grouped_iq(type,bank.data(),input.data<float>(),b.data<float>(),k,m,routes,p->offsets,
+                   p->order,p->slot,divisor,stream,padded);
+        check(cudaMemcpyAsync(ref.data(),a.data(),ref.size()*4,cudaMemcpyDeviceToHost,stream));
+        check(cudaMemcpyAsync(got.data(),b.data(),got.size()*4,cudaMemcpyDeviceToHost,stream));
+        stream.wait();
+        if (ref!=got) throw std::runtime_error("mixed expert projection differs from matvec");
+    }
+}
+
+// Every step contains singletons and routes shared by several tokens.
+// Compare both the packed rank map and the full 256-entry reverse map.
+void short_iq(Stream& stream) {
+    constexpr int experts=13, stride=144*4096;
+    struct Map { Routes top[4]; int slots[256], ids[32]; } map{};
+    for (int i=0;i<experts;++i) map.slots[i]=experts-1-i;
+    for (int i=0;i<32;++i) {
+        const int id=(i/8*2+i%8)%experts;
+        map.top[i/8].ids[i%8]=id;
+        map.ids[i]=map.slots[id];
+    }
+    std::vector<uint16_t> w(experts*stride);
+    unsigned seed=37;
+    for (auto& x:w) x=uint16_t(((seed=1664525*seed+1013904223)>>16)&0xabff);
+    std::vector<float> x(4*2048);
+    for (size_t i=0;i<x.size();++i) x[i]=float(int(i*19%73)-36)/128;
+    Buffer table(sizeof(map)), bank(w.size()*2), in(x.size()*4), expanded(32*2048*4);
+    Buffer raw(32*2048*4), up(32*512*4), result(32*2048*4);
+    check(cudaMemcpyAsync(table.data(),&map,sizeof(map),cudaMemcpyHostToDevice,stream));
+    check(cudaMemcpyAsync(bank.data(),w.data(),w.size()*2,cudaMemcpyHostToDevice,stream));
+    check(cudaMemcpyAsync(in.data(),x.data(),x.size()*4,cudaMemcpyHostToDevice,stream));
+    for (int r=0;r<32;++r)
+        check(cudaMemcpyAsync(expanded.data<float>()+r*2048,in.data<float>()+(r/8)*2048,2048*4,cudaMemcpyDeviceToDevice,stream));
+    auto* p=table.data<Map>();
+    for (auto type:{Encoding::IQ3_XXS,Encoding::IQ3_S,Encoding::IQ4_XS,Encoding::Q4_K}) {
+        const bool fused=type==Encoding::IQ3_S || type==Encoding::IQ3_XXS;
+        const int k=fused?2048:512, m=fused?512:2048;
+        const auto* other=fused?bank.data()+experts*stride:nullptr;
+        matvec(type,bank.data(),expanded.data<float>(),raw.data<float>(),k,m,stream,32,p->ids,k,m,stride);
+        if (fused) {
+            matvec(type,other,expanded.data<float>(),up.data<float>(),k,m,stream,32,p->ids,k,m,stride);
+            swiglu(raw.data<float>(),up.data<float>(),32*m,stream);
+        }
+        for (int n:{1,3,4}) {
+            direct_iq(type,bank.data(),other,fused?in.data<float>():expanded.data<float>(),result.data<float>(),
+                      n,p->top,n==1?p->ids:p->slots,stream,stride);
+            std::vector<float> a(n*8*m),b(a.size());
+            check(cudaMemcpyAsync(a.data(),raw.data(),a.size()*4,cudaMemcpyDeviceToHost,stream));
+            check(cudaMemcpyAsync(b.data(),result.data(),b.size()*4,cudaMemcpyDeviceToHost,stream));
+            stream.wait();
+            if (a!=b) throw std::runtime_error("direct IQ route differs from independent rows");
+            if (!fused && type!=Encoding::IQ3_S) continue;
+            direct_iq(type,bank.data(),other,fused?in.data<float>():expanded.data<float>(),result.data<float>(),
+                      n,p->top,n==1?p->ids:p->slots,stream,stride,true);
+            check(cudaMemcpyAsync(b.data(),result.data(),b.size()*4,cudaMemcpyDeviceToHost,stream));
+            stream.wait();
+            double diff=0,norm=0;
+            for (size_t j=0;j<a.size();++j) {
+                diff+=double(a[j]-b[j])*(a[j]-b[j]);
+                norm+=double(a[j])*a[j];
+            }
+            if (!(diff<norm*1.e-10)) throw std::runtime_error("IQ quartet row mismatch");
+        }
+    }
+}
+
+// Host rows are compact, device slots are padded. A second verification
+// of the same routes must find every row already present in the bank.
+void packed_pull(Stream& stream) {
+    using namespace ae::codec;
+    constexpr int pitch=160,experts=256,rows=3;
+    constexpr unsigned sizes[3]{96,112,144};
+    constexpr size_t table_bytes=PullMap::bytes(experts,experts);
+    Pinned rows_in(3*experts*pitch),table(table_bytes);
+    Buffer directory(table_bytes),bank(3*experts*pitch),ids(24*4),slots(experts*4);
+    std::fill_n(table.data(),table_bytes,std::byte{});
+    PullMap view(table.data(),experts),map(directory.data(),experts);
+    for (int i=0;i<experts;++i) view.keys[i]=view.entries[i].slot=-1;
+    PullBank src{bank.data(),experts,pitch,rows_in.data(),rows_in.data()+pitch*experts,
+                 rows_in.data()+pitch*experts*2,nullptr,0,0,nullptr,0};
+    for (int p=0;p<3;++p) {
+        src.packed[p]=sizes[p];
+        auto* base=rows_in.data<unsigned char>()+p*experts*pitch;
+        for (int e=0;e<experts;++e) std::fill_n(base+e*sizes[p],sizes[p],(e+17*p)&255);
+    }
+    int routes[24];
+    for (int j=0;j<24;++j) routes[j]=(j%8+j/8)*23;
+    check(cudaMemcpyAsync(ids.data(),routes,sizeof(routes),cudaMemcpyHostToDevice,stream));
+    check(cudaMemcpyAsync(directory.data(),table.data(),table_bytes,cudaMemcpyHostToDevice,stream));
+    for (int i=0;i<2;++i)
+        pull_experts(map,src,0,experts,ids.data<int>(),8,rows,slots.data<int>(),true,stream);
+    std::vector<unsigned char> cached(3*experts*pitch);
+    check(cudaMemcpyAsync(cached.data(),bank.data(),cached.size(),cudaMemcpyDeviceToHost,stream));
+    check(cudaMemcpyAsync(table.data(),directory.data(),table_bytes,cudaMemcpyDeviceToHost,stream));
+    stream.wait();
+    if (view.state->counters.packed_bytes!=10*(96+112+144))
+        throw std::runtime_error("duplicate or padded expert transfers");
+    for (int e:routes) for (int p=0;p<3;++p) {
+        const int slot=view.entries[e].slot;
+        if (slot<0 || slot>=experts) throw std::runtime_error("invalid IQ pull slot");
+        const auto* data=cached.data()+(p*experts+slot)*pitch;
+        if (!std::all_of(data,data+sizes[p],[=](auto b){return b==((e+17*p)&255);}))
+            throw std::runtime_error("invalid packed expert transfer");
+    }
+}
+
+// Deliberately use one padded bank for native projections of different
+// widths. Every expert gets a full MMA tile and a partial final tile.
+void iq_slots(Dense& dense,Stream& stream) {
+    constexpr int n=41,experts=8,routes=n*experts,pitch=144*4096;
+    struct Index { int offsets[257],order[routes],slots[256]; } m{};
+    for (int e=0;e<=256;++e) m.offsets[e]=std::min(e,experts)*n;
+    for (int e=0;e<experts;++e) {
+        m.slots[e]=experts-1-e;
+        for (int r=0;r<n;++r) m.order[e*n+r]=r*8+e;
+    }
+    Buffer table(sizeof(m)),bank(pitch*experts),input(routes*512*4);
+    Buffer ref(routes*2048*4),out(routes*2048*4);
+    check(cudaMemcpyAsync(table.data(),&m,sizeof(m),cudaMemcpyHostToDevice,stream));
+    auto* p=table.data<Index>();
+    std::vector<float> x(routes*512);
+    for (size_t i=0;i<x.size();++i) x[i]=float(int(i*47%239)-119)/256;
+    check(cudaMemcpyAsync(input.data(),x.data(),x.size()*4,cudaMemcpyHostToDevice,stream));
+    auto path=dense.experts(Encoding::IQ3_S,1024,RoutedMath::i8x2);
+    if (path.math!=RoutedMath::i8x3) throw std::runtime_error("missing IQ digit path");
+    for (auto type:{Encoding::IQ3_S,Encoding::IQ3_XXS,Encoding::IQ4_XS,Encoding::Q4_K}) {
+        std::vector<uint16_t> w(pitch*experts/2);
+        unsigned seed=211;
+        for (auto& v:w) v=uint16_t((seed=1664525*seed+1013904223)>>16);
+        const auto words=row_bytes(type,256)/2;
+        for (int j=0;j<experts;++j)
+            for (int b=0;b<4096;++b) {
+                auto* block=w.data()+j*pitch/2+b*words;
+                block[0]=uint16_t(0x0800+b%1024);
+                if (type==Encoding::Q4_K) block[1]=uint16_t(0x1000+b%1024);
+            }
+        check(cudaMemcpyAsync(bank.data(),w.data(),w.size()*2,cudaMemcpyHostToDevice,stream));
+        const bool down=type==Encoding::IQ4_XS || type==Encoding::Q4_K;
+        const int k=down?512:2048,rows=down?2048:512;
+        grouped_iq(type,bank.data(),input.data<float>(),ref.data<float>(),k,rows,routes,
+                   p->offsets,p->order,p->slots,down?1:8,stream,pitch);
+        path.iq_projection(type,down?2:0,bank.data(),input.data<float>(),out.data<float>(),n,
+                           p->offsets,p->order,p->slots,pitch,stream);
+        std::vector<float> a(rows*routes),b(a.size());
+        check(cudaMemcpyAsync(a.data(),ref.data(),a.size()*4,cudaMemcpyDeviceToHost,stream));
+        check(cudaMemcpyAsync(b.data(),out.data(),b.size()*4,cudaMemcpyDeviceToHost,stream));
+        stream.wait();
+        double norm=0,err=0;
+        for (size_t j=0;j<a.size();++j) {
+            const double diff=double(a[j])-b[j];
+            norm+=double(a[j])*a[j]; err+=diff*diff;
+        }
+        std::cout<<"IQ panel "<<int(type)<<" relative L2 "<<std::sqrt(err/norm)<<'\n';
+        if (!(err<norm*1.e-10)) throw std::runtime_error("IQ digit projection mismatch");
+    }
+}
+
+// Odd tile and nonzero offsets exercise both halves of every Q5_K nibble.
+void affine_input(Dense& prefix, Stream& stream) {
+    constexpr int k=2048,m=12288,n=259;
+    constexpr auto type=Encoding::Q5_K;
+    if (prefix.path(type,k,m,n).layout!=Layout::q8_digits) return;
+    constexpr auto bytes=MatrixPolicy{ae::MatmulMode::strict,89,1024,true}.retained_bytes(type,k,m);
+    static_assert(bytes==(30u<<20));
+    std::vector<uint16_t> w(row_bytes(type,k)*m/2);
+    unsigned seed=911;
+    for (auto& code:w) code=uint16_t((seed=1664525*seed+1013904223)>>16);
+    for (size_t i=0;i<w.size();i+=88) {
+        w[i]=uint16_t(0x0800+(i%1024));
+        w[i+1]=uint16_t(0x1000+(i%997));
+    }
+    std::vector<float> x(k*n),ref(m*n),out(m*n);
+    for (auto& v:x) v=float(int((seed=1664525*seed+1013904223)>>16)-32768)/32768.f;
+    Buffer a(w.size()*2),b(k*n*4),c(m*n*4),cache(bytes);
+    check(cudaMemcpyAsync(a.data(),w.data(),w.size()*2,cudaMemcpyHostToDevice,stream));
+    check(cudaMemcpyAsync(b.data(),x.data(),k*n*4,cudaMemcpyHostToDevice,stream));
+    matmul(type,a.data(),b.data<float>(),c.data<float>(),k,m,n,stream);
+    check(cudaMemcpyAsync(ref.data(),c.data(),m*n*4,cudaMemcpyDeviceToHost,stream));
+    for (bool keep:{false,true}) {
+        if (keep) prefix.retain(type,a.data(),cache.data(),k,m,stream);
+        check(cudaMemsetAsync(c.data(),0xff,m*n*4,stream));
+        if (!prefix.multiply(type,a.data(),b.data<float>(),c.data<float>(),k,m,n,m,keep?cache.data():nullptr))
+            throw std::runtime_error("missing Q5 projection");
+        check(cudaMemcpyAsync(out.data(),c.data(),m*n*4,cudaMemcpyDeviceToHost,stream));
+        stream.wait();
+        double norm=0,err=0;
+        for (size_t j=0;j<ref.size();++j) {
+            const double d=ref[j]-out[j];
+            norm+=double(ref[j])*ref[j];
+            err+=d*d;
+        }
+        std::cout<<"Q5 panel retained="<<keep<<" relative L2 "<<std::sqrt(err/norm)<<'\n';
+        if (!(err<norm*1.e-10)) throw std::runtime_error("affine Q5 projection mismatch");
+    }
+}
+
+// Compare the two physical layouts on identical codes and activations.
+// Reverse the cache slots, leave one expert to the CPU and split buckets
+// across CTA boundaries with a short tail.
+void native_slots(Dense& dense,Stream& stream) {
+    constexpr int n=129, routes=n*8, experts=15;
+    constexpr int bytes=ae::qwen::expert_bytes;
+    struct Map { Routes top[n]; int offsets[257],order[routes],slots[256]; } map{};
+    for (int i=0;i<routes;++i) {
+        int id=(i/8+i%8)%experts;
+        map.top[i/8].ids[i%8]=id;
+        ++map.offsets[id+1];
+    }
+    std::partial_sum(map.offsets,map.offsets+257,map.offsets);
+    int cursor[256]{};
+    for (int i=0;i<routes;++i) {
+        const int id=map.top[i/8].ids[i%8];
+        map.order[map.offsets[id]+cursor[id]++]=i;
+    }
+    for (int i=0;i<experts;++i) map.slots[i]=i==5 ? -1 : experts-1-i;
+    std::vector<uint16_t> codes(bytes*experts/2);
+    unsigned seed=73;
+    for (auto& word:codes) word=uint16_t((seed=1664525*seed+1013904223)>>16);
+    for (size_t j=104;j<codes.size();j+=105) codes[j]=0x0800+(codes[j]&1023);
+    std::vector<float> x(n*2048);
+    for (size_t i=0;i<x.size();++i) x[i]=float(int(i*47%239)-119)/256.f;
+    // Check both ends of expert zero independently of the layout comparison.
+    // A single nonzero K block gives (-32)*(-128)*127*2^-13 = 63.5.
+    // Its sigmoid rounds to one, so Gate and Up give exactly 63.5 squared.
+    auto* known=codes.data()+map.slots[0]*(bytes/2);
+    std::fill_n(known,96,0);
+    std::fill_n(known+96,8,0x8080);
+    known[104]=0x0800;
+    const std::array anchors{map.order[0],map.order[map.offsets[1]-1]};
+    for (int id:anchors) {
+        auto* row=x.data()+(id/8)*2048;
+        std::fill_n(row,256,127.f/256);
+        std::fill_n(row+256,2048-256,0.f);
+    }
+    Buffer raw(bytes*experts), packed(bytes*experts), table(sizeof(map)), input(x.size()*4);
+    Buffer a(routes*512*4),b(routes*512*4),y(routes*2048*4),z(routes*2048*4);
+    check(cudaMemcpyAsync(raw.data(),codes.data(),bytes*experts,cudaMemcpyHostToDevice,stream));
+    check(cudaMemcpyAsync(table.data(),&map,sizeof(map),cudaMemcpyHostToDevice,stream));
+    check(cudaMemcpyAsync(input.data(),x.data(),x.size()*4,cudaMemcpyHostToDevice,stream));
+    auto* p=table.data<Map>();
+    auto pack=[&](int k) {
+        for (int j=0;j<experts;++j)
+            check(cudaMemcpyAsync(packed.data()+j*bytes,raw.data()+(experts-1-j)*bytes,
+                                  bytes,cudaMemcpyDeviceToDevice,stream));
+        pack_q6_tiles(packed.data(),bytes*experts/(32*210),k,stream);
+    };
+    auto match=[&](const Buffer& ref,const Buffer& got,int width) {
+        std::vector<float> lhs(routes*width),rhs(routes*width);
+        check(cudaMemcpyAsync(lhs.data(),ref.data(),lhs.size()*4,cudaMemcpyDeviceToHost,stream));
+        check(cudaMemcpyAsync(rhs.data(),got.data(),rhs.size()*4,cudaMemcpyDeviceToHost,stream));
+        stream.wait();
+        if (width==512) for (int id:anchors)
+            if (rhs[id*width]!=63.5f*63.5f) throw std::runtime_error("Q6_K integer dot mismatch");
+        for (int j=0;j<routes;++j) {
+            const bool cpu=map.slots[map.top[j/8].ids[j%8]]<0;
+            for (int i=j*width;i<(j+1)*width;++i)
+                if (rhs[i]!=(cpu ? 0.f : lhs[i])) throw std::runtime_error("Q6_K slot MMA mismatch");
+        }
+    };
+    for (auto mode:{RoutedMath::i8x2,RoutedMath::i8x3}) {
+        const auto path=dense.experts(Encoding::Q6_K,1024,mode);
+        if (path.math!=mode) throw std::runtime_error("missing Q6_K slot MMA");
+        pack(2048);
+        check(cudaMemsetAsync(b.data(),0,routes*512*4,stream));
+        path.gate(packed.data(),packed.data(),input.data<float>(),a.data<float>(),nullptr,n,p->top,p->offsets,p->order,stream);
+        for (int j:{0,1}) path.slot_projection(j,raw.data(),input.data<float>(),b.data<float>(),
+                                                n,p->top,p->offsets,p->order,p->slots,stream);
+        match(a,b,512);
+        pack(512);
+        check(cudaMemsetAsync(z.data(),0,routes*2048*4,stream));
+        path.down(packed.data(),a.data<float>(),y.data<float>(),n,p->top,p->offsets,p->order,stream);
+        path.slot_projection(2,raw.data(),b.data<float>(),z.data<float>(),n,p->top,p->offsets,p->order,p->slots,stream);
+        match(y,z,2048);
+    }
+}
+
+// Each identity column selects one coefficient. Keep all weights exactly
+// representable in half, including the last partial CTA of a draft HC panel.
+void k_panels(Dense& dense,Stream& stream) {
+    constexpr int k=256,m=260;
+    std::vector<int> ids(m);
+    std::iota(ids.begin(),ids.end(),0);
+    std::vector<float> x(k*k), ref(m*k), y(m*k);
+    for (int i=0;i<k;++i) x[i*k+i]=1;
+    Buffer index(m*4), a(k*k*4), b(m*k*4), out(m*k*4);
+    check(cudaMemcpyAsync(index.data(),ids.data(),m*4,cudaMemcpyHostToDevice,stream));
+    check(cudaMemcpyAsync(a.data(),x.data(),k*k*4,cudaMemcpyHostToDevice,stream));
+    for (auto type:{Encoding::Q4_K,Encoding::Q5_K,Encoding::Q6_K}) {
+        const int words=int(row_bytes(type,k))/2;
+        std::vector<uint16_t> codes(m*words);
+        unsigned seed=61;
+        for (auto& v:codes) v=uint16_t((seed=1664525*seed+1013904223)>>16);
+        for (int r=0;r<m;++r) {
+            auto* p=codes.data()+r*words;
+            if (type==Encoding::Q6_K) {
+                p[words-1]=0x1c00;
+                for (int j=words-9;j<words-1;++j) p[j]&=0x3f3f;
+            } else p[0]=p[1]=0x1c00;
+        }
+        Buffer w(codes.size()*2);
+        check(cudaMemcpyAsync(w.data(),codes.data(),codes.size()*2,cudaMemcpyHostToDevice,stream));
+        decode_rows(type,w.data(),b.data<float>(),k,index.data<int>(),m,k,stream);
+        if (!dense.multiply(type,w.data(),a.data<float>(),out.data<float>(),k,m,k))
+            throw std::runtime_error("missing K projection");
+        check(cudaMemcpyAsync(ref.data(),b.data(),m*k*4,cudaMemcpyDeviceToHost,stream));
+        check(cudaMemcpyAsync(y.data(),out.data(),m*k*4,cudaMemcpyDeviceToHost,stream));
+        stream.wait();
+        for (int r=0;r<m;++r) for (int j=0;j<k;++j)
+            if (ref[r*k+j]!=y[j*m+r]) throw std::runtime_error("K panel differs from embedding decoder");
+    }
+}
 
 // Three exact binary coefficients give a cheap CPU oracle for every
 // output element, including the last panel and the padding of every row.
 void project(Dense& dense,Stream& stream,bool packed,bool cache,int wide_rows=0) {
     constexpr int k=2048;
     const int m=wide_rows?8192:packed?512:int(Dense::max_elements/k)+19;
-    const int pitch=m+32, n=wide_rows?wide_rows:packed?(cache?1157:1031):35;
+    const int pitch=wide_rows==4096?m:m+32, n=wide_rows?wide_rows:packed?(cache?1157:1031):35;
     const auto type=packed?Encoding::Q8x4:Encoding::BF16;
     auto coefficient=[](int r,int j) { return ((r*13+j*17+(r^j)*3)%11)<4 ? 2 : -1; };
     std::vector<uint16_t> bytes(m*row_bytes(type,k)/2);
@@ -152,8 +528,27 @@ void project(Dense& dense,Stream& stream,bool packed,bool cache,int wide_rows=0)
 int main() try {
     ae::require_cuda_host();
     Stream stream;
+    mixed_slots<3>(stream);
+    mixed_slots<129>(stream);
+    short_iq(stream);
+    packed_pull(stream);
     Dense dense(stream,true);
+    {
+        Dense routed(dense,guarded.at(20));
+        if (routed_tensor_supported() || routed.experts(Encoding::Q6_K,1024,RoutedMath::i8x2).math==RoutedMath::i8x2)
+            native_slots(routed,stream);
+        if (routed.experts(Encoding::Q6_K,1024,RoutedMath::i8x2).math==RoutedMath::i8x2)
+            iq_slots(routed,stream);
+    }
     Dense prefix(dense,guarded.at(0));
+    affine_input(prefix,stream);
+    if (routed_tensor_supported() && prefix.path(packed_type,2048,8192,1024).layout!=Layout::q8_digits)
+        throw std::runtime_error("Q8x4 known-answer test failed");
+    int device,major;
+    check(cudaGetDevice(&device));
+    check(cudaDeviceGetAttribute(&major,cudaDevAttrComputeCapabilityMajor,device));
+    if (major==7 && prefix.path(packed_type,2048,8192,1024).layout!=Layout::pair)
+        throw std::runtime_error("SM7x compensated Q8x4 test failed");
     project(prefix,stream,true,true,1024);
     project(prefix,stream,true,true,51); // 32,819 tokens after eight full panels
     auto profile=guarded.at(0);
@@ -162,11 +557,13 @@ int main() try {
     project(wide,stream,true,true,1057);
     Dense guarded_tail(stream,true,-1,{ae::MatmulMode::fast,RoutedMath::i8x2,1200});
     project(guarded_tail,stream,true,true);
+    project(guarded_tail,stream,true,false,4096); // joined FP16 projection or native 2048-row fallback
     project(dense,stream,true,false);
     project(dense,stream,true,true);
     project(dense,stream,false,true);
     for (auto mode:{ae::MatmulMode::fast,ae::MatmulMode::compensated}) {
         Dense tensor(stream,true,-1,{mode});
+        k_panels(tensor,stream);
         project(tensor,stream,true,false);
         project(tensor,stream,true,true);
         project(tensor,stream,false,true);

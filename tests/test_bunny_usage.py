@@ -14,6 +14,34 @@ def observation(n, tokens):
 
 
 class UsageTest(unittest.TestCase):
+    def test_removing_cpu_prefill_restores_whole_experts_on_the_link(self):
+        stage = dict(gpu=0, begin=0, end=40, slots=100, cold_bytes=10**9)
+        base = dict(expert_probe="q6", expert_full_bytes=4*10**9, expert_cache_bytes=3*10**9,
+                    resident_expert_layers=20, stages=[stage], cpu_gate_slots=4)
+        report = dict(plans=dict(base=base, gpu=dict(base, cpu_gate_slots=0)), baseline=dict(profile="base"),
+                      goal="complete", calibration=[dict(copy_gbps=5)])
+        old = dict(cold_long=observation(1, 1000))
+        new = dict(cold_long=dict(observation(2, 1000), expert_cpu_prefill=8, expert_cpu_wire_bytes=5*10**6,
+                                  expert_prefill_bytes=10**8, expert_h2d_bytes=10**8))
+        fresh = usage.delta(new, old)
+        # 8 x 10 MB of weights replace 5 MB of activation traffic at 5 GB/s.
+        self.assertAlmostEqual(usage.predict(report, fresh)["predictions"]["gpu"]["saved_ms"], -15)
+        combined = usage.combine(old, fresh)
+        self.assertAlmostEqual(usage.predict(report, combined)["predictions"]["gpu"]["saved_ms"], -7.5)
+
+    def test_identical_increments_with_different_cached_context(self):
+        stage = dict(gpu=0, begin=0, end=40, slots=100, cold_bytes=10**9)
+        base = dict(context_per_lane=10000, expert_probe="q6", expert_cache_bytes=10**9,
+                    expert_full_bytes=2*10**9, stages=[stage])
+        loan = dict(base, stages=[dict(stage, kv_loan_slots=50)])
+        report = dict(plans=dict(base=base, loan=loan), baseline=dict(profile="base"),
+                      goal="decode", calibration=[dict(copy_gbps=5)])
+        def saved(prefix, n):
+            turns = dict(observation(n, 100), cached_tokens=prefix*n, expert_h2d_bytes=n*10**9)
+            return usage.predict(report, {"follow_short": turns})["predictions"]["loan"]["saved_ms"]
+        self.assertAlmostEqual(saved(100, 1), saved(100, 8))
+        self.assertGreater(saved(100, 8), saved(9000, 8))
+
     def test_host_demand_survives_snapshot_and_decay(self):
         old = dict(cold_short=dict(observation(1, 256), expert_demand_bytes=[8, 2, 1, 0, 3]))
         new = dict(cold_short=dict(observation(2, 256), expert_demand_bytes=[9, 2, 1, 5, 3]))

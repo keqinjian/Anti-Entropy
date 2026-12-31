@@ -38,7 +38,7 @@ struct Observations {
         double prompt_ms=0, first_ms=0, decode_ms=0;
         uint64_t proposed=0, accepted=0, lookup_proposed=0, lookup_accepted=0;
         uint64_t verified_batches=0, verified_rows=0, expert_bytes=0, expert_prefill=0;
-        codec::ExpertDemand demand;
+        codec::HostTraffic host;
     };
     static constexpr std::array names{"cold_short", "cold_long", "follow_short", "follow_long"};
     std::array<Bucket, names.size()> buckets{};
@@ -76,7 +76,7 @@ struct Observations {
         b.verified_rows += r.verified_rows;
         b.expert_bytes += r.expert_bytes;
         b.expert_prefill += r.expert_prefill;
-        b.demand.accumulate(r.host_experts.demand);
+        b.host.accumulate(r.host_experts);
     }
 
     Json report() const {
@@ -93,7 +93,8 @@ struct Observations {
                 {"lookup_proposed", b.lookup_proposed}, {"lookup_accepted", b.lookup_accepted},
                 {"verified_batches", b.verified_batches}, {"verified_rows", b.verified_rows},
                 {"expert_h2d_bytes", b.expert_bytes}, {"expert_prefill_bytes", b.expert_prefill},
-                {"expert_demand_bytes", b.demand.bytes}};
+                {"expert_cpu_prefill", b.host.experts}, {"expert_cpu_wire_bytes", b.host.wire},
+                {"expert_demand_bytes", b.host.demand.bytes}};
         }
         return out;
     }

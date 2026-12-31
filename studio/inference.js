@@ -24,7 +24,7 @@ const inference = (() => {
         return !!v.model_id && !v.cpu_experts && !v.replica_lanes && (!v.prefill_helper || v.mtp !== 'engine' || v.lookup != null);
     }
     const depthNames = {engine:'跟随目标',auto:'自动深度',0:'关闭'};
-    const cpuSummary = (cores,budget,depth) => ['1','2'].includes(depth) ?
+    const cpuSummary = (cores,budget,depth) => ['1','2','auto'].includes(depth) ?
         `CPU 仅预填 · ${cores - 1} 个工作线程 · 分流预算 ${budget}` :
         `CPU 协助 · ${cores} 核 · 解码每层最多 ${budget} 个专家`;
     function summary(config) {

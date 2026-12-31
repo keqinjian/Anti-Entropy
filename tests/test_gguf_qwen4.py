@@ -75,27 +75,42 @@ class QwenDirectoryTest(unittest.TestCase):
         self.assertNotIn("PRIVATE", json.dumps(result))
 
     def test_complete_shards_and_one_byte_truncation(self):
+        self.check_shards("q6_k_xl", file_type=18, ple=8, row_bytes=136, total=52200480256)
+        self.check_shards("iq3_xxs", file_type=23, ple=20, row_bytes=72, total=28811116032)
+
+    def check_shards(self, variant, *, file_type, ple, row_bytes, total):
         first, second = self.model, self.model.with_name("PRIVATE2.gguf")
         split = {"split.count": 2, "split.tensors.count": 912}
         rows, size = [], 0
-        for name, (kind, *dims) in gguf.TENSORS.items():
+        for name, (kind, *dims) in gguf.LAYOUTS[variant].items():
             if name == "per_layer_token_embd.weight":
                 continue
             rows.append(tensor(name, kind, dims, size))
             block, stride = gguf.BLOCKS[kind]
             size += prod(dims) // block * stride
-        table = tensor("per_layer_token_embd.weight", 8, (128, 160003584))
-        self.assertEqual((len(rows), size + 136 * 160003584), (911, 52200480256))
-        head = directory(qwen_metadata() | split | {"split.no": 0}, rows)
+        table = tensor("per_layer_token_embd.weight", ple, (128, 160003584))
+        self.assertEqual((len(rows), size + row_bytes * 160003584), (911, total))
+        head = directory(qwen_metadata() | split | {"split.no": 0, "general.file_type": file_type}, rows)
         tail = directory(split | {"split.no": 1}, [table])
         first.write_bytes(head)
         second.write_bytes(tail.ljust(len(head), b"\0"))
         length = ((len(head) + 31) & -32) + size
         # Simulate the payload sizes while mapping only the small test fixtures.
         with patch.object(gguf, "HEADER_LIMIT", len(head)):
-            self.assertTrue(gguf.matches([(first, length), (second, 21760487616)]))
+            end = 192 + row_bytes * 160003584
+            self.assertEqual(gguf.identify([(first, length), (second, end)]), variant)
             with self.assertRaisesRegex(gguf.Incompatible, "截断"):
-                gguf.matches([(first, length), (second, 21760487615)])
+                gguf.matches([(first, length), (second, end-1)])
+
+    def test_iq3_mixed_types_are_layer_specific(self):
+        meta = qwen_metadata() | {"general.file_type": 23}
+        for name, kind, dims, reason in (
+                ("blk.8.ffn_gate_exps.weight", 18, (2048, 512, 256), "专家"),
+                ("blk.16.ffn_down_exps.weight", 23, (512, 2048, 256), "专家"),
+                ("blk.40.ffn_up_exps.weight", 8, (2048, 512, 256), "NextN"),
+                ("per_layer_token_embd.weight", 8, (128, 160003584), "PLE")):
+            with self.subTest(name=name):
+                self.blocked(directory(meta, [tensor(name, kind, dims)]), reason)
 
     def test_quantization_shape_duplicates_and_ranges(self):
         meta = qwen_metadata()

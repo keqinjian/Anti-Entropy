@@ -64,6 +64,15 @@ class CommunityAdviceTest(unittest.TestCase):
         result = advise([record, other], cfg, devices, rows)
         self.assertEqual((result["matched"], result["cuts"]), (2, [14, 28]))
 
+    def test_release_migration_preserves_but_never_pools_historical_times(self):
+        cfg, devices, rows, record = setup()
+        old = deepcopy(record)
+        old["engine"] = observation.LEGACY_ENGINE
+        old["benchmark"]["cases"][0]["total_ms"] += 300
+        self.assertIn(old["engine"], advise([old], cfg, devices, rows)["message"])
+        result = advise([old, record], cfg, devices, rows)
+        self.assertEqual((result["matched"], result["total_ms"]), (1, 3100))
+
     def test_single_and_pair_are_references_even_with_calibration(self):
         for layers in ((40,), (20, 20)):
             cfg, devices, rows, record = setup(layers)

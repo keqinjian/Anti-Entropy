@@ -19,8 +19,8 @@ def ids_hash(ids):
     return sha(",".join(map(str, ids)).encode("ascii"))
 
 
-def run_ae(a, env):
-    args = ["run", str(a.data / "weights"), "--gpu", "0", "--cores", str(a.cores),
+def run_ae(a, env, *, weights=None):
+    args = ["run", str(weights or a.data / "weights"), "--gpu", "0", "--cores", str(a.cores),
             "--context", str(a.context), "--window", str(a.window), "--sgemm",
             "--temperature", "0", "--effort", "off", "--seed", "1",
             "--prompt-file", str(a.prompt_file), "--max-tokens", str(a.max_tokens),

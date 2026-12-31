@@ -32,7 +32,7 @@ SOFTWARE.
 namespace ae::flash::grid {
 
 template<int Bits, int Width, int Levels, int N>
-consteval auto unpack(const int (&alphabet)[Levels], const int (&codes)[N]) {
+constexpr auto unpack(const int (&alphabet)[Levels], const int (&codes)[N]) {
     std::array<std::array<std::uint8_t, Width>, N> values{};
     for (int i=0; i<N; ++i)
         for (int j=0; j<Width; ++j)

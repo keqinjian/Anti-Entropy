@@ -8,18 +8,24 @@
 namespace ae::cuda {
 
 struct Routes;
-bool routed_tensor_supported();
+int routed_tensor_target();
+inline bool routed_tensor_supported() { return routed_tensor_target()>=80; }
 // Disjoint FP32 matrices, with four-element aligned rows.
 void copy_rows(const float* src,float* dst,const int* index,int width,int n,cudaStream_t);
 
-// Borrowed on the same stream as Dense. Interleaved Q6x4 can use
-// integer limbs. Native GGUF and cache slots support a separate FP16 tile.
+// Borrowed on the same stream as Dense. Both Q6 layouts can consume
+// integer limbs. Native GGUF and cache slots also support an FP16 tile.
 struct ExpertPath {
     void* scratch=nullptr;
     RoutedMath math=RoutedMath::fp32;
     int l2_bytes=0;
     void grouped_raw(const void* w,const float* x,float* y,int k,int m,int routes,
                      const int* offsets,const int* order,const int* slots,int divisor,cudaStream_t) const;
+    // Call Gate, Up, Down in order. Gate and Up use the same output.
+    void iq_projection(Encoding,int p,const void* w,const float* x,float* y,int n,
+                       const int* offsets,const int* order,const int* slots,int stride,cudaStream_t) const;
+    void slot_projection(int p,const void* w,const float* x,float* y,int n,const Routes*,
+                         const int* offsets,const int* order,const int* slots,cudaStream_t) const;
     void gate(const void* g,const void* u,const float* x,float* h,float* tmp,int n,
               const Routes*,const int* offsets,const int* order,cudaStream_t) const;
     // Deliver the delayed FFN update in channel slices when the working set fits.

@@ -45,6 +45,8 @@ const storagePolicy = (() => {
             // The baseline quote also drops only CPU assistance.
             if (!cpu) mtp = config.inference.mtp ?? '0';
             result.inference = {model_id:'qwen4-35b-a3b',mtp,lookup:0};
+            if (app.state.capabilities.qwen_stream_boost && inference.mixed(config) && !inference.flashBoost(config))
+                result.inference.matmul = config.inference.matmul;
             if (cpu) result.inference.cpu_experts = cpu;
         }
         return result;
@@ -58,7 +60,10 @@ const storagePolicy = (() => {
         const single = state.config.parallel === 1;
         const pair = state.config.parallel === 2 && available(state).includes('elastic');
         const assistKey = pair ? 'elastic' : 'mapped';
-        const currentDepth = cpu && single ? state.config.inference.mtp ?? '0' : '0';
+        const canAuto = single && id === 'qwen4-35b-a3b' && state.capabilities.qwen_stream_boost;
+        const stored = state.config.inference?.mtp;
+        const supported = canAuto ? ['auto','1','2'] : cpu && single ? ['1','2'] : [];
+        const currentDepth = supported.includes(stored) ? stored : '0';
         const assist = state.capabilities.cpu_gate_option ? html`<div id="cpu-assist" hidden>
             <label class="reference"><span id="cpu-budget">CPU 协助预算</span>
                 <select id="cpu-experts" autocomplete="off" aria-describedby="cpu-info" ${disabled(cores < 4)}>
@@ -67,7 +72,8 @@ const storagePolicy = (() => {
             </label>
             ${single ? html`<label class="reference">MTP 深度 · 单路可选
                 <select id="cpu-mtp" autocomplete="off" aria-describedby="cpu-info">
-                    <option value="0">关闭（默认）</option><option value="1">固定 1 步</option><option value="2">固定 2 步</option>
+                    <option value="0">关闭</option>${canAuto ? html`<option value="auto">自动 · 最多 2 步</option>` : ''}
+                    <option value="1">固定 1 步</option><option value="2">固定 2 步</option>
                 </select>
             </label>` : ''}
             <small id="cpu-info" aria-live="polite"></small>
@@ -96,10 +102,10 @@ const storagePolicy = (() => {
             if (cores < 4) return '需要至少 4 个物理核，请调整核数后重新预览。';
             if (pair) return '按 512 行预填，使用独立 KV。实际线程分工以预览为准。关闭 CPU 协助会恢复默认分配。';
             if (!count() && cpu) return currentDepth === '0' ? '关闭 CPU 协助，MTP 和原文查找保持关闭。' :
-                `仅关闭 CPU 协助。MTP 保持固定 ${currentDepth} 步，原文查找保持关闭。`;
+                `仅关闭 CPU 协助。MTP 保持${currentDepth === 'auto' ? '自动深度' : '固定 ' + currentDepth + ' 步'}，原文查找保持关闭。`;
             if (depth && depth.value !== '0')
                 return `CPU 仅协助预填，使用 ${cores - 1} 个工作线程。分流预算不占动态专家槽。GPU 负责解码和验证，原文查找关闭。`;
-            const draft = single ? 'MTP 默认关闭。另选固定深度后，CPU 只协助预填。' : '双路关闭 MTP。';
+            const draft = single ? '开启 MTP 后，CPU 只协助预填。' : '双路关闭 MTP。';
             return `${draft}启用协助后关闭原文查找，用 ${cores - 2} 个工作线程协助解码的门控和上投影。`;
         }
         function update() {
@@ -197,7 +203,7 @@ const storagePolicy = (() => {
                 预填窗口 ${plan.prefill_window} 行，独立 KV。MTP、原文查找和前缀缓存已关闭。</p>`;
         if (isFlash(plan.model_id)) return html`<p>CPU 协助 · 基础工作线程 ${workers} 个。预填按读取负载借用读线程，动态分配冷专家。解码每层每步最多协助 ${budget} 个专家。</p>`;
         if (plan.mtp_max) return html`<p>CPU 仅协助预填 · ${workers} 个工作线程，分流预算 ${budget}，不占动态专家槽。
-            MTP 固定 ${plan.mtp_max} 步，原文查找关闭。GPU 负责解码和验证。</p>`;
+            MTP ${plan.adaptive_mtp ? '自动，最多' : '固定'} ${plan.mtp_max} 步，原文查找关闭。GPU 负责解码和验证。</p>`;
         return html`<p>CPU 协助 · ${workers} 核计算，2 核协调和提交。MTP 和原文查找关闭。
             动态槽含 ${budget} 个临时槽，余下 ${number(plan.expert_cache_slots - budget)} 个可复用。实际采用量见请求详情。</p>`;
     }

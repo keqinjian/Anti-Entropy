@@ -315,7 +315,7 @@ nx.register('runtime', (() => {
             <summary>服务启动计划 · ${lanes} · 计划显存 ${fmt.gib(plan.vram_bytes)} GiB</summary>
             <dl class="kv">${facts.map(([k, v]) => html`<dt>${k}</dt><dd>${v}</dd>`)}
                 ${status ? html`<dt>${status.label}</dt><dd>${status.text}</dd>` : ''}
-                <dt>计算档</dt><dd>${!plan.matmul || plan.matmul === 'strict' ? '日用 · 严格' : plan.matmul === 'flash-iq' ? 'Flash Boost · 实验' : '高性能 · 实验'}</dd></dl>
+                <dt>计算档</dt><dd>${nxOpt.tier(plan.matmul)}</dd></dl>
             <div class="rt-place">${stages.map(({x, d, limit, order}) => html`<div>
                 <div class="row between small"><span>GPU ${x.gpu} · ${fmt.gpu(d)}${fmt.finite(x.begin) ? ` · L${x.begin}–${x.end - 1}` : ''}${fmt.finite(x.replica) ? ' · ' + 'ABC'[x.replica] : ''}</span>
                     <span class="mono">${fmt.gib(x.bytes)} / ${fmt.gib(limit)} GiB</span></div>
@@ -400,19 +400,22 @@ nx.register('runtime', (() => {
             loading:'正在装载模型。', unloading:'正在释放模型资源。',
             error:s.diagnostics.find(d => d.level === 'error')?.message || '暂时无法取得服务状态，请查看诊断。',
         };
-        const plan = svc.plan, tier = plan && [nxOpt.QWEN, nxOpt.FLASH].includes(plan.model_id) ? (nxOpt.mixed(svc.config || {}) ? '高性能 · 实验' : '日用 · 严格') : '';
+        const plan = svc.plan, tier = plan && [nxOpt.QWEN, nxOpt.FLASH].includes(plan.model_id) ?
+            nxOpt.tier(plan.matmul || svc.config?.inference?.matmul) : '';
         const pilot = plan?.prefill_helper?.following?.length ? nxOpt.pilot(2 + plan.prefill_helper.following.length) : '';
         const mood = st === 'loading' || st === 'unloading' ? 'load' : nxFacts.fan(s) || (st === 'error' ? 'err' : 'off');
         return html`<div class="svc-art">${nxHw.emblem(mood)}</div>
             <div class="state"><span class="tag ${st === 'ok' ? 'acc' : 'solid'}" data-tone="${L.serviceTone[st]}">${L.serviceEn[st] || st}</span>
                 <b>${L.service[st] || st}</b></div>
             <div class="meta"><h2 class="ellipsis">${svc.model || modelName(svc.plan?.model_id) || fmt.base(svc.config?.weights) || '—'}
-                ${tier ? html`<span class="tag" style="vertical-align:3px" ${attr('data-tone', tier.includes('实验') ? 'warn' : '')}>${tier}</span>` : ''}
+                ${tier ? html`<span class="tag" style="vertical-align:3px" data-tone="${tier.includes('实验') || plan.variant === 'iq3_xxs' ? 'warn' : ''}">${[nxOpt.weightLabel(plan), tier].filter(Boolean).join(' · ')}</span>` : ''}
                 ${pilot ? html`<span class="tag" data-tone="warn" style="vertical-align:3px">${pilot}</span>` : ''}</h2>
                 <div class="row" style="margin-top:6px">${svc.port ? html`<div class="endpoint" style="margin:0"><code>http://127.0.0.1:${svc.port}/v1</code>
                     <button data-copy="http://127.0.0.1:${svc.port}/v1" title="复制 API 地址" aria-label="复制 API 地址">${ic('copy')}</button></div>
                     <button class="b sm ghost" id="rt-api">${s.capabilities.api_key === 'external' ? '客户端接入' : '临时凭据 · 接入说明'}</button>` : ''}
-                    <span class="small muted">${info[st] || ''}</span></div></div>
+                    <span class="small muted">${info[st] || ''}</span>
+                    ${s.optimization?.armed ? html`<a href="#tuning" class="small warn">${s.optimization.mode === 'reload' ?
+                        '已预约 · 空闲 90 秒后重载实测' : '已预约 · 卸载后实测'} ${ic('arrow')}</a>` : ''}</div></div>
             <div class="controls">
                 ${fmt.finite(svc.load_trace?.serving_ms) ? html`<span class="lab" style="align-self:center;margin-right:6px">装载 ${fmt.sec(svc.load_trace.serving_ms)} s</span>` : ''}
                 ${st === 'ok' ? control('drain', '排空请求') : ''}

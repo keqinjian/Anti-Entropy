@@ -1,37 +1,46 @@
 """Qwen4 first-run candidates. Studio previews each with the native allocator."""
 from copy import deepcopy
-from math import isfinite
+from math import ceil, isfinite
 
 if __package__:
+    from . import bunny_placement
     from . import studio_runtime as native
 else:
+    import bunny_placement
     import studio_runtime as native
 
 
 TITLES = {"balanced": "均衡", "fast": "速度优先", "economy": "节省资源"}
-# GiB of GPU, total RAM and its pinned share. Start with preview_bench's
-# q4-mapped. The compact 22/14/12 recipes trade 1 GiB of VRAM for 1 GiB of
-# pinned RAM. Extend that trade to 10/8, capping at 40 x 630 MiB plus staging.
-MAPPED = ((7, 32, 26), (7, 26, 25), (8, 26, 24), (10, 24, 22),
-          (12, 22, 20), (14, 20, 18), (22, 12, 10))
-# Three 2048 x 512 Q6_K projections. Decimal MB / GB/s gives milliseconds.
-EXPERT_MB = 3 * 2048 * 512 * (210 / 256) / 1e6
+BOOST_HINT = "Boost 支持情况由引擎预览确认。"
+# Qwen4 Q6_K. Keep placement in bytes, then price decimal MB / GB/s in ms.
+EXPERT_BYTES = 3 * 2048 * 512 * 210 // 256
+EXPERT_MB = EXPERT_BYTES / 1e6
+LAYER_BYTES = EXPERT_BYTES * 256
+BANK_BYTES = LAYER_BYTES * 40
+GIB = 1 << 30
 
 
-def qwen4_readiness(host, devices):
+def qwen4_readiness(host, devices, variant="q6_k_xl"):
     """Pre-download guidance from inventory only. Native preview owns capacity."""
     cards = [d for d in devices if d.get("sm", 0) >= 70]
     if not cards:
         return dict(status="warning", message="未发现 SM 7.0 或更新的 NVIDIA 显卡。请先检查驱动和设备。")
     largest = max(d["vram_bytes"] for d in cards)
     free = host.get("available_bytes")
+    if variant == "iq3_xxs":
+        budget = (largest >> 20) + 64
+        if budget >= 24 * 1024:
+            return dict(status="ok", message="IQ3_XXS 推荐单卡 Boost，优先保留专家全驻留和 MTP。预览会核对实际可用显存。")
+        if budget >= 16 * 1024:
+            return dict(status="ok", message="IQ3_XXS 建议先用单卡 Boost。16 GiB 显卡通常要把部分专家放在主存，预览时可查看用量。")
+        return dict(status="warning", message="IQ3_XXS 在小显存单卡上采用实验性分层。建议先用节省资源档，核对专家缓存和主存余量。")
     if largest < 8 * 2**30 - 64 * 2**20:
         return dict(status="warning", message="最大单卡不足 8 GiB，低于本次 7 GiB 预算另留桌面余量的测试范围。请先确认多卡或主存方案。")
     if largest < 30 * 2**30:
         if free is None or free < 32 * 2**30:
-            return dict(status="warning", message="单卡可能需要分层加载。可用主存有限时请先用均衡档，把权重放在 SSD，避免大额锁页。")
-        return dict(status="ok", message="建议先用均衡档。单卡显存有限时可在预览后比较动态缓存和 GPU 直读专家。")
-    return dict(status="ok", message="可先试单卡严格档。实际可用显存、上下文和并发容量以部署预览为准。")
+            return dict(status="warning", message="单卡可能需要分层加载。主存有限时建议避免大额锁页，将权重放在 SSD 或改用较小的 IQ3_XXS。")
+        return dict(status="ok", message="建议先标定显卡，预览速度优先方案，比较动态缓存和 GPU 直读专家。也可试用较小的 IQ3_XXS。")
+    return dict(status="ok", message="建议先预览速度优先方案。引擎会核对实际可用显存、专家驻留和预填窗口。")
 
 
 def quick_cost():
@@ -39,7 +48,7 @@ def quick_cost():
     return dict(seconds=180, max_runs=6, goal="complete", candidate="auto", search="active", recheck=False)
 
 
-def _budget(host, devices, config):
+def _budget(host, devices, config, *, single=False):
     cards = {d["gpu"]: d for d in devices}
     grants = []
     reserve = native.integer(config["reserve_mib"], "显存预留", 0)
@@ -52,8 +61,15 @@ def _budget(host, devices, config):
         room = native.gpu_budget_mib(cards.pop(gpu), reserve)
         cap = min(room, native.integer(grant["vram_mib"], f"GPU {gpu} 显存上限"))
         if not cap:
+            if single:
+                continue
             raise native.Error("invalid_gpu", f"GPU {gpu} 预留 {reserve:,} MiB 后已无可用显存，请释放显存或重新选卡。")
         grants.append(dict(gpu=gpu, vram_mib=cap))
+    if single:
+        if not grants:
+            raise native.Error("invalid_gpu", "所选显卡预留桌面空间后已无可用显存，请释放显存或重新选卡。")
+        usable = {d["gpu"] for d in devices if d.get("sm", 0) >= 70}
+        grants = [max(grants, key=lambda g: (g["gpu"] in usable, g["vram_mib"]))]
 
     ram = config["ram_mib"]
     for key in ("ram_bytes", "available_bytes"):
@@ -110,106 +126,361 @@ def _stream_cost(sample, cores):
     return best < 8 * upload, slots, note
 
 
-def _draft(sample, vram, link):
-    """Price lost expert slots against ideal three-row verification savings."""
-    # M5bf measured 1289 vs 887 slots at 7 GiB. Use uniform 8-of-256
-    # routing as a first-run estimate until Bunny has actual misses.
-    extra = (1289 - 887) * EXPERT_MB * 8 / 256 / link
-    # A3B, approximating the active weights at Q6_K density. Verification
-    # can share one weight read but must still compute all three rows.
+def _draft_cost(sample, link, displaced):
+    """Price lost cache against ideal three-row verification savings, in ms."""
+    # Uniform 8-of-256 routing until Bunny observes actual misses. Verification
+    # shares dense weights, but routed weights only overlap on repeated experts.
+    extra = displaced / 1e6 * 8 / 256 / link
     read = 3000 * (210 / 256) / sample["device_gbps"]
     compute = 6 / sample["fp32_tflops"]
-    saved = max(read, compute) - max(read, 3 * compute) / 3
+    routed = BANK_BYTES * (8 / 256) / 1e6 / sample["device_gbps"]
+    verify = read - routed + routed * (1 - (1 - 8 / 256) ** 3) / (8 / 256)
+    saved = max(read, compute) - max(verify, 3 * compute) / 3
+    return extra, saved
+
+
+def _draft(sample, vram, link):
+    # Prior for an unplanned draft head. Replace with admitted bytes below.
+    extra, saved = _draft_cost(sample, link, GIB)
     return "2" if vram > 8 and extra < saved else "0"
 
 
-def _fast(base, sm, host, sample):
+def _mapped_budget(vram, plan, ram, pin):
+    """Pinned backing for whole layers, including one reusable 256-slot bank."""
+    if plan:
+        gap = plan["expert_full_bytes"] - plan["expert_cache_bytes"]
+        mirrors = min(BANK_BYTES, (ceil(gap / LAYER_BYTES) + 1) * LAYER_BYTES)
+        locked = (mirrors >> 20) + 16  # native loader staging stripe
+        total = locked + 256
+    else:
+        # Compact recipes exchange a GiB of GPU cache for a GiB of host backing.
+        locked = min(25, max(1, 32 - vram)) * 1024
+        total = min(26 * 1024, locked + 2048)
+    if ram < total or pin < locked:
+        return total, locked
+    # A full mirror allows every GPU slot to follow the routed experts. At
+    # 12 and 22 GiB that beat pinning just enough to force a fixed prefix.
+    return min(ram, 32 * 1024), min(pin, ram - 256, 26 * 1024)
+
+
+def _memory(mib):
+    return f"{mib // 1024} GiB" if mib % 1024 == 0 else f"{mib:,} MiB"
+
+
+def _fast(base, sm, host, sample, plan):
     # CUDA may report a nominal 8/16/24 GiB card a few MiB short. Only round
     # for recipe selection. The allocator always receives the actual grant.
     single = len(base["gpus"]) == 1
     vram = (base["gpus"][0]["vram_mib"] + 64) // 1024
     cores, ram, pin = base["cores"], base["ram_mib"], base["pinned_mib"]
-    if single and vram >= 44 and cores >= 4 and ram >= 24576 and pin >= 128 and base["context"] >= 4096:
-        # A resident balanced plan picks automatic MTP and lookup 7. Leaving
-        # both to the engine keeps the same wide window available to Bunny.
-        opts = dict(model_id=native.QWEN, mtp="engine", lookup=None, wide_cache=True)
-        return (dict(base, cores=4, ram_mib=24576, pinned_mib=128, inference=opts),
-                "单卡使用 4,096 行预填窗口，适合长输入。引擎按显存和权重选择草稿。")
-    if single and 7 <= vram <= 24 and sm >= 70:
-        choices = [(r, p) for g, r, p in MAPPED if g <= vram]
-        required = 4 if sample else 8
+    # Before native admission, budget roughly five GiB for backbone, draft
+    # and workspace. A known placement supersedes this prior at every size.
+    resident = bunny_placement.resident(plan) if plan else vram * GIB >= BANK_BYTES + 5 * GIB
+    if single and resident:
+        opts = {}
+        if base["context"] >= 4096:
+            opts = dict(model_id=native.QWEN, mtp="engine", lookup=None, wide_cache=True)
+        return (dict(base, cores=min(4, cores), pinned_mib=min(128, pin), inference=opts),
+                "优先保留全驻留和草稿能力，用剩余显存扩大预填窗口。", None)
+    # Small display cards can have less than 7 GiB free yet still fit the
+    # complete 256-slot sweep the native streamer needs.
+    streamable = vram >= 7
+    if plan and "expert_cache_slots" in plan:
+        streamable = plan["expert_cache_slots"] >= 256 and plan.get("prefill_window", 0) >= 32
+    if single and streamable and sm >= 70:
         # The fast recipe grants at most eight CPU workers. Measurements from
         # a larger pool would overestimate the host's share of the next tile.
-        direct, slots, cost = _stream_cost(sample, cores if cores <= 8 else 0) if sample else (True, 4, "")
-        for total, locked in choices:
-            if direct and cores >= required and ram >= total * 1024 and pin >= locked * 1024:
-                # Below 9 GiB the extra cache slots paid for more than
-                # the two-step draft. At 10 GiB the result reversed.
-                mtp = "0" if vram <= 8 else "2"
-                if sample:
-                    mtp = _draft(sample, vram, sample["mapped_gbps"])
-                draft = "优先给专家缓存留空间，关闭草稿" if mtp == "0" else "启用两步草稿"
-                opts = dict(model_id=native.QWEN, mtp=mtp, lookup=0)
-                if slots:
-                    opts.update(cpu_experts=slots)
-                assist = "CPU 协助预填，" if slots else ""
-                return (dict(base, cores=min(8, cores), ram_mib=total * 1024, pinned_mib=locked * 1024,
-                             codec_policy="mapped", inference=opts),
-                        f"{cost}GPU 直读专家，{assist}{draft}。{total} GiB RAM 已含 {locked} GiB 锁页额度。")
-        total, locked = choices[-1]
+        direct, slots, cost = (_stream_cost(sample, cores if cores <= 8 else 0) if sample
+                               else (True, 4 if cores >= 8 else 0, ""))
+        mtp = _draft(sample, vram, sample["mapped_gbps"]) if sample else ("0" if vram <= 8 else "2")
+        total, locked = _mapped_budget(vram, plan, ram, pin)
+        if direct and ram >= total and pin >= locked:
+            opts = dict(model_id=native.QWEN, mtp=mtp, lookup=0)
+            if slots:
+                opts.update(cpu_experts=slots)
+            assist = "CPU 协助预填。" if slots else ""
+            return (dict(base, cores=min(8, cores), ram_mib=total, pinned_mib=locked,
+                         codec_policy="mapped", inference=opts),
+                    f"{cost}GPU 直读专家。{assist}{_memory(total)} RAM 已含 {_memory(locked)} 锁页额度。", None)
         # Keep the same desktop headroom as native.defaults before suggesting large pins.
+        pin_offer = None
+        available = ((host.get("available_bytes") or 0) >> 20) - 6144
         if not direct:
             note = "本机分批上传更合适，可减少锁页内存占用。"
-        elif (host.get("available_bytes") or 0) < (total + 6) << 30:
-            note = f"直读预计需 {total} GiB RAM，当前主存余量有限，建议保留普通内存。"
-        elif host["physical_cores"] < required:
-            note = f"直读配方需要 {required} 个物理核，本机核数不足。"
+        elif available < total:
+            note = f"直读预计需 {_memory(total)} RAM，当前主存余量有限，建议保留普通内存。"
         else:
-            note = f"确认主存余量后，可试 {required} 核、{total} GiB RAM（含 {locked} GiB 锁页）的 GPU 直读方案。"
-        mtp = _draft(sample, vram, sample["copy_gbps"]) if sample and ram >= total * 1024 else "0"
+            # Only the explicit compare action may adopt these larger limits.
+            target, pinned = total, locked
+            if plan and available >= 26 * 1024:
+                target = min(32 * 1024, available)
+                pinned = min(26 * 1024, target - 1024)
+            pin_offer = dict(ram_mib=target, pinned_mib=pinned)
+            note = f"确认主存余量后，可试 {_memory(target)} RAM（含 {_memory(pinned)} 锁页）的 GPU 直读方案。"
+        mtp = _draft(sample, vram, sample["copy_gbps"]) if sample and ram >= total else "0"
         opts = dict(model_id=native.QWEN, mtp=mtp, lookup=0)
-        if sample:
-            note = ("启用两步草稿。" if mtp == "2" else "关闭草稿，给专家缓存留空间。") + note
         return (dict(base, cores=min(cores, 8), pinned_mib=min(pin, 128), codec_policy="elastic", inference=opts),
-                cost + "动态缓存专家，尽量让传输与预填同时进行。" + note)
-    return (dict(base, goal="decode", cores=min(cores, 8), pinned_mib=min(pin, 512)),
-            "优先连续生成，由引擎按显存选择草稿深度，使用普通主存缓存专家。")
+                cost + "动态缓存专家，尽量让传输与预填同时进行。" + note, pin_offer)
+    return (dict(base, cores=min(cores, 8), pinned_mib=min(pin, 512)),
+            "由引擎按各卡显存分配专家、预填窗口和草稿。", None)
 
 
-def recommend(host, devices, config, *, calibration=None):
+def recommend(host, devices, config, *, calibration=None, baseline=None, variant="q6_k_xl"):
     """Use only selected devices and authorized limits. No probing or model I/O."""
+    variant = (baseline or {}).get("variant", variant)
+    iq3 = variant == "iq3_xxs"
     try:
-        base = _budget(host, devices, config)
+        base = _budget(host, devices, config, single=iq3)
     except native.Error as exc:
-        return [dict(kind=k, title=t, reason=str(exc), config=None) for k, t in TITLES.items()]
+        return [dict(kind=k, title=t, reason=str(exc), config=None, variant=variant) for k, t in TITLES.items()]
 
     def offer(kind, cfg, reason):
         vram = sum(g["vram_mib"] for g in cfg["gpus"])
-        if vram < 31 * 1024 and cfg["ram_mib"] < 26 * 1024 and cfg["codec_policy"] != "mapped":
+        if not iq3 and not baseline and vram < 31 * 1024 and cfg["ram_mib"] < 26 * 1024 and cfg["codec_policy"] != "mapped":
             reason += "主存有限，可能需要反复从磁盘读取专家权重。"
-        return dict(kind=kind, title=TITLES[kind], reason=reason, config=deepcopy(cfg))
+        return dict(kind=kind, title=TITLES[kind], reason=reason, config=deepcopy(cfg), variant=variant)
 
     cores, pin = base["cores"], base["pinned_mib"]
     primary = base["gpus"][0]
     balanced = dict(base, cores=min(cores, 4), pinned_mib=min(pin, 128))
+    context = min(base["context"], max(4096, 2 * base["max_tokens"]))
+    economy = dict(base, cores=min(cores, 2), context=context, pinned_mib=min(pin, 64),
+                   ram_mib=min(base["ram_mib"], 26 * 1024), goal="decode",
+                   inference=dict(model_id=native.QWEN, mtp="0", lookup=0))
+    if iq3:
+        # Keep the full GPU grant even in economy. Q6 bank sizes and host
+        # direct-read costs are not valid for the mixed IQ3 expert layout.
+        label = f"IQ3_XXS · 单卡 GPU {primary['gpu']}。"
+        return [
+            offer("balanced", balanced, label + "严格精度，由引擎分配专家、窗口和草稿。"),
+            offer("fast", balanced, label + "优先保留专家驻留和 MTP。" + BOOST_HINT),
+            offer("economy", economy, label + f"保留显存预算，关闭草稿与原文查找，使用 {context:,} 个上下文位置。"),
+        ]
     sms = native.helper_sms(base, devices)
     samples = _measurements(calibration, base["gpus"], sms)
-    fast, reason = _fast(base, sms[0], host, samples[0] if samples else None)
+    known = baseline if baseline and baseline.get("expert_full_bytes") and "expert_cache_bytes" in baseline else None
+    fast, reason, pin_offer = _fast(base, sms[0], host, samples[0] if samples else None, known)
     if samples and len(samples) > 1:
         gpu, link = max(zip(base["gpus"], samples), key=lambda pair: pair[1]["copy_gbps"])
         local, memory = max(zip(base["gpus"], samples), key=lambda pair: pair[1]["device_gbps"])
         reason += (f"实测 GPU {gpu['gpu']} 主存上传最快（{link['copy_gbps']:.1f} GB/s），"
                    f"GPU {local['gpu']} 显存读取最快（{memory['device_gbps']:.0f} GB/s）。"
                    f"需要分层时可对照由 GPU {gpu['gpu']} 接收专家的方案。已保留所选卡序。")
-    context = min(base["context"], max(4096, 2 * base["max_tokens"]))
-    economy = dict(base, cores=min(cores, 2), context=context, pinned_mib=min(pin, 64),
-                   ram_mib=min(base["ram_mib"], 26 * 1024), goal="decode",
-                   inference=dict(model_id=native.QWEN, mtp="0", lookup=0))
     # Avoid pushing experts to disk just to lower the GPU grant.
     if (not calibration or len(sms) == 1) and primary["vram_mib"] >= 7 * 1024 and base["ram_mib"] >= 26 * 1024:
         economy["gpus"] = [dict(primary, vram_mib=min(primary["vram_mib"], 12 * 1024))]
+    speed = offer("fast", fast, reason + BOOST_HINT)
+    if pin_offer:
+        speed["pin_offer"] = pin_offer
     return [
         offer("balanced", balanced, "兼顾首字和连续生成，由引擎分配显存、预填窗口和草稿。"),
-        offer("fast", fast, reason + "Boost 会改变计算精度，需手动选择。"),
+        speed,
         offer("economy", economy, f"关闭草稿和原文查找，使用 {economy['cores']} 核、{context:,} 个上下文位置，长输入可能变慢。"),
     ]
+
+
+def preview_iq3(offer, balanced, mode, preview, *, pin_limit=0):
+    """Measure the native IQ3 allocation without borrowing Q6 cost priors."""
+    cfg = offer["config"]
+    base = balanced.plan if balanced else None
+    if mode:
+        options = dict(model_id=native.QWEN, matmul=mode, mtp="engine", lookup=None)
+        if base and not bunny_placement.resident(base) and base.get("mtp_max") == 0:
+            # The standard allocator optimizes coverage. Compare a draft-enabled
+            # plan so the speed profile can spend one bank on verification.
+            options.update(mtp="auto", lookup=7)
+        # Guarded already searches 4096 down to narrow windows in the native planner.
+        chosen = None
+        if mode == "staged" and cfg["context"] >= 4096 and base and bunny_placement.resident(base):
+            chosen = _optional(dict(cfg, inference=dict(options, wide_cache=True)), preview)
+        if not chosen or _regression(base, chosen.plan):
+            chosen = _optional(dict(cfg, inference=options), preview) if options["mtp"] == "auto" else None
+            if not chosen:
+                options.update(mtp="engine", lookup=None)
+                chosen = preview(dict(cfg, inference=options))
+            if _regression(base, chosen.plan):
+                chosen = balanced
+    else:
+        chosen = balanced or preview(cfg)
+    plan = chosen.plan
+    # Price only this GGUF's actual cold tail. An explicit pin grant can cover
+    # the input table and these experts, without borrowing the Q6 thresholds.
+    cold = plan.get("host_weights", 0)
+    if mode and pin_limit >= 512 and cold and plan.get("matmul") == mode and not bunny_placement.resident(plan):
+        budget = min(pin_limit, cfg["ram_mib"], ceil(cold / (1 << 20)) + 512)
+        if budget >= ceil(cold / (1 << 20)):
+            direct = _optional(dict(cfg, pinned_mib=budget, codec_policy="mapped",
+                                    inference=dict(options, mtp="auto", lookup=0)), preview)
+            if (direct and direct.plan.get("graph") and not _regression(plan, direct.plan)
+                    and direct.plan.get("expert_cache_bytes", 0) >= plan.get("expert_cache_bytes", 0)):
+                chosen, plan = direct, direct.plan
+    note = f"IQ3_XXS · 单卡 GPU {chosen.config['gpus'][0]['gpu']}。" + _summary(plan)
+    if plan.get("mapped_expert_bytes"):
+        note += f'GPU 直读 {plan["mapped_expert_bytes"] / GIB:.2f} GiB 压缩专家，关闭原文查找。'
+    elif not bunny_placement.resident(plan):
+        host = plan.get("host_weights", 0)
+        note += f"实验性分层，主存承载 {host / GIB:.2f} GiB 权重。" if host else "实验性分层。"
+    return dict(offer, config=chosen.config, reason=note), chosen
+
+
+def _decode_bytes(plan):
+    # expert_cache_bytes includes fixed layers and excludes transient CPU gates.
+    # Decode can borrow prefill workspace. KV loans shrink with history.
+    total = plan["expert_cache_bytes"] + plan.get("decode_extra_slots", 0) * EXPERT_BYTES
+    return min(plan["expert_full_bytes"], total)
+
+
+def _optional(config, preview):
+    try:
+        return preview(config)
+    except native.Error as exc:
+        if native.explain(exc).code not in ("budget_shortfall", "wide_cache_mismatch", "codec_inactive", "codec_unavailable",
+                                            "unsupported_matmul", "cpu_experts", "draft_mismatch"):
+            raise
+
+
+def _draft_choice(first, sample, preview, *, adaptive=False):
+    """Compare two native allocations, keeping precision, codec and grants fixed."""
+    cfg, plan = first.config, first.plan
+    if (not sample or cfg["codec_policy"] not in ("mapped", "elastic")
+            or not plan.get("expert_full_bytes") or "expert_cache_bytes" not in plan
+            or plan.get("ssd_backing_bytes")):
+        return first, ""
+    depth = cfg["inference"]["mtp"]
+    if depth not in ("0", "2", "auto") or bunny_placement.resident(plan):
+        return first, ""
+    other = dict(cfg["inference"], mtp="0" if depth != "0" else ("auto" if adaptive else "2"))
+    second = _optional(dict(cfg, inference=other), preview)
+    if not second:
+        return first, ""
+    on, off = (first, second) if depth != "0" else (second, first)
+    if second.plan.get("ssd_backing_bytes") or second.plan["prefill_window"] < plan["prefill_window"]:
+        return first, "另一种草稿配置需要读盘或缩小预填窗口。"
+    lost = max(0, _decode_bytes(off.plan) - _decode_bytes(on.plan))
+    link = sample["mapped_gbps" if cfg["codec_policy"] == "mapped" else "copy_gbps"]
+    extra, saved = _draft_cost(sample, link, lost)
+    # The 7–8 GiB runs suffered disproportionate misses after giving up a
+    # fifth of the cache. Apply that prior to actual capacity, not card size.
+    pressure = lost > 0 and lost * 5 >= _decode_bytes(off.plan)
+    note = (f"两步草稿挤占 {lost / 2**20:,.0f} MiB 解码缓存，"
+            f"估算每步多传 {extra:.2f} ms，最多节省 {saved:.2f} ms。")
+    # The uniform-traffic bound prices every additional row. The adaptive
+    # path drops low-confidence rows before they reach the host bus.
+    if adaptive and on.plan.get("adaptive_mtp") and lost * 10 <= _decode_bytes(off.plan):
+        return on, note + "缓存代价在一成内，按置信度动态缩短草稿。"
+    if pressure:
+        note += "缓存损失达到两成，优先保留热点专家。"
+    return (on if not pressure and extra < saved else off), note
+
+
+def _alternatives(cfg, reason, sparse_pin):
+    """Release optional allocations before giving up the selected arithmetic."""
+    # The Q8 input table is 515 MiB. Borrow only within the user's grant,
+    # leaving room for the load buffers. The plan must confirm the mapping.
+    if (cfg["codec_policy"] == "elastic" and native.matmul(cfg) in native.MIXED
+            and cfg["pinned_mib"] < 576 <= sparse_pin and cfg["ram_mib"] >= 576 + 256):
+        yield dict(cfg, pinned_mib=576), reason
+    yield cfg, reason
+    opts, policy = cfg["inference"], cfg["codec_policy"]
+    if policy == "mapped" and (opts.get("cpu_experts") or opts["mtp"] != "0"):
+        plain = {k: v for k, v in opts.items() if k != "cpu_experts"}
+        yield dict(cfg, inference=dict(plain, mtp="0")), "保留 GPU 直读，释放 CPU 协助槽与草稿预算。"
+    if opts.get("wide_cache"):
+        narrow = {k: v for k, v in opts.items() if k != "wide_cache"}
+        yield dict(cfg, inference=narrow), "改用常规窗口。"
+    if policy != "baseline" and native.matmul(cfg) in native.MIXED:
+        plain = dict(model_id=native.QWEN, mtp="engine", lookup=None, matmul=native.matmul(cfg))
+        yield dict(cfg, inference=plain, codec_policy="baseline"), "采用引擎自动分配。"
+
+
+def _regression(base, plan):
+    if not base:
+        return ""
+    if plan.get("ssd_backing_bytes", 0) > base.get("ssd_backing_bytes", 0):
+        return "增加了专家读盘"
+    if bunny_placement.resident(base):
+        if not bunny_placement.resident(plan):
+            return "挤出了常驻专家"
+        if plan.get("mtp_max", 0) < base.get("mtp_max", 0):
+            return "缩短了草稿"
+        if plan.get("lookup_max", 0) < base.get("lookup_max", 0):
+            return "缩短了原文查找"
+        if plan.get("prefill_window", 0) < base.get("prefill_window", 0):
+            return "缩小了预填窗口"
+    return ""
+
+
+def _summary(plan):
+    items = ["Boost 混合预填" if plan.get("matmul") in native.MIXED else "严格精度"]
+    if plan.get("prefill_window"):
+        items.append(f'{plan["prefill_window"]:,} 行预填')
+    if plan.get("expert_full_bytes") and "expert_cache_bytes" in plan:
+        fraction = plan["expert_cache_bytes"] / plan["expert_full_bytes"]
+        items.append("专家全驻留" if bunny_placement.resident(plan) else f"专家缓存覆盖 {fraction:.1%}")
+    if plan.get("expert_cache_slots"):
+        items.append(f'{plan["expert_cache_slots"]:,} 个缓存槽')
+    if plan.get("mapped_embedding_bytes"):
+        items.append(f'锁页直读 {plan["mapped_embedding_bytes"] / 2**20:,.0f} MiB 输入词表')
+    elif plan.get("embedding_staging_bytes") and not plan.get("file_embedding_bytes"):
+        items.append("按需搬运内存中的输入词表")
+    if "mtp_max" in plan:
+        items.append(f'自动 MTP · 上限 {plan["mtp_max"]}' if plan.get("adaptive_mtp") else
+                     f'MTP {plan["mtp_max"]}' if plan["mtp_max"] else "关闭草稿")
+    if plan.get("ssd_backing_bytes"):
+        items.append(f'{plan["ssd_backing_bytes"] / GIB:.2f} GiB 专家需读盘')
+    return "，".join(items) + "。"
+
+
+def preview_fast(offer, balanced, devices, calibration, mode, preview, *, sparse_pin=0):
+    """Only return a candidate whose actual native plan was inspected."""
+    cfg = offer["config"]
+    reason = offer["reason"].removesuffix(BOOST_HINT)
+    base = balanced.plan if balanced else None
+    sms = native.helper_sms(cfg, devices)
+    adaptive = bool(mode and tuple(sms) == (70,) and cfg["codec_policy"] == "mapped")
+    if mode:
+        opts = dict(model_id=native.QWEN, mtp="engine", lookup=None) | cfg["inference"] | {"matmul": mode}
+        if adaptive and opts.get("mtp") == "2":
+            opts["mtp"] = "auto"
+        cfg = dict(cfg, inference=opts)
+        if 70 in sms and len(sms) <= 2 and base and bunny_placement.resident(base):
+            cfg["codec_policy"] = "phase"
+            reason = "SM 70 常驻专家按 Q6x4 排列。" + reason
+    rejected = ""
+    for candidate, note in _alternatives(cfg, reason, sparse_pin if len(sms) == 1 else 0):
+        lifted = candidate["pinned_mib"] > cfg["pinned_mib"]
+        chosen = _optional(candidate, preview) if lifted or (base and base.get("expert_full_bytes")) else preview(candidate)
+        if lifted and (not chosen or not chosen.plan.get("mapped_embedding_bytes")
+                       or chosen.plan.get("matmul") not in native.MIXED
+                       or chosen.plan["peak_pinned_bytes"] > candidate["pinned_mib"] << 20):
+            continue
+        if not chosen:
+            rejected = "候选方案未通过资源预览，"
+            continue
+        issue = _regression(base, chosen.plan)
+        wide = candidate["inference"].get("wide_cache")
+        if issue:
+            rejected = ("宽窗" if wide else "候选方案") + issue + "，"
+            continue
+        reason = rejected + note
+        break
+    else:
+        chosen, reason = balanced, rejected + "保留均衡档。"
+    if len(sms) == 1:
+        if (mode and sparse_pin >= 576 and bunny_placement.resident(chosen.plan)
+                and not chosen.plan.get("mtp_max") and chosen.config["codec_policy"] == "baseline"):
+            # Give the draft head a chance to fit without evicting an expert.
+            opts = dict(model_id=native.QWEN, mtp="auto", lookup=7, matmul=mode)
+            trial = _optional(dict(chosen.config, pinned_mib=576, codec_policy="elastic",
+                                   inference=opts), preview)
+            if (trial and bunny_placement.resident_via_embedding(trial.plan)
+                    and trial.plan.get("adaptive_mtp") and trial.plan.get("mtp_max") == 2
+                    and trial.plan.get("prefill_window", 0) >= 1024 and not trial.plan.get("ssd_backing_bytes")
+                    and trial.plan.get("peak_pinned_bytes", 1 << 60) <= 576 << 20):
+                chosen = trial
+                reason = "输入词表改用锁页内存，保留全部专家和自动草稿。"
+        samples = _measurements(calibration, cfg["gpus"], sms)
+        chosen, note = _draft_choice(chosen, samples and samples[0], preview,
+                                     adaptive=adaptive and chosen.config["codec_policy"] == "mapped")
+        reason += note
+    return dict(offer, config=chosen.config, reason=_summary(chosen.plan) + reason), chosen

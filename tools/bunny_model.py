@@ -11,8 +11,10 @@ from statistics import harmonic_mean
 
 if __package__:
     from . import bunny_placement as placement
+    from . import bunny_recipe as recipe
 else:
     import bunny_placement as placement
+    import bunny_recipe as recipe
 
 
 MARGIN = .03  # The service review requires a 1.03x improvement on each holdout.
@@ -36,14 +38,84 @@ def split_cost(plan, devices, field):
     return sum(times), max(times)
 
 
-def draft_cost(plan, hit, depth):
-    # Expected verified rows per committed token, allowing partial reuse in
-    # a batch. Bound each extra proposal by the probability of reaching it.
+def draft_cost(plan, hit, depth, observations):
+    # Reach by depth under the same Beta(1,1) prior used for the first
+    # proposal. E[p²] != E[p]² on a fresh machine with no draft samples.
     k = plan.get("mtp_max", 0)
     if plan.get("adaptive_mtp"):
         k = min(k, depth)
-    reach = 1 + sum(hit ** i * min(1, k + 1 - i) for i in range(1, ceil(k) + 1))
+    reach = moment = 1.
+    for i in range(ceil(k)):
+        moment *= (hit * observations + i) / (observations + i) if observations else hit
+        reach += moment * min(1, k - i)
     return (1 + .25 * k) / reach
+
+
+def fixed_depth(base, plan, turns, work):
+    """Price a fixed verifier using the current dialogue's adaptive batches."""
+    depth = plan.get("mtp_max")
+    if (not base.get("adaptive_mtp") or plan.get("adaptive_mtp") or base.get("mtp_max") != 2
+            or depth not in (1, 2) or base.get("lookup_max") != plan.get("lookup_max")
+            or not work.get("confidence")):
+        return
+    rows = [c for t in turns for c in t.get("draft_cost", ()) if c["batches"]]
+    if {c["depth"] for c in rows} != {1, 2}:
+        return
+    def by_depth(key):
+        return [sum(c[key] for c in rows if c["depth"] == d) for d in (1, 2)]
+    n, v, hits, ms = map(by_depth, ("batches", "verified", "accepted", "elapsed_ms"))
+    # A low-confidence, trimmed guess was drafted but never sent to the
+    # verifier. Fit the cost of an additional *verified* row, not a guess.
+    extra = v[1]/n[1] - v[0]/n[0]
+    if extra <= 0 or not min(ms):
+        return
+    slope = (ms[1]/n[1] - ms[0]/n[0]) / extra
+    if slope <= 0 or slope * v[0] >= ms[0]:
+        return  # The two buckets cannot identify a positive fixed and marginal cost.
+    if depth == 1:
+        kept = sum(c["accepted"] for c in work["confidence"] if c["depth"] == 1)
+    else:
+        # Only paths stopped at depth one can gain a continuation. Estimate
+        # its yield from those weaker prefixes, not the already-extended set.
+        kept = sum(hits) + hits[0] * (hits[0]+1) / (v[0]+2)
+    batches = sum(n)
+    projected = sum(ms) + (depth*batches - sum(v)) * slope
+    projected *= (batches + sum(hits)) / (batches + kept)
+    return dict(depth=depth, batches=batches, verified_rows=sum(v), marginal_ms=slope,
+                measured_ms=sum(ms), saved_ms=sum(ms)-projected)
+
+
+def adaptive_probe(row, goal):
+    """Value learning a second draft's marginal cost on the local workload."""
+    work = row.get("verification", {})
+    if not work.get("rows") or work.get("confidence"):
+        return 0.
+    # Fixed depth offers no confidence bins or per-width timings. Probe one
+    # lost extension per round at most. This is work at stake, not saved time.
+    rows = min(work["batches"], work["rejected"])
+    fraction = sum(t.get("decode_ms", 0) for t in row.get("turns", ())) / row["stats"]["total_ms"]
+    share = {"ttft": 0., "prefill": 0., "decode": 1., "balanced": 1/3}.get(goal, min(1., fraction))
+    return share * rows / work["rows"]
+
+
+def veto_opportunity(turns):
+    """Price a cost gate only where the current policy wastes extensions."""
+    saved = 0.
+    for turn in turns:
+        widths = {c["depth"]: c for c in turn.get("draft_cost", ()) if c["batches"]}
+        if not widths or not turn.get("draft_confidence") or max(widths) > 2:
+            return
+        if set(widths) != {1, 2}:
+            continue
+        short, long = widths[1], widths[2]
+        # DraftCost::extend needs four shorter batches and at least six
+        # samples in a continuation band before it can skip any work.
+        if short["batches"] < 4 or long["batches"] <= 6:
+            continue
+        marginal = long["elapsed_ms"]/long["batches"] - short["elapsed_ms"]/short["batches"]
+        kept = sum(c["accepted"] for c in turn["draft_confidence"] if c["depth"] == 2)
+        saved += max(0., marginal) * (long["batches"] - kept)
+    return saved
 
 
 def window_only(base, plan):
@@ -307,7 +379,13 @@ def estimate(base, plan, row, devices, goal, tasks):
     slots = (after - before) / max(1, before, after)
     direct = int(bool(plan.get("mapped_expert_bytes"))) - int(bool(base.get("mapped_expert_bytes")))
     move = delta("max_expert_h2d_per_step")
+    if (base.get("resident_expert_layers") and not base.get("max_expert_h2d_per_step") and not move
+            and base.get("codec_policy") != plan.get("codec_policy")):
+        # A packed layout can change the resident kernel without changing a
+        # single transfer. Keep its exploration budget when widening a tile.
+        change("representation", 0, 0, .10)
     price = placement.estimate(base, plan, turns, devices, goal)
+    wire = placement.decode_transfer(base, plan, turns, devices) if not crossing else None
     if price and not crossing:
         change("placement", price["prefill"], 0, target=price["target"] if row.get("turns") else None)
     if crossing:
@@ -329,7 +407,8 @@ def estimate(base, plan, row, devices, goal, tasks):
             pp = crossing * max(abs(pp), .1)
             tg = crossing * max(abs(tg), .25)
         change("residency", pp, tg, .08)
-    elif slots or direct or move or bool(base.get("elastic_slots")) != bool(plan.get("elastic_slots")):
+    elif (slots or direct or move or (wire and wire["saved_ms"])
+          or bool(base.get("elastic_slots")) != bool(plan.get("elastic_slots"))):
         bandwidth_gain = 1 - 1 / (mapped * (1/copy + 2/local)) if copy and mapped and local else 0
         adjust = direct * clip(bandwidth_gain, .5) - move / max(
             base.get("max_expert_h2d_per_step", 0), plan.get("max_expert_h2d_per_step", 0), 1)
@@ -342,21 +421,39 @@ def estimate(base, plan, row, devices, goal, tasks):
         pp, tg = share(traffic, prompt), share(tail, decode)
         if price:
             pp = 0  # The measured placement already includes cache capacity.
-        change("transfer", pp * clip(slots + adjust, .25), tg * clip(slots + adjust, .5),
+        decode_gain = tg * clip(slots + adjust, .5)
+        if wire:
+            tg = wire["reference_dma_ms"] / decode
+            decode_gain = clip(wire["saved_ms"] / decode, .5)
+        change("transfer", pp * clip(slots + adjust, .25), decode_gain,
                (.25 if direct or move else .06) * (weights[0]*pp + weights[1]*tg))
 
-    if delta("mtp_max") or delta("adaptive_mtp") or delta("mtp_cost"):
+    verifier = None
+    if delta("mtp_max") or delta("adaptive_mtp"):
         work = row.get("verification") or activity
         issued = max(0, work.get("proposed", 0) - work.get("lookup_proposed", 0))
         hits = max(0, work.get("accepted", 0) - work.get("lookup_accepted", 0))
         hit = min(1, (hits + 1) / (issued + 2))
         batches = work.get("batches", work.get("verified_batches", 0))
         depth = issued/batches if batches and base.get("adaptive_mtp") else 1 + hit
-        # A change in the online verifier's policy is worth probing even
-        # when both declared depth limits are identical.
-        change("draft", 0, 1 - draft_cost(plan, hit, depth) / draft_cost(base, hit, depth), .10 * weights[1])
-        if delta("mtp_cost"):
-            change("verifier", 0, 0, .10 * weights[1])
+        verifier = fixed_depth(base, plan, turns, work) if decode else None
+        if verifier:
+            # Keep lookup and non-draft milliseconds outside the repriced loop.
+            saving, room = clip(verifier["saved_ms"] / decode, .5), .10
+        else:
+            # Older reports omit the verification ledger. Preserve their
+            # point prior rather than treating missing telemetry as zero work.
+            samples = issued + 2 if "proposed" in work and "accepted" in work else None
+            def saving_at(p):
+                return 1 - draft_cost(plan, p, depth, samples) / draft_cost(base, p, depth, samples)
+            sigma = sqrt(hit * (1-hit) / (issued+3)) if samples else 0.
+            saving = saving_at(hit)
+            room = max(.10, abs(speed(saving_at(hit+sigma)) - speed(saving_at(hit-sigma))) / 2)
+        change("draft", 0, saving, room * weights[1])
+    if delta("mtp_cost"):
+        potential = veto_opportunity(turns) if decode and plan.get("mtp_cost") and turns else None
+        room = min(.10, potential/decode) if potential is not None else .10
+        change("verifier", 0, 0, room * weights[1])
     if delta("lookup_max"):
         used = activity.get("lookup_accepted", 0) / max(1, stats.get("sampled_tokens", 0))
         room = .02 if base.get("lookup_max") and not used else .06
@@ -383,7 +480,11 @@ def estimate(base, plan, row, devices, goal, tasks):
             pp = clip(saved / prompt, .3)
             follow = clip(saved / turns[1]["prompt_ms"], .3)
             target = {"ttft": 0, "prefill": follow, "balanced": follow / 2}.get(goal, pp)
-        change("split", pp, split("device_gbps", False), .03 * weights[1] if waves else .15, target)
+        # A token waiting for a cold expert cannot also spend that time
+        # streaming local weights. Charge each exposed millisecond once.
+        local_share = 1 - wire["reference_dma_ms"] / decode if wire else 1
+        change("split", pp, local_share * split("device_gbps", False),
+               .03 * weights[1] if waves else .15, target)
 
     if not effects:
         change("exploration", 0, 0, .1)
@@ -397,7 +498,7 @@ def estimate(base, plan, row, devices, goal, tasks):
     if budget:
         budget["prior_saved_ms"] = {k: round(total * e[1], 3) for k, e in effects.items()}
     return dict(reason=reason, gain=gain, saved=saved, extra=extra, placement=price, flash_tiles=tiles,
-                allocation=budget,
+                allocation=budget, decode_transfer=wire, verification=verifier,
                 axes={k: e[2] for k, e in effects.items()})
 
 
@@ -524,6 +625,9 @@ def rank(report, *, hints=()):
         stop = bool(observed) and upper < max(MARGIN, best)
         bias = clip((hints or {}).get(key, {}).get("bias", 0), 1)
         value = upper - best + .5*MARGIN*bias
+        if (len(rows) == 1 and report.get("search") == "active" and not history.get("screening")
+                and plans[key].get("adaptive_mtp") and recipe.mapped_draft_pair(plans[base], plans[key])):
+            value += adaptive_probe(row, report["goal"])
         # Price exposure only in the experiment order. Never change a
         # measured score, a stop boundary or the validation contract.
         if budget := model.get("allocation"):
@@ -543,6 +647,10 @@ def rank(report, *, hints=()):
                             stop=stop, stop_reason=("dominated" if best >= MARGIN else "below_margin") if stop else None)
         if model.get("flash_tiles"):
             ranking[key].update(flash_tiles=model["flash_tiles"], ple_cache_bytes=plans[key].get("ple_cache_bytes", 0))
+        if model["decode_transfer"]:
+            ranking[key]["decode_transfer"] = model["decode_transfer"]
+        if model["verification"]:
+            ranking[key]["verification"] = model["verification"]
         old = previous.get(key)
         if old and work and work == old["work"] and 1 - MARGIN <= total / old["task_ms"] <= 1 + MARGIN:
             # No information is transferred to the other window sizes or to

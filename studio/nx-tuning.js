@@ -1,6 +1,6 @@
 'use strict';
 
-nx.register('tuning', (() => {
+const nxTuning = (() => {
     const names = {auto:'自动选择', default:'默认分配', v2:'原生均衡', wide:'宽预填窗口', 'wide-cache':'宽窗与投影缓存',
         compact:'紧凑窗口', 'no-draft':'关闭草稿', primary:'仅用主卡', 'primary-cache':'主卡与投影缓存',
         'prefill-helper':'副卡辅助预填', 'prefill-aligned':'同窗口辅助预填',
@@ -14,7 +14,8 @@ nx.register('tuning', (() => {
     const goalNames = {balanced:'综合表现', complete:'两轮总耗时', ttft:'首响应时间', prefill:'增量预填', decode:'解码速度'};
     const profile = n => n?.startsWith('v2:') ? n.slice(3).split(',').map(f => {
         const [k, v] = f.split('=');
-        return k === 'stream_owner' ? `冷专家走第 ${v} 张卡` : (axes[k] || k) + ' ' + (values[v] || v);
+        if (k === 'stream_owner') return `冷专家走第 ${v} 张卡`;
+        return (axes[k] || k) + ' ' + (k === 'codec' ? nxOpt.title(v) : values[v] || v);
     }).join(' · ') : names[n] || n || '—';
     const qualified = t => t?.decision.status === 'eligible' && !!t.decision.challenger && !t.aborted && !t.economy?.deferred;
     const canApply = (t, p) => qualified(t) && t.baseline.revision === p.revision && p.trial !== t.trial;
@@ -31,6 +32,72 @@ nx.register('tuning', (() => {
     const idle = s => ['unloaded','stopped'].includes(s.service.status);
     const multi = s => s.config.gpus.length > 2;
     const demo = () => window.nxDemo?.active;
+    const autoNames = {runtime:'随推理调整', idle:'卸载后实测', reload:'空闲时重载'};
+    function advanced(s) {
+        const o = s.optimization, panel = root.querySelector('#tn-advanced');
+        panel.hidden = !o || !(s.plan || o.armed || o.selected) || (nxOpt.isIQ3XXS(s) && !o.armed);
+        if (panel.hidden) return;
+        const clean = nxDeploy.clean(s), busy = nx.busy(), stopped = s.service.status === 'stopped';
+        const mode = o.armed ? o.mode : 'runtime';
+        const next = [o.armed ? '已预约 · ' + autoNames[mode] : o.adaptive ? '自适应 MTP' : '跟随当前方案',
+            o.selected && '已选本机算子'].filter(Boolean).join(' / ');
+        write('tn-advanced-status', next);
+        const automatic = o.auto || o.armed;
+        const table = o.kernels || o.selected;
+        const enabled = !busy && clean && stopped;
+        const task = s.task?.action === 'kernels' ? s.task : null;
+        const deep = task?.result?.deep;
+        const selection = o.choices ? `已选 ${fmt.num(o.choices)} 项，标定用时 ${fmt.dec(o.elapsed_ms / 1000, 1)} 秒。` : '已读取本机选择表。';
+        write('tn-advanced-body', html`
+            <div>
+                <div class="row between"><b>运行时调整</b><span class="lab">AUTO</span></div>
+                <p class="note">${o.adaptive ? '当前方案根据实际接受情况调整草稿深度。' : '按当前方案和资源上限运行。'}
+                    ${automatic ? '也可在本次 Studio 会话中预约一次实测，结果由你确认。' : '预览支持快速实测的方案后，可预约闲时调优。'}</p>
+                ${automatic ? html`<div class="seg" role="group" aria-label="自动调优方式">
+                    ${Object.entries(autoNames).map(([key,label]) => html`<button type="button" data-tn-auto="${key}"
+                        aria-pressed="${mode === key}" ${attr('disabled',busy || (key !== 'runtime' && (!clean || !o.auto || (key === 'reload' && !o.reload))))}>
+                        ${label}</button>`)}
+                </div>
+                <p class="note" role="status">${o.armed ? (mode === 'reload' ?
+                    '连续空闲 90 秒后暂停 API、卸载并实测，再按原配置重载。' :
+                    '由你卸载模型或停止服务后开始。') + '选择「随推理调整」可取消预约。' :
+                    o.reload ? '卸载后实测由你决定开始时间。空闲重载会暂时中断 API。' : '当前引擎支持手动卸载后实测。'}</p>` : ''}
+            </div>
+            ${table ? html`<div>
+                <div class="row between"><b>本机算子</b><span class="lab">KERNELS</span></div>
+                <p class="note">${o.selected ? selection + '启动服务时生效。' :
+                    '同一精度下比较不同算子，按这张显卡的实测结果选择。'}${!stopped ? '请先停止服务。' :
+                    o.compiled ? '深度标定会调用本机编译工具。' : o.compile_issue || '深度标定需准备本机编译工具。'}</p>
+                <div class="row">
+                    <button type="button" data-tn-kernel="quick" class="b sm" ${attr('disabled',!enabled || !o.kernels)}>快速标定</button>
+                    <button type="button" data-tn-kernel="deep" class="b sm" ${attr('disabled',!enabled || !o.kernels || !o.compiled)}>编译与深度标定</button>
+                    ${o.selected ? html`<button type="button" data-tn-kernel="clear" class="b sm ghost" ${attr('disabled',!enabled || !o.kernels)}>移除算子表</button>` : ''}
+                </div>
+                ${task?.status === 'running' ? html`<p class="note" role="status">${task.events?.at(-1)?.message || '正在测量本机算子…'}</p>` : ''}
+                ${deep?.reason ? html`<p class="note">${deep.reason}</p>` : ''}
+                ${deep?.powershell ? html`<div class="row tn-command"><span class="small muted">编译候选需手动同题验证</span>
+                    <button class="b sm" type="button" data-copy="${deep.powershell}">复制 PowerShell 命令</button></div>` : ''}
+            </div>` : ''}
+            ${o.message || !clean ? html`<p class="note">${!clean ? '请先预览新的部署设置。' : o.message}</p>` : ''}`);
+    }
+    function optimize(s, action, mode) {
+        const send = () => {
+            const now = nx.state;
+            if (!now || nx.busy() || setupKey(now) !== setupKey(s) || now.bunny.revision !== s.bunny.revision ||
+                now.service.incarnation !== s.service.incarnation || (!nxDeploy.clean(now) && mode !== 'runtime'))
+                return nx.notice('部署或服务已变化，请核对后再试。');
+            nx.act(action, {mode, config:now.config});
+        };
+        if (mode === 'runtime') return send();
+        const messages = {
+            idle:['预约卸载后实测','本次会话内，你下次卸载模型或停止服务后，按当前资源预算进行一次快速实测。候选由你手动应用。','预约一次'],
+            reload:['允许空闲时重载一次','服务连续空闲 90 秒后将自动卸载，进行快速实测，再按原配置恢复。期间 API 不可用，前缀缓存会清空。仅本次 Studio 会话有效，候选由你手动应用。','允许重载一次'],
+            quick:['快速标定本机算子','在所选显卡上对照同精度算子，最多 45 秒。生成的选择表会在下次启动服务时生效，可随时移除。','开始标定'],
+            deep:['编译与深度标定','将调用本机编译工具并使用所选显卡，最多 15 分钟。完成后可复制命令，对编译候选进行同题验证。','编译并标定'],
+            clear:['移除本机算子表','下次启动时恢复引擎内置的算子选择。已应用的调优策略保持不变。','移除']
+        };
+        nx.confirm(...messages[mode], send, mode === 'reload' || mode === 'clear' ? 'dan' : 'pri');
+    }
     function hardwarePanel(s) {
         const clean = nxDeploy.clean(s);
         const h = clean && nxDeploy.measured(s.hardware, s.config) && s.hardware;
@@ -92,6 +159,7 @@ nx.register('tuning', (() => {
         if (!caps.server) return '本机引擎需要启用 HTTP 服务。';
         if (!s.devices.length) return '未检测到显卡。请在部署页重新探测设备。';
         if (!nxDeploy.clean(s)) return '部署页有新的修改，预览预算后即可开始。';
+        if (nxOpt.isIQ3XXS(s,c)) return 'IQ3 实验档支持单卡部署。要进行自动调优，请选择 UD-Q6_K_XL。';
         if (multi(s)) return '三、四卡请选择 Qwen4 均衡推荐并预览。分层实测需要单路、严格计算、FP32 历史、至少 4K 上下文及 128 个输出位置。';
         if (!idle(s)) return '请先卸载模型或停止服务，再进行实测或切换策略。';
         if (!c.weights) return '请先在部署页选择模型、显卡和上限。';
@@ -116,7 +184,7 @@ nx.register('tuning', (() => {
         if (mode === 'apply') return '';
         if (c.max_tokens < 2) return '每轮回答至少需要 2 个 token，请调整输出上限。';
         if (mode === 'quick') {
-            if (!caps.quick || !caps.bunny_v2) return '快速实测需要 Bunny v2。';
+            if (!caps.quick || !caps.bunny_v2) return '当前引擎或部署方案不支持快速实测。';
             if (c.cores < 2) return '快速实测至少需要两个物理核。';
             if (!p.trial && (c.goal !== 'balanced' || (c.kv_format || 'f32') !== 'f32'))
                 return '首次快速实测需要均衡目标和 FP32 历史精度。保留现有设置可用完整试验。';
@@ -130,18 +198,43 @@ nx.register('tuning', (() => {
         cache:'复用本机标定', probe:'试验时实测' + (fmt.finite(t.probe_ms) ? ' · ' + fmt.num(t.probe_ms) + ' ms' : ''),
         fallback:'未使用标定数据'
     })[t.calibration_source];
-    function quickRun(s) {
-        if (nx.busy() || issue(s, 'quick')) return;
-        const {config, bunny, capabilities} = s;
+    function quickSetup(s) {
+        if (!s.capabilities.quick || nxOpt.isIQ3XXS(s)) return null;
+        if (!issue(s, 'quick')) return s.config;
+        const next = targetConfig(s, false);
+        if (s.plan?.model_id === nxOpt.QWEN && next?.parallel === 1 && next.cores >= 2 &&
+            next.max_tokens >= 2 && next.context >= s.capabilities.quick_min_context &&
+            (next.kv_format || 'f32') === 'f32' && next.goal === 'balanced') return next;
+        return null;
+    }
+    function firstQuick(s) {
+        return s.plan?.model_id === nxOpt.QWEN && !s.optimization?.armed && !s.bunny?.revision && !s.bunny?.trials?.length && !!quickSetup(s);
+    }
+    function quickRun(s, fromGuide = false) {
+        const next = quickSetup(s);
+        if (nx.busy() || !next) return;
+        const {config, bunny, capabilities} = s, switchBase = next !== config;
         const action = demo() ? '将使用模拟数据' : '将按当前预算在本机加载模型';
-        nx.confirm('快速实测', `${action}，比较首问和追问的总耗时。${quickLimit(capabilities.quick)}。可随时取消，达标后由你决定是否应用。`,
+        const base = switchBase ? '将先按相同的显卡、预算和精度预览均衡基线。调优页可恢复手动设置。' :
+            next.codec_policy && next.codec_policy !== 'baseline' ? `以当前的“${nxOpt.title(next.codec_policy)}”方案为基线。` : '';
+        const cost = next.pinned_mib >= 1024 ? '锁页上限 ' + fmt.mem(next.pinned_mib * 2**20) + '。' : '';
+        nx.confirm('快速实测', base + cost + `${action}，比较首问和追问的总耗时。${quickLimit(capabilities.quick)}。可随时取消，达标后由你决定是否应用。`,
             '开始实测', () => {
                 const now = nx.state;
                 if (!now || nx.busy()) return;
                 if (bunny.scope !== now.bunny.scope || bunny.revision !== now.bunny.revision ||
-                    nxDeploy.key(config) !== nxDeploy.key(now.config) || issue(now, 'quick'))
+                    setupKey(s) !== setupKey(now) || nxDeploy.key(next) !== nxDeploy.key(quickSetup(now)))
                     return nx.notice('部署或策略已变化，请核对后重新选择快速实测。');
-                nx.act('trial', {config, quick:true});
+                if (fromGuide) location.hash = 'tuning';
+                if (!switchBase) return nx.act('trial', {config, quick:true});
+                handoff = {original:config, key:setupKey(s,next)};
+                nxDeploy.preview(next, task => {
+                    if (task.status !== 'done') return;
+                    const latest = nx.state;
+                    if (setupKey(latest) !== handoff?.key || nx.busy() || issue(latest, 'quick'))
+                        return nx.notice('请核对新的部署基线，再选择实测。');
+                    nx.act('trial', {config:latest.config, quick:true});
+                });
             });
     }
     function profilesFor(s) {
@@ -249,22 +342,23 @@ nx.register('tuning', (() => {
         const goals = s.capabilities.trial_goals || Object.keys(goalNames);
         const profiles = profilesFor(s);
         const busy = nx.busy();
-        const quick = v2 && s.capabilities.quick, reason = quick && issue(s, 'quick');
+        const quick = s.capabilities.quick, reason = quick && !quickSetup(s) && issue(s, 'quick');
         const recent = s.task?.quick && p.trials.find(t => t.trial === s.task.result?.trial && sameGrant(t, s.config));
         const offer = targetConfig(s, false), restore = targetConfig(s, true);
         const manage = !idle(s) && !multi(s) && nxDeploy.clean(s);
         const intro = html`<div class="ph"><span class="pi">01</span><h2>实机对照试验</h2><span class="en">CALIBRATION RUN</span>
-                <div class="tools"><a class="b sm ghost" href="#deploy">调整部署 ${ic('arrow')}</a></div></div>
+                <div class="tools"><a class="b sm ghost" href="#deploy">${recent ? '继续部署' : '调整部署'} ${ic('arrow')}</a></div></div>
             ${restore ? html`<div class="ban">${ic('settings')}<div>按调优基线核算。原手动配置保留在本页。</div>
                 <button class="b sm" id="tn-restore" ${attr('disabled', nx.busy())}>恢复原部署</button></div>` : ''}
             ${quick ? html`<div class="row between">
-                <button class="b ${reason || ok ? '' : 'pri'}" id="tn-quick" type="button" ${attr('disabled', nx.busy() || reason)}>
-                    ${ic('play')} 快速实测 · ${quickLimit(quick)}</button>
-                ${recent && !reason ? html`<button class="b sm" id="tn-last">${outcome(recent, p)[0]} · 查看本次实测 ↓</button>` :
-                    html`<span class="small muted">${reason && reason !== problem ? reason : '自动选一个候选，比较两轮总耗时'}</span>`}
+                <button class="b ${reason || recent || p.trial ? '' : 'pri'}" id="tn-quick" type="button" ${attr('disabled', nx.busy() || reason)}>
+                    ${ic('play')} ${offer ? '按基线快速实测' : '快速实测'} · ${quickLimit(quick)}</button>
+                ${recent && !reason ? html`<button class="b sm pri" id="tn-last">${outcome(recent, p)[0]} · 查看本次实测 ↓</button>` :
+                    html`<span class="small muted">${reason && reason !== problem ? reason :
+                        offer ? '保留手动设置，按同精度自动布局对照' : '自动选一个候选，比较两轮总耗时'}</span>`}
             </div><div class="divider"></div>` : ''}
-            ${problem ? html`<div class="ban" data-tone="warn">${ic('alert')}<div>${problem}</div>
-                ${offer ? html`<button class="b sm pri" id="tn-handoff" ${attr('disabled', nx.busy())}>预览调优基线</button>` :
+            ${problem ? html`<div class="ban" data-tone="${offer ? 'muted' : 'warn'}">${ic(offer ? 'settings' : 'alert')}<div>${problem}</div>
+                ${offer ? html`<button class="b sm" id="tn-handoff" ${attr('disabled', nx.busy())}>预览调优基线</button>` :
                     manage ? html`<a class="b sm" href="#runtime">管理服务</a>` : html`<a class="b sm" href="#deploy">前往部署</a>`}</div>` : ''}`;
         if (problem) return intro;
         return html`${intro}
@@ -367,6 +461,10 @@ nx.register('tuning', (() => {
         root = node;
         root.innerHTML = esc(html`<div class="g">
             <div class="c8 stack"><section class="p flat" id="tn-hardware" hidden></section>
+                <details class="p flat fold" id="tn-advanced" hidden>
+                    <summary>进一步优化<span id="tn-advanced-status"></span></summary>
+                    <div id="tn-advanced-body"></div>
+                </details>
                 <section class="p" id="tn-live" hidden></section><section class="p" id="tn-setup"></section><section class="p" id="tn-records"></section></div>
             <div class="c4 stack sticky"><section class="p flat" id="tn-benchmark" hidden></section>
                 <section class="p dark" id="tn-policy"></section>
@@ -381,6 +479,8 @@ nx.register('tuning', (() => {
             const b = event.target.closest('button');
             if (!b || b.disabled) return;
             const s = nx.state;
+            if (b.dataset.tnAuto && b.getAttribute('aria-pressed') !== 'true') optimize(s, 'autonomy', b.dataset.tnAuto);
+            if (b.dataset.tnKernel) optimize(s, 'kernels', b.dataset.tnKernel);
             if (b.id === 'tn-calibrate' && nxDeploy.clean(s)) nxDeploy.calibrate();
             if (b.id === 'tn-layout') runLayouts(s);
             if (b.hasAttribute('data-layout-pick') && layoutResult?.key === setupKey(s)) {
@@ -442,6 +542,7 @@ nx.register('tuning', (() => {
         if (!root || !s) return;
         if (handoff && !nx.busy() && handoff.key !== setupKey(s)) handoff = null;
         const running = live(s), hardware = hardwarePanel(s);
+        advanced(s);
         root.querySelector('#tn-hardware').hidden = !hardware || !!running;
         write(root.querySelector('#tn-hardware'), hardware);
         nxObservatory.render(s);
@@ -454,7 +555,8 @@ nx.register('tuning', (() => {
         if (!history.hidden) write(history, records(s));
         write(root.querySelector('#tn-policy'), policyPanel(s));
     }
-    return {mount, render, commands:s => !s ? [] : [
+    return {mount, render, firstQuick, quickRun, commands:s => !s ? [] : [
         {label:'硬件标定与自动调优', hint:'BUNNY', keys:'trial tune calibrate', run:() => { location.hash = 'tuning'; }},
     ]};
-})());
+})();
+nx.register('tuning', nxTuning);

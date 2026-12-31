@@ -58,6 +58,30 @@ function Find-StudioTool($name) {
         Select-Object -First 1 -ExpandProperty Source
 }
 
+function Resolve-StudioNvcc($compiler, $targets) {
+    # CUDA 13 still runs older binaries but cannot emit Volta device code.
+    # Only inspect the host for a native build when this compiler lacks SM70.
+    if ($targets -ne 'native' -and $targets -notmatch '(^|;)70(-real|-virtual)?(;|$)') { return $compiler }
+    if (@(& $compiler --list-gpu-code) -contains 'sm_70') { return $compiler }
+    if ($targets -eq 'native') {
+        $smi = Find-StudioTool nvidia-smi.exe
+        if (-not $smi -or @(& $smi --query-gpu=compute_cap '--format=csv,noheader') -notcontains '7.0') {
+            return $compiler
+        }
+    }
+    if (-not $env:CUDACXX) {
+        foreach ($toolkit in @($env:CUDA_PATH_V12_8, $env:CUDA_PATH_V12_9)) {
+            if (-not $toolkit) { continue }
+            $other = "$toolkit\bin\nvcc.exe"
+            if ([IO.File]::Exists($other) -and @(& $other --list-gpu-code) -contains 'sm_70') {
+                Write-Host "为 Volta 选择支持 sm_70 的编译器  $other"
+                return $other
+            }
+        }
+    }
+    throw "当前 nvcc 无法编译 Volta。请用 CUDACXX 指定 CUDA 12.8 或 12.9 的 nvcc.exe，或使用 Windows 预编译包。"
+}
+
 function Initialize-StudioCompiler {
     if (-not (Find-StudioTool cl.exe)) {
         $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -144,7 +168,7 @@ try {
         if (-not $Weights -or -not (Test-Path -LiteralPath $Weights)) {
             throw '-QuickTune 需要用 -Weights 指定本机 GGUF 或分片目录。'
         }
-        if (-not $Recommend) { $Recommend = 'balanced' }
+        if (-not $Recommend) { $Recommend = 'fast' }
         $preview += '--quick-tune'
     }
     if ($Recommend) {
@@ -201,6 +225,10 @@ try {
             throw '需要含 nvcc 与 cuBLAS 的 CUDA Toolkit（已验证 12.8）。请设置 CUDA_PATH 或将 nvcc.exe 加入 PATH。'
         }
     }
+    if (-not $Exe) {
+        $nvcc = Resolve-StudioNvcc $nvcc $Architectures
+        Set-StudioEnvironment CUDA_PATH (Split-Path -Parent (Split-Path -Parent $nvcc))
+    }
     $bins = @(
         if ($nvcc) { Split-Path -Parent $nvcc }
         if ($env:CUDA_PATH) { "$env:CUDA_PATH\bin" }
@@ -226,13 +254,13 @@ try {
     if (-not $Exe) {
         $config = @(
             '-S', $root, '-B', $BuildDir, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release'
-            '-DAE_SERVER=ON', '-DAE_CUDA=ON', '-DAE_CUBLAS=ON'
+            '-DAE_SERVER=ON', '-DAE_CUDA=ON', '-DAE_CUBLAS=ON', '-DBUILD_TESTING=ON'
             "-DCMAKE_CUDA_COMPILER:FILEPATH=$nvcc", "-DCMAKE_CUDA_ARCHITECTURES=$Architectures"
             "-DAE_DEPS:PATH=$Deps", '-UAE_HTTP_INCLUDE', '-UAE_JSON_INCLUDE'
         )
         & cmake.exe @config
         if ($LASTEXITCODE) { throw "CMake 配置失败。请检查上方日志，必要时用 -BuildDir 指定全新目录。$BuildDir" }
-        & cmake.exe --build $BuildDir --parallel $Jobs --target ae ae_calibrate
+        & cmake.exe --build $BuildDir --parallel $Jobs --target ae ae_calibrate ae_opbench
         if ($LASTEXITCODE) { throw '构建失败。请检查上方编译错误，内存不足时可降低 -Jobs。' }
         $Exe = Join-Path $BuildDir 'ae.exe'
         $buildLock.Dispose()

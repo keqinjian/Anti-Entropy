@@ -61,6 +61,34 @@ class PreviewBench(unittest.TestCase):
                               ("--context", "65536"), ("--port", "8123"), ("--max-tokens", "4096")):
             self.assertEqual(cmd[cmd.index(option)+1], value)
 
+    def test_resource_grants_keep_device_order_and_drop_paths(self):
+        options = "-- --vram-mib 4096 --flash-draft private --gpu 3 --vram-mib 8192 --cores 4 --disk-mib 0".split()
+        self.assertEqual(bench.resource_grants(2, options), dict(
+            gpus=[dict(gpu=2, vram_mib=4096), dict(gpu=3, vram_mib=8192)], cores=4, disk_mib=0))
+        self.assertEqual(bench.resource_grants(0, []), dict(gpus=[dict(gpu=0)]))
+
+    def test_mapped_boost_changes_only_matrix_mode(self):
+        self.assertIn("--mtp auto", bench.RECIPES["q4-v100-16-mapped"][1])
+        self.assertIn("--mtp 2", bench.RECIPES["q4-v100-16"][1])
+        for cap in (7, 12, 24):
+            context, baseline = bench.RECIPES[f"q4-mapped-{cap}"]
+            self.assertEqual(bench.RECIPES[f"q4-boost-mapped-{cap}"],
+                             (context, baseline.replace("--matmul strict", "--matmul boost")))
+
+    def test_iq3_recipe_requires_matching_layout(self):
+        identity = dict(variant="iq3_xxs", quantization="UD-IQ3_XXS")
+        with patch.object(bench.doctor, "qwen4_receipt", return_value=identity):
+            for cap in (5, 11, 15, 22):
+                key = f"q4-iq3-boost-{cap}"
+                bench.check_recipe(key, "local")
+                context, options = bench.RECIPES[key]
+                self.assertEqual(context, 16384)
+                for pair in (f"--vram-mib {cap * 1024}", "--codec-policy baseline", "--mtp auto"):
+                    self.assertIn(pair, options)
+                self.assertNotIn("--window", options)
+            with self.assertRaisesRegex(ValueError, "IQ3_XXS"):
+                bench.check_recipe("q4-boost-44", "local")
+
     def test_throughput_weights_real_tokens_and_keeps_the_check_separate(self):
         def row(tokens, cached, output, ms):
             return dict(new_tokens=tokens, first_ms=ms, total_ms=ms*2, finish="stop",
@@ -93,6 +121,8 @@ class PreviewBench(unittest.TestCase):
                      startup_s=2, model="model", summary=dict(first_ms=[2], follow_ms=[1], generated=222,
                                                             total_s=3, truncated=["review1", "select"]))
         self.assertEqual(bench.score_row(speed, "dual", cards)["截断笔数"], 1)
+        speed.update(variant="iq3_xxs", quantization="UD-IQ3_XXS")
+        self.assertIn("UD-IQ3_XXS", bench.score_row(speed, "dual", cards)["模型"])
 
     def test_later_round_excludes_history_but_rejects_unseen_work(self):
         before = dict(completed=5, failed=0, cancelled=0, input_tokens=100, cached_tokens=60,

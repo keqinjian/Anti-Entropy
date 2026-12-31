@@ -1,10 +1,11 @@
 """Qwen4 first-run choices from offline ae_calibrate samples."""
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
 
 from tools import studio_runtime as native
-from tools.studio_recommend import recommend
+from tools.studio_recommend import BANK_BYTES, EXPERT_BYTES, preview_fast, recommend
 
 
 HOST = dict(physical_cores=8, available_bytes=48 << 30)
@@ -50,6 +51,27 @@ class MeasuredTest(unittest.TestCase):
         slow, fast = self.fast(SLOW), self.fast(FAST)
         self.assertEqual((slow["codec_policy"], fast["codec_policy"]), ("elastic", "elastic"))
         self.assertEqual((slow["inference"]["mtp"], fast["inference"]["mtp"]), ("0", "2"))
+
+    def test_draft_uses_usable_planned_slots_excluding_kv_loans(self):
+        self.config["pinned_mib"] = 128
+        off = dict(expert_full_bytes=BANK_BYTES, expert_cache_bytes=3000 * EXPERT_BYTES,
+                   prefill_window=1024, mtp_max=0, stages=[dict(end=40)])
+        offer = recommend(HOST, [CARD], self.config, calibration=[FAST], baseline=off)[1]
+        self.assertEqual(offer["config"]["codec_policy"], "elastic")
+        for extra, expected in ((0, 0), (150, 2)):
+            def preview(cfg):
+                depth = int(cfg["inference"]["mtp"])
+                plan = dict(off, matmul="guarded", mtp_max=depth)
+                if depth:
+                    plan.update(expert_cache_bytes=2400 * EXPERT_BYTES, decode_extra_slots=extra,
+                                stages=[dict(end=40, kv_loan_slots=640)])
+                return SimpleNamespace(config=cfg, plan=plan)
+
+            balanced = SimpleNamespace(plan=off, config=self.config)
+            row, result = preview_fast(offer, balanced, [CARD], [FAST], "guarded", preview)
+            self.assertEqual(result.plan["mtp_max"], expected)
+            self.assertIn("解码缓存", row["reason"])
+            self.assertEqual(native.matmul(result.config), "guarded")
 
     def test_bad_sample_cannot_change_unmeasured_recipe(self):
         original = recommend(HOST, [CARD], self.config)

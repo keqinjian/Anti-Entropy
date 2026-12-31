@@ -1,4 +1,7 @@
 #include "planner/inspect.hpp"
+#include "codec/ple.hpp"
+#include "flash/quant.hpp"
+#include "model/qwen_text.hpp"
 
 #include <array>
 #include <chrono>
@@ -76,6 +79,52 @@ static void gguf_files(const fs::path& dir) {
     for (const auto& p : {a, b, other, dir}) fs::remove(p);
 }
 
+static void iq4_rows(const fs::path& path) {
+    // One row per head. The first straddles a page and the other fifteen
+    // exercise both nibble lanes with distinct scales and row offsets.
+    constexpr size_t offset=4064, rows=16384, bytes=rows*72;
+    ae::Model model;
+    auto& file=model.parts.emplace_back();
+    file.path=path;
+    file.tensors.push_back({"per_layer_token_embd.weight", {128,rows}, "IQ4_NL", offset,bytes});
+    file.meta={{"general.architecture","qwen4exp"},{"qwen4exp.ple.eos_token_id","0"}};
+    file.arrays={{"qwen4exp.ple.layer_multipliers",{0,3,3,0}},
+                 {"qwen4exp.ple.head_offsets",{3,16,16,0}},
+                 {"qwen4exp.ple.head_vocab_sizes",{19,16,16,0}}};
+    ae::Expanded expected;
+    {
+        std::ofstream out(path,std::ios::binary);
+        out << std::string(3,'\0');
+        for (int i=0;i<16;++i) out.put(char(i));
+        out << std::string(16,'\1');
+        out.seekp(offset);
+        for (int b=0;b<64;++b) {
+            std::array<unsigned char,18> block{static_cast<unsigned char>(b),0x3c};
+            for (int i=0;i<16;++i) block[i+2]=static_cast<unsigned char>((i+b)*17+0x50);
+            out.write(reinterpret_cast<const char*>(block.data()),block.size());
+            ae::flash::quant::iq4_nl(block.data(),expected.data()+32*b);
+        }
+    }
+    fs::resize_file(path,offset+bytes);
+    ae::qwen::PleIndex index(file);
+    std::array<int,64> tokens{};
+    for (size_t mapping:std::array<size_t,3>{0,bytes,512*1024}) {
+        ae::PleTable table(model,16,mapping);
+        std::vector<ae::Tile> tiles(tokens.size());
+        table.gather(index,tokens,tiles);
+        auto hits=table.stats.hits;
+        check(hits==16*(tokens.size()-1) && table.stats.page_spans==17);
+        ae::Tile cached;
+        table.read(index.ple_rows(tokens),cached);
+        check(table.stats.hits==hits+16);
+        for (const auto& tile:tiles) check(tile==cached);
+        ae::Expanded actual;
+        ae::expand(cached,actual);
+        check(actual==expected);
+    }
+    fs::remove(path);
+}
+
 static void fixtures() {
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
     const auto path = fs::temp_directory_path() / ("ae-header-" + std::to_string(stamp));
@@ -123,6 +172,7 @@ static void fixtures() {
     rejects([&]{ ae::validate_index(index, std::span(&single, 1)); });
     for (const auto& p : {index, a, b, path / "other.safetensors", path}) fs::remove(p);
     gguf_files(path);
+    iq4_rows(path);
 
     std::array<ae::Container, 2> split;
     for (size_t i = 0; i < split.size(); ++i) {
@@ -152,7 +202,8 @@ try {
         const auto& gguf = model.parts;
         check(model.scope == "gguf_model" && gguf.front().meta.at("split.no") == "0");
         auto table = gguf[1].at("per_layer_token_embd.weight");
-        check(table.type == "Q8_0" && table.offset == 192 && table.bytes == 21'760'487'424);
+        check(table.offset==192 && ((table.type=="Q8_0" && table.bytes==21'760'487'424) ||
+                                   (table.type=="IQ4_NL" && table.bytes==11'520'258'048)));
         check(ae::strings(gguf[0], "qwen4exp.ple.head_offsets").size() == 16);
         check(ae::strings(gguf[0], "tokenizer.ggml.tokens").size() == 248320);
         const auto ds = ae::inspect(argv[3]);

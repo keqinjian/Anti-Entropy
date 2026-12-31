@@ -10,6 +10,7 @@ COUNTERS = ("requests", "fresh_tokens", "cached_tokens", "decode_steps", "prompt
             "decode_ms", "proposed", "accepted", "lookup_proposed", "lookup_accepted", "verified_batches",
             "verified_rows", "expert_h2d_bytes", "expert_prefill_bytes")
 LOAD_COUNTERS = ("loads", "load_ms", "initial_first_ms", "initial_decode_ms")
+HOST_COUNTERS = ("expert_cpu_prefill", "expert_cpu_wire_bytes")
 LIFETIME = ("requests", "model_first_ms", "decode_ms")
 DEMAND = "expert_demand_bytes"
 EMPTY = (0, 0, 0, 0, 0)
@@ -28,6 +29,8 @@ def delta(current, previous):
         new, old = current[name], previous.get(name, {})
         if new["requests"] > old.get("requests", 0):
             fields = COUNTERS + LOAD_COUNTERS if "loads" in new else COUNTERS
+            if "expert_cpu_prefill" in new:
+                fields += HOST_COUNTERS
             rows[name] = {k: new[k] - old.get(k, 0) for k in fields}
             if DEMAND in new:
                 rows[name][DEMAND] = [x-y for x,y in zip(new[DEMAND], old.get(DEMAND, EMPTY))]
@@ -53,7 +56,8 @@ def combine(history, fresh):
         if name not in history and name not in fresh:
             continue
         old, new = history.get(name, {}), fresh.get(name, {})
-        row = result[name] = {k:old.get(k, 0)*retain + new.get(k, 0) for k in COUNTERS}
+        fields = COUNTERS + HOST_COUNTERS if "expert_cpu_prefill" in old or "expert_cpu_prefill" in new else COUNTERS
+        row = result[name] = {k:old.get(k, 0)*retain + new.get(k, 0) for k in fields}
         if DEMAND in old or DEMAND in new:
             row[DEMAND] = [x*retain+y for x,y in zip(old.get(DEMAND, EMPTY), new.get(DEMAND, EMPTY))]
         left, right = lifecycle(old), lifecycle(new)
@@ -113,8 +117,13 @@ def predict(report, buckets):
         for bucket, b in buckets.items():
             n = b["requests"]
             total = b["prompt_ms"] + b["decode_ms"]
-            turn = dict(new_tokens=b["fresh_tokens"]/n, prompt_ms=b["prompt_ms"], decode_ms=b["decode_ms"],
-                        expert_prefill_bytes=b["expert_prefill_bytes"], expert_demand_bytes=b.get(DEMAND, ()))
+            # Per-request lengths determine live KV space. Keep traffic and
+            # milliseconds at the same aggregate scale for the link model.
+            turn = dict(new_tokens=b["fresh_tokens"]/n, input_tokens=(b["fresh_tokens"]+b["cached_tokens"])/n,
+                        output_tokens=1+b["decode_steps"]/n, prompt_ms=b["prompt_ms"], decode_ms=b["decode_ms"],
+                        expert_h2d_bytes=b["expert_h2d_bytes"], expert_prefill_bytes=b["expert_prefill_bytes"],
+                        expert_demand_bytes=b.get(DEMAND, ()))
+            turn.update((k, b[k]) for k in HOST_COUNTERS if k in b)
             sample = dict(turns=[turn], activity=b,
                           stats=dict(total_ms=total, sampled_tokens=b["decode_steps"]+n))
             cost = model.estimate(plans[base], p, sample, report.get("calibration", ()), goal, None)
