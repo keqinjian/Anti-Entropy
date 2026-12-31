@@ -1,0 +1,221 @@
+'use strict';
+
+// Keep one deployment draft. The guide reveals the same controls in smaller groups.
+const nxGuide = (() => {
+    const root = $('nx-guide'), help = $('nx-help'), main = $('nx-main');
+    const steps = ['模型文件','选择显卡','配置预算','确认启动','首次对话'];
+    const samples = ['用一句话介绍你自己。', '用一个生活中的例子解释什么是熵。', '写一个 Python 函数，合并两个有序列表。'];
+    const cookie = 'ae_nx_guide_v1';
+    let hidden = false, page = 0, report, selected, receipt;
+    try { hidden = document.cookie.split('; ').includes(cookie + '=off'); } catch { /* local preview */ }
+
+    function remember(off) {
+        hidden = off;
+        if (!nx.file && !window.nxDemo?.active)
+            document.cookie = `${cookie}=off; Max-Age=${off ? 31536000 : 0}; Path=/; SameSite=Strict`;
+    }
+    function move(n) {
+        page = n;
+        const view = n === 5 ? 'runtime' : n ? 'deploy' : 'overview';
+        if (view !== nx.view) location.hash = view;
+        else render(nx.state);
+        requestAnimationFrame(() => {
+            $('ng-title')?.focus({preventScroll:true});
+            window.scrollTo(0, 0);
+        });
+    }
+    function close() {
+        remember(true);
+        page = 0;
+        render(nx.state);
+        help.focus({preventScroll:true});
+    }
+    function begin() {
+        const s = nx.state;
+        remember(false);
+        if (!nxFacts.canStart(s)) return move(5);
+        move(page && page < 5 ? page : nxDeploy.current(s) ? 4 : 1);
+    }
+    help.onclick = () => {
+        if (root.hidden) return begin();
+        if (root.getBoundingClientRect().bottom < help.getBoundingClientRect().bottom) return root.scrollIntoView();
+        close();
+    };
+
+    const button = (id, text, primary = false, disabled = false) => html`<button type="button" class="b ${primary ? 'pri' : ''}"
+        data-go="${id}" ${attr('disabled', disabled)}>${text}${primary ? ic('arrow') : ''}</button>`;
+    const skip = label => html`<button type="button" class="b ghost sm" id="ng-skip" data-go="close">${label}${ic('close')}</button>`;
+    const metric = (label,value) => html`<div><span>${label}</span><b>${value}</b></div>`;
+    const total = c => fmt.mibGiB(c.gpus.reduce((sum,g) => sum + g.vram_mib, 0)) + ' GiB';
+    const primary = (s,c) => fmt.gpu(s.devices.find(d => d.gpu === c.gpus[0]?.gpu) || c.gpus[0]);
+    const ready = s => s.capabilities.engine && s.capabilities.server && s.devices.length;
+
+    function welcome(s,c) {
+        const resume = page && page < 5;
+        const cards = s.devices.map(d => {
+            const grant = c.gpus.find(g => g.gpu === d.gpu);
+            return {device:d, label:'GPU ' + d.gpu, fill:fmt.pct((grant?.vram_mib || 0) * 2**20, d.vram_bytes)};
+        });
+        const action = resume ? '继续 · ' + steps[page-1] : nxDeploy.current(s) ? '核对启动方案' :
+            c.weights ? '检查已有配置' : '使用本地权重';
+        return html`<div class="ng-intro">
+            <div class="ng-copy">
+                <div class="ng-mark"><i class="tape"></i>新手引导 <span> / FIRST RUN</span></div>
+                <h2 id="ng-title" tabindex="-1">${ready(s) ? '让模型在这台电脑上运行' : '先检查运行环境'}</h2>
+                <p>${ready(s) ?
+                    '选择模型和显卡，按本机资源比较方案。最后一步由你确认装载。' : '请在本机诊断中检查 CUDA 设备和引擎的 HTTP 服务支持。'}</p>
+                <div class="row">${ready(s) ? button('weights', action, true) : button('diagnostics','本机诊断',true)}
+                    ${ready(s) && s.download ? button('download',nxDownload.label(s.download),false,nx.busy()) : ''}
+                </div>
+                <div class="ng-spec">${metric('可见显卡',s.devices.length+' 张')}${metric('物理核心',s.host.physical_cores ?? '—')}
+                    ${metric('可用内存',fmt.mem(s.host.available_bytes))}</div>
+            </div>
+            <div class="ng-art">${cards.length ? nxHw.stack(cards) : ''}
+                <small>${cards.length ? '各卡显存限额 / 总容量' : '等待设备'}</small></div>
+            ${skip('跳过引导')}
+        </div>`;
+    }
+    function wizard(s,c) {
+        const count = c.gpus.length, checked = report?.path === c.weights ? report : null;
+        const valid = checked?.status === 'ok';
+        const recommended = valid && report.model_id === nxOpt.QWEN && $('dp-recommend');
+        const chosen = selected?.key === nxDeploy.key(c) ? selected.name : '';
+        const titles = ['从哪里加载模型？','让哪些显卡参与？','为你的任务分配资源','最后核对一次'];
+        const hints = ['已有 GGUF 就选文件或整个分片目录。没有权重可以下载 Qwen4，建议预留 50 GiB 磁盘空间。',
+            '先选空闲显存充足的卡。多卡时可调整顺序，第一张为主卡。拖动滑块给桌面和其他程序留些余量。',
+            recommended ? '第一次使用建议先比较三档。选择一档会填入参数，你仍可以修改预算再预览。' :
+                '先用日常 8K 跑通一条对话。处理长文可增大上下文，多人使用可增加并发，两者都会增加内存开销。',
+            '计划显存是引擎预计使用的容量。确认后才会装载权重，装载完成即可发送消息。'];
+        const stats = [valid && report.model_id ? nxOpt.name(report.model_id) : fmt.base(c.weights) || '待选择', count ? count + ' 张 · ' + total(c) : '未选择',
+            chosen || fmt.tokens(c.context) + ' · ' + c.parallel + ' 路', nxDeploy.current(s) ? fmt.mem(s.plan.vram_bytes) : '待核算', '本机服务'];
+        const previous = page > 1 ? button('back','上一步',false,nx.busy()) : '';
+        const message = !valid && checked?.message;
+        const problem = page === 2 && !count ? '至少选择一张显卡才能继续。' : page === 3 ? nxOpt.problem(s,c) : message;
+        const summary = page === 1 ? '核对分片与文件头，检查 Qwen4 张量布局。' :
+            page === 2 ? (count ? '主卡 · ' + primary(s,c) : '') : page === 3 ? (chosen ? '已填入 · ' + chosen : '预览后仍可调整') :
+            fmt.tokens(c.context) + ' 上下文 · ' + c.parallel + ' 路 · ' + fmt.mem(s.plan.vram_bytes);
+        const actions = [
+            button('check', nx.busy() ? '正在处理…' : '检查权重并继续',true,nx.busy() || !c.weights),
+            button('budget','配置预算',true,nx.busy() || !count),
+            html`${recommended ? button('compare','比较三档推荐',!chosen,nx.busy()) : ''}
+                ${button('preview', '预览预算',!recommended || chosen,nx.busy() || !!problem)}`,
+            button('start','启动服务',true,$('dp-start').disabled)
+        ];
+        write('ng-actions',html`<div role="status" class="${problem ? 'warn' : 'muted'}">${problem || summary}</div>
+            <div class="row">${previous}${actions[page-1]}</div>`);
+        return html`<div class="ng-side">
+            <div class="ng-mark">新手引导 <span> / 0${page} OF 05</span></div>
+            <h2 id="ng-title" tabindex="-1">${titles[page-1]}</h2>
+            <p>${hints[page-1]}</p>
+            <ol>${steps.map((label,i) => html`<li><button type="button" data-go="${i+1}" ${attr('disabled', i+1 >= page || nx.busy())}
+                ${i+1 === page ? html`aria-current="step"` : ''}>
+                <b>${i+1 < page ? ic('check') : '0'+(i+1)}</b><span>${label}<small>${stats[i]}</small></span>
+                ${i+1 < page ? ic('arrow') : ''}</button></li>`)}</ol>
+            ${valid && page > 1 ? html`<div class="ng-proof">${ic('check')}${report.tensors ? report.quantization + ' · ' + report.tensors + ' 个张量' : 'GGUF 文件头通过检查'}
+                <small>${report.shards} 个文件 · ${fmt.mibGiB(report.total_mib)} GiB</small></div>` : ''}
+            ${skip('切换到完整部署')}
+        </div>`;
+    }
+    function chat(s) {
+        const t = s.task, online = s.service.status === 'ok';
+        if (t?.action === 'chat' && t.status === 'done' && t.result?.text) receipt = t.result;
+        const row = receipt && s.recent.find(r => r.id === receipt.request_id);
+        return html`<div class="ng-chat"><div class="ng-mark">${row ? '引导完成' : '新手引导'} <span> / 05 OF 05</span></div>
+            ${skip(row ? '完成引导' : '退出引导')}
+            <h2 id="ng-title" tabindex="-1">${row ? '你的模型已答复' : online ? '发送第一条消息' : L.service[s.service.status]}</h2>
+            ${row ? html`<div class="ng-spec">${metric('首字时间',fmt.num(receipt.first_answer_ms) + ' ms')}
+                    ${metric('输出',fmt.num(row.output_tokens) + ' token')}${metric('生成速度',fmt.dec(row.decode_tps,1) + ' tok/s')}
+                    ${button('recent','查看请求剖面')}</div>` :
+                online ? html`<p>选一条示例填到下方，修改后按 Ctrl + Enter 发送。</p>
+                <div class="row">${['打个招呼','解释概念','写段代码'].map((label,i) => button('sample'+i,label,false,nx.busy()))}
+                    ${button('prompt','自己提问',true,nx.busy())}</div>` :
+                html`<p>${s.service.status === 'loading' ? '正在装载权重，完成后这里会出现示例问题。' : '请在下方查看服务状态，恢复服务后继续。'}</p>`}
+        </div>`;
+    }
+
+    function render(s) {
+        help.hidden = !s;
+        const deploy = nx.view === 'deploy', runtime = nx.view === 'runtime';
+        if (s && page === 5 && nxFacts.canStart(s)) { page = 0; receipt = null; }
+        if (s && page === 4 && !nxDeploy.current(s)) page = 3;
+        const focus = s && !hidden && deploy && page > 0 && page < 5 &&
+            (nxFacts.canStart(s) || (page === 4 && s.task?.action === 'start' && nx.busy()));
+        if (focus) main.dataset.setup = ['','model','cards','budget','plan'][page];
+        else delete main.dataset.setup;
+        if ($('ng-actions')) $('ng-actions').hidden = !focus;
+        root.hidden = !s || hidden || !(focus || (nx.view === 'overview' && nxFacts.canStart(s)) || (runtime && page && !nxFacts.canStart(s)));
+        help.setAttribute('aria-expanded', String(!root.hidden));
+        if (root.hidden) return;
+        const c = nxDeploy.base(s);
+        if (runtime) page = 5;
+        write(root, focus ? wizard(s,c) : runtime ? chat(s) : welcome(s,c));
+    }
+
+    function check() {
+        const path = nxDeploy.base(nx.state).weights;
+        if (!path || nx.busy()) return;
+        if (window.nxDemo?.active) return move(2);
+        nx.act('check_weights',{weights:path}, task => {
+            if (page !== 1 || nx.view !== 'deploy' || hidden || path !== nxDeploy.base(nx.state).weights) return;
+            report = {path,...(task.status === 'done' ? task.result : {message:task.message})};
+            if (report.status === 'ok') move(2);
+        });
+    }
+    function advance() {
+        if (!main.dataset.setup) return false;
+        $('ng-actions').querySelector('[data-go="' + ['','check','budget','preview','start'][page] + '"]')?.click();
+        return true;
+    }
+    function adopted(name, originalPath) {
+        if (main.dataset.setup !== 'budget') return false;
+        const config = nxDeploy.base(nx.state);
+        // The native recommendation canonicalizes the checked path on Windows.
+        if (report && report.path === originalPath) report.path = config.weights;
+        selected = {name,key:nxDeploy.key(config)};
+        render(nx.state);
+        $('ng-actions').querySelector('[data-go="preview"]').focus();
+        return true;
+    }
+    function quoted() {
+        if (main.dataset.setup === 'budget') move(4);
+    }
+    function click(event) {
+        const action = event.target.closest('[data-go]')?.dataset.go;
+        if (!action) return;
+        if (action === 'close') return close();
+        if (action === 'diagnostics') return $('nx-link').click();
+        if (action === 'weights') return begin();
+        if (action === 'download') { move(1); return nxDownload.open(); }
+        if (action === 'back') return move(page-1);
+        if (Number(action)) return move(Number(action));
+        if (action === 'check') return check();
+        if (action === 'budget') return move(3);
+        if (action === 'compare') return $('dp-recommend').click();
+        if (action === 'preview') return nxDeploy.quote();
+        if (action === 'start') return nxDeploy.start();
+        if (action === 'recent') return Array.from(document.querySelectorAll('#rt-recent [data-recent]'))
+            .find(b => b.dataset.recent === receipt.request_id)?.click();
+        const area = $('rt-prompt');
+        if (action.startsWith('sample')) {
+            if (area.value && !samples.includes(area.value)) nx.notice('已保留你输入的内容。清空输入框后即可填入示例。');
+            else {
+                area.value = samples[Number(action.slice(-1))];
+                area.dispatchEvent(new Event('input', {bubbles:true}));
+            }
+        }
+        area.focus({preventScroll:true});
+        area.scrollIntoView({block:'center'});
+    }
+    root.onclick = click;
+    $('v-deploy').addEventListener('click', event => {
+        if (event.target.closest('#ng-actions')) click(event);
+    });
+    function reveal(field) {
+        if (!main.dataset.setup) return;
+        if (field.closest('#dp-model')) move(1);
+        else if (field.closest('#dp-cards')) move(2);
+        else if (field.closest('#dp-budget')) move(3);
+        else close();
+    }
+    return {render, advance, adopted, quoted, reveal};
+})();

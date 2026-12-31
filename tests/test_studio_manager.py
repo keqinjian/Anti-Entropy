@@ -70,6 +70,15 @@ class StudioManagerTest(unittest.TestCase):
         self.assertEqual(task.get("code") if error else task["status"], error or "done", task)
         return task["result"]
 
+    def test_visible_devices_hint_follows_launch_environment(self):
+        with patch.object(native, "inventory", return_value=("fixture +server", [GPU], HOST)), \
+                patch.dict(studio_server.os.environ, CUDA_VISIBLE_DEVICES="0"):
+            self.app.refresh()
+            self.assertIn("gpu_filter", [d["code"] for d in self.app.snapshot()["diagnostics"]])
+            del studio_server.os.environ["CUDA_VISIBLE_DEVICES"]
+            self.app.refresh()
+            self.assertNotIn("gpu_filter", [d["code"] for d in self.app.snapshot()["diagnostics"]])
+
     def test_scope_and_legacy_admission(self):
         def scope(config):
             return studio_bunny.Workspace(self.root, self.ae, config, [GPU])

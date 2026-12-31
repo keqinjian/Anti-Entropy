@@ -238,6 +238,10 @@ class Studio:
                 state["diagnostics"].append(dict(code=err.code, message=str(err), level="error"))
         if task and task["status"] == "error":
             state["diagnostics"].append(dict(code=task["code"], message=task["message"], level="error"))
+        if state["devices"] and os.environ.get("CUDA_VISIBLE_DEVICES"):
+            state["diagnostics"].append(dict(code="gpu_filter", level="warning", message=(
+                f"启动环境设置了 CUDA_VISIBLE_DEVICES，当前可见 {len(state['devices'])} 张显卡。"
+                "如需查看全部显卡，请在启动终端清除该变量后重新打开 Studio。")))
         state["prefill_advice"] = adviser.read(state) if adviser else None
         return state
 

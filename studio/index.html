@@ -17,6 +17,7 @@
   <script defer src="nx-overview.js"></script>
   <script defer src="nx-download.js"></script>
   <script defer src="nx-options.js"></script>
+  <script defer src="nx-guide.js"></script>
   <script defer src="nx-deploy.js"></script>
   <script defer src="nx-xray.js"></script>
   <script defer src="nx-runtime.js"></script>
@@ -88,6 +89,7 @@
   <div class="nx-tape" aria-hidden="true"></div>
   <div class="nx-meta" id="nx-meta"></div>
   <div class="nx-tools">
+    <button id="nx-help" class="nx-iconbtn" title="新手引导" aria-label="新手引导" aria-controls="nx-guide" aria-expanded="false" hidden><b>?</b><span>新手引导</span></button>
     <button id="nx-link" class="nx-link" data-tone="muted" aria-haspopup="dialog"><i class="led"></i><span id="nx-link-text">正在连接</span></button>
     <button id="nx-cmd" class="nx-iconbtn" title="指令面板 · Ctrl K" aria-label="指令面板"><svg class="ic" aria-hidden="true"><use href="#n-command"/></svg><kbd>Ctrl K</kbd></button>
     <button id="nx-fx" class="nx-iconbtn" aria-pressed="true"><svg class="ic" aria-hidden="true"><use href="#n-fx"/></svg><span id="nx-fx-label">完整</span></button>
@@ -100,6 +102,7 @@
   <noscript>请启用 JavaScript 以读取本机状态。</noscript>
   <div id="nx-task" role="status"></div>
   <div id="nx-notice" role="alert"></div>
+  <section id="nx-guide" aria-label="新手引导" hidden></section>
   <section id="v-offline" class="nx-view" hidden></section>
   <section id="v-overview" class="nx-view" hidden></section>
   <section id="v-deploy" class="nx-view" hidden></section>

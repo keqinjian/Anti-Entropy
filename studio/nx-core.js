@@ -227,7 +227,7 @@ const nx = (() => {
     function taskBar() {
         const t = state?.task;
         if (posting) return html`<div class="ban" data-tone="busy"><i class="spin"></i><div><b>正在提交</b>　${L.actions[posting] || posting}</div></div>`;
-        if (!t || t.id === dismissedTask || t.action === 'chat' || (['pick_weights','plan','refresh'].includes(t.action) && t.status === 'done')) return '';
+        if (!t || t.id === dismissedTask || t.action === 'chat' || (['pick_weights','check_weights','plan','refresh'].includes(t.action) && t.status === 'done')) return '';
         const running = t.status === 'running', failed = t.status === 'error';
         const message = running || failed ? t.message || t.events?.at(-1)?.message : t.result?.notes?.join(' ');
         return html`<div class="ban" data-tone="${running ? 'busy' : failed ? 'err' : 'ok'}">
@@ -281,6 +281,7 @@ const nx = (() => {
             if (!node.nxMounted) { def.mount(node); node.nxMounted = true; }
             def.render(state);
         }
+        if (!state || view !== 'deploy') nxGuide.render(state);
         if (state) nxDownload.render(state);
     }
     function route() {

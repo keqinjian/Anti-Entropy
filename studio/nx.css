@@ -190,7 +190,8 @@ main:focus { outline: none }
 .nx-crumb h1 { font: 700 22px/1 var(--f-disp); letter-spacing: .04em }
 .nx-en { font: 600 11px/1 var(--f-disp); letter-spacing: .3em; color: var(--ink3) }
 .nx-tape { flex: 0 1 120px; min-width: 24px; height: 8px; background: repeating-linear-gradient(-45deg, var(--accent) 0 5px, transparent 5px 10px); opacity: .9 }
-.nx-meta { display: flex; gap: 18px; flex: 1; min-width: 0; overflow: hidden; font: 12px/1.2 var(--f-mono); color: var(--ink2); white-space: nowrap }
+.nx-meta { display: flex; flex-wrap: wrap; gap: 12px 16px; flex: 1; min-width: 0; height: 16px; overflow: hidden; font: 12px/16px var(--f-mono); color: var(--ink2); white-space: nowrap }
+.nx-meta span { flex: none }
 .nx-meta span b { color: var(--ink); font-weight: 600; margin-left: 6px }
 .nx-tools { display: flex; align-items: center; gap: 4px; flex: none }
 
@@ -446,7 +447,8 @@ dialog::backdrop { background: color-mix(in srgb, var(--rail) 55%, transparent);
 .dial-ring { transform-origin: 50% 50% }
 .online .dial-ring { animation: rot 40s linear infinite }
 @keyframes rot { to { transform: rotate(360deg) } }
-.host-row { display: grid; grid-template-columns: 96px minmax(0,1fr) auto; align-items: center; gap: 12px; padding: 11px 0; border-bottom: 1px solid var(--line) }
+.host-row { display: grid; grid-template-columns: 66px minmax(0,1fr) auto; align-items: center; gap: 12px; padding: 11px 0; border-bottom: 1px solid var(--line) }
+.host-row .ellipsis { white-space: normal; overflow-wrap: anywhere }
 .host-row:last-child { border-bottom: 0 }
 .host-row > span:last-child { font: 12.5px var(--f-mono); color: var(--ink2); text-align: right }
 .gpus { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px,1fr)); gap: var(--gap) }
@@ -467,7 +469,8 @@ dialog::backdrop { background: color-mix(in srgb, var(--rail) 55%, transparent);
 /* ---------- Deploy ---------- */
 .dev { display: grid; grid-template-columns: auto minmax(0,1fr) auto; gap: 6px 14px; align-items: center; padding: 14px 0; border-bottom: 1px solid var(--line) }
 .dev:last-child { border-bottom: 0 }
-.dev .who { display: flex; align-items: baseline; gap: 10px; min-width: 0 }
+.dev .who { display: flex; align-items: baseline; flex-wrap: wrap; gap: 5px 10px; min-width: 0; cursor: pointer }
+.dev .who:hover b { color: var(--hi) }
 .dev .who b { font: 700 16px/1.2 var(--f-disp); letter-spacing: .02em }
 .dev .who small { font: 11.5px var(--f-mono); color: var(--ink3) }
 .dev .ctl { grid-column: 2 / 4; display: grid; grid-template-columns: minmax(0,1fr) 110px auto; gap: 12px; align-items: center }
@@ -789,11 +792,16 @@ dialog::backdrop { background: color-mix(in srgb, var(--rail) 55%, transparent);
 .kpis b { font: 700 clamp(19px, 1.7vw, 26px)/1 var(--f-disp); font-stretch: condensed }
 .kpis b small { font: 600 11px var(--f-mono); color: var(--ink3); margin-left: 5px }
 .ov-rig { display: grid; align-self: stretch; align-content: center; min-width: 0 }
-.gpus { grid-template-columns: repeat(auto-fit, minmax(380px,1fr)) }
-.gpu { display: grid; grid-template-columns: clamp(96px, 30%, 150px) minmax(0,1fr); gap: 16px; align-items: center; transition: border-color .2s, transform .2s }
+.gpus { grid-template-columns: repeat(auto-fit, minmax(min(100%, 350px),1fr)) }
+.gpu { display: grid; grid-template-columns: clamp(84px, 26%, 140px) minmax(0,1fr); gap: 14px; align-items: center; transition: border-color .2s, transform .2s }
 .gpu:hover { border-color: var(--ink2); transform: translateY(-2px) }
 .gpu[data-role="off"] .gpu-art { opacity: .5 }
-.gpu-info { min-width: 0 }
+.gpu-info { min-width: 0; container-type: inline-size }
+@container (max-width: 238px) {
+    .gpu .spec span { display: none }
+    .gpu .name { font-size: 18px }
+    .gpu .legend { flex-wrap: wrap; gap: 4px 10px }
+}
 .host-top { display: grid; grid-template-columns: 112px minmax(0,1fr); gap: 16px; align-items: center; margin: -4px 0 10px }
 .host-big { display: grid; gap: 12px }
 .host-big > div { display: grid; gap: 4px }
@@ -919,8 +927,6 @@ dialog::backdrop { background: color-mix(in srgb, var(--rail) 55%, transparent);
     .arch-row { grid-template-columns: 96px minmax(0,1fr) 70px }
     .nx-bgword { font-size: 120px }
     .nx-bgnum, .nx-coord, .nx-ruler, .svc-art, .sb-art { display: none }
-    .gpus { grid-template-columns: minmax(0,1fr) }
-    .gpu { grid-template-columns: 104px minmax(0,1fr) }
     .kpis { grid-template-columns: repeat(2, minmax(0,1fr)) }
     .kpis > div:nth-child(3) { padding-left: 0; border-left: 0 }
     .sb, .ar-head, .th-head, .th-fine { grid-template-columns: minmax(0,1fr) }
@@ -930,6 +936,119 @@ dialog::backdrop { background: color-mix(in srgb, var(--rail) 55%, transparent);
     .ar-stats .num.xl { font-size: 48px }
     .deco-word, .ov-hero .deco-word { font-size: 64px; bottom: -8px }
 }
+/* First deployment */
+#nx-help b { display: grid; place-items: center; width: 17px; height: 17px; border: 1px solid; font: 700 12px/1 var(--f-mono) }
+#nx-help[aria-expanded="true"] { color: var(--hi) }
+.ng-tip { display: none }
+main[data-setup] .ng-tip { display: block; font: 400 12px/1.5 var(--f-body); opacity: .8 }
+main[data-setup] #dp-weights:placeholder-shown:not(:focus) { border-color: var(--line2) }
+main[data-setup] #dp-model { display: flex; flex-direction: column }
+main[data-setup] #dp-model .ph { order: -2 }
+main[data-setup] #dp-pick { order: -1; margin: 0 0 22px !important }
+main[data-setup] #dp-pick .spacer, main[data-setup] #dp-pick .ellipsis { display: none }
+main[data-setup] #dp-pick .b { display: grid; flex: 1 1 160px; justify-items: start; justify-content: start; gap: 6px; padding: 16px; font-size: 15px }
+main[data-setup] #dp-pick .ic { width: 24px; height: 24px; margin-bottom: 10px; color: var(--hi) }
+main[data-setup] #dp-presets button { flex: 1 1 110px; padding: 12px; text-align: left; font-size: 14px }
+main[data-setup] #dp-presets .ng-tip { margin-top: 6px }
+main[data-setup] #dp-presets [data-cap] { display: none }
+main[data-setup] .dp-topo .nxh { max-height: 180px }
+#nx-guide, #dp-plan { scroll-margin-top: calc(var(--top-h) + 16px) }
+#nx-guide { position: relative; min-width: 0; margin-bottom: var(--gap); border: 1px solid var(--line2); background: var(--panel) }
+#nx-guide::before { content: ""; position: absolute; left: -1px; top: -1px; width: 66px; height: 4px; background: var(--accent) }
+#nx-guide h2 { font: 700 clamp(22px, 2.4vw, 36px)/1.25 var(--f-disp); margin: 18px 0 10px; outline: none }
+#nx-guide p { color: var(--ink2); font-size: 14px; line-height: 1.7; margin: 0 0 20px }
+.ng-mark { display: flex; gap: 10px; align-items: center; color: var(--hi); font: 700 13px var(--f-mono); letter-spacing: .08em }
+.ng-mark .tape { width: 36px; height: 11px }
+.ng-mark span { color: var(--ink3); font-size: 11px }
+#ng-skip { position: absolute; right: 12px; top: 12px }
+.ng-intro { display: grid; grid-template-columns: 1.5fr 1fr; background: linear-gradient(112deg, transparent 50%, color-mix(in srgb, var(--accent) 6%, transparent)) }
+.ng-copy, .ng-side, .ng-chat { padding: clamp(20px, 2.5vw, 36px) }
+.ng-art { display: grid; place-items: center; align-content: center; background: radial-gradient(var(--grid) 1px, transparent 1.2px) 0 0 / 14px 14px; padding: 32px 15px 14px; min-width: 0 }
+.ng-art svg { max-height: 242px; max-width: 400px }
+.ng-art small, .ng-spec span { font: 12px var(--f-mono); color: var(--ink2) }
+.ng-spec { display: flex; align-items: center; gap: 12px clamp(16px, 3vw, 44px); margin-top: 24px; flex-wrap: wrap }
+.ng-spec b { display: block; margin-top: 4px; font: 700 19px var(--f-disp) }
+#nx-guide:not([hidden]):has(.ng-intro) ~ #v-overview #ov-hero { display: none }
+main[data-setup] { display: grid; grid-template-columns: minmax(280px, 30%) minmax(0,1fr); column-gap: var(--gap); align-content: start; align-items: start }
+main[data-setup] > :is(#nx-task,#nx-notice) { grid-column: 1 / -1 }
+main[data-setup] #v-deploy { min-width: 0 }
+main[data-setup] #dp-form { display: block }
+main[data-setup] #dp-form > .sticky { position: static }
+main[data-setup]:not([data-setup=model]) #dp-model,
+main[data-setup]:not([data-setup=cards]) #dp-cards,
+main[data-setup]:not([data-setup=budget]) #dp-budget,
+main[data-setup]:not([data-setup=plan]) #dp-form > .sticky,
+main[data-setup] :is(#dp-model .divider, #dp-model .divider ~ *, #dp-opts-panel, #dp-plan .plan-actions, #dp-undo, .plan-dock .lab),
+main[data-setup=plan] #dp-form > .stack { display: none }
+main[data-setup] .plan-dock { position: static; margin: 0; padding: 0; border: 0 }
+main[data-setup] #dp-form .p { animation: viewin .22s ease-out }
+#ng-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; border: 1px solid var(--line); margin-top: -1px; padding: 16px var(--pad); background: var(--panel); position: sticky; bottom: 30px; z-index: 3 }
+main[data-setup] #dp-form :is(button,input,summary) { scroll-margin-block: 90px 140px }
+#ng-actions [role=status] { font-size: 13px; line-height: 1.55; overflow-wrap: anywhere }
+#ng-actions .row { margin-left: auto }
+.ng-side { padding: clamp(18px, 1.8vw, 26px) }
+#nx-guide .ng-side h2, #nx-guide .ng-chat h2 { font-size: 23px }
+.ng-side ol { margin: 0; padding: 0; list-style: none }
+.ng-side li button { width: 100%; display: flex; align-items: center; gap: 12px; padding: 12px; text-align: left; background: transparent; border: 0; border-left: 2px solid var(--line2); font-size: 14px; font-weight: 600 }
+.ng-side button:disabled { cursor: default; color: var(--ink3) }
+.ng-side li button[aria-current], .ng-side li button:enabled:hover { background: color-mix(in srgb, var(--accent) 9%, transparent); color: var(--hi); border-color: var(--accent) }
+.ng-side li b { width: 22px; font: 600 15px/1 var(--f-mono) }
+.ng-side li b .ic, .ng-proof .ic { color: var(--ok) }
+.ng-side li span { flex: 1; min-width: 0 }
+.ng-side small { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font: 12px/1.5 var(--f-mono); color: var(--ink2); margin-top: 3px }
+.ng-proof { padding-top: 16px; color: var(--ink2); font-size: 13px }
+.ng-proof .ic { vertical-align: middle; margin-right: 6px }
+.ng-side #ng-skip { position: static; padding-left: 0; margin-top: 14px }
+@media (max-width: 1040px) {
+    #nx-help span { display: none }
+    main[data-setup] { display: block }
+    .ng-side ol { display: flex }
+    .ng-side li { flex: 1 }
+    .ng-side li button { gap: 5px; padding: 8px; border-left: 0; border-bottom: 2px solid var(--line2); font-size: 12px }
+    .ng-side li small, .ng-side li button > .ic { display: none }
+    .ng-side #ng-skip { position: absolute; margin: 0 }
+    .ng-proof { padding-top: 8px }
+    .ng-proof small { display: inline; margin-left: 8px }
+}
+@media (max-width: 680px) {
+    .ph { flex-wrap: wrap; gap: 8px }
+    .ph .en { display: none }
+    .ph h2 { white-space: nowrap }
+    .ph .tools { flex-wrap: wrap; gap: 4px }
+    .ph .tools .b { padding: 5px 8px }
+    .gpu { padding: 14px 12px 20px; grid-template-columns: minmax(60px, 23%) minmax(0,1fr); gap: 10px }
+    .gpu .legend { font-size: 11px }
+    .dev { gap: 8px }
+    .dev .who b { font-size: 14px }
+    main[data-setup] #dp-pick .b { grid-template-columns: auto 1fr; align-items: center; padding: 10px; gap: 3px 10px; font-size: 13px }
+    main[data-setup] #dp-pick .ic { grid-row: span 2; margin: 0 }
+    main[data-setup] #dp-presets button { flex-basis: 76px; padding: 8px; font-size: 12px; text-align: center }
+    main[data-setup] #dp-presets .ng-tip { display: none }
+    #ng-actions { padding: 12px; gap: 8px }
+    #nx-guide, #dp-plan { scroll-margin-top: calc(var(--top-h) + 90px) }
+    .ng-intro { display: block }
+    .ng-art, .ng-mark span, .ng-side li b { display: none }
+    .ng-side li button { text-align: center; padding: 8px 0 }
+    #nx-guide h2 { margin-top: 22px }
+    #nx-guide p { font-size: 13px; margin-bottom: 12px }
+    .ng-spec { gap: 14px }
+    .ng-spec b { font-size: 16px }
+    .ng-side { padding: 14px }
+    .ng-side #ng-skip, #ng-skip { top: 7px; right: 7px }
+    #ng-actions .row { gap: 6px }
+    #ng-actions .b { font-size: 12px; padding-right: 8px; padding-left: 8px }
+    #ng-actions .pri { padding-left: 16px }
+    .nx-crumb .nx-sec { display: none }
+    .nx-tools { margin-left: auto; gap: 0 }
+    .nx-tools .nx-iconbtn { padding: 6px }
+}
+@media (max-height: 550px) {
+    #ng-actions { position: static }
+}
+@media (max-width: 390px) {
+    .nx-tools .nx-iconbtn { padding: 4px }
+}
+
 @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation: none !important; transition: none !important }
 }

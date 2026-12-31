@@ -79,29 +79,30 @@ const nxDeploy = (() => {
                 min="${['pinned_mib','reserve_mib','port','kv_pool_tokens'].includes(name) ? 0 : 1}" max="${name === 'parallel' ? 8 : name === 'port' ? 65535 : 2147483647}"></label>`;
         root.innerHTML = esc(html`<div id="dp-diag"></div><form class="g" id="dp-form" autocomplete="off" novalidate>
             <div class="c7 stack">
-                <section class="p">
-                    <div class="ph"><span class="pi">01</span><h2>权重与目标</h2><span class="en">MODEL / OBJECTIVE</span>
+                <section class="p" id="dp-model">
+                    <div class="ph"><span class="pi">01</span><h2>模型权重</h2><span class="en">MODEL</span>
                         <div class="tools"><button type="button" class="b sm ghost" data-opt="models">${ic('file')} 模型说明</button>
                             <button type="button" class="b sm ghost" id="dp-library">${ic('library')} 配置库</button></div></div>
                     <label class="f"><span>本机 GGUF 文件或分片目录</span>
-                        <input id="dp-weights" class="mono" required spellcheck="false" placeholder="粘贴路径，或从下方选择 / 从配置库载入" dir="auto"></label>
+                        <input id="dp-weights" class="mono" required spellcheck="false" placeholder="粘贴本机路径，或从配置库载入" dir="auto"></label>
                     <div class="row" style="margin-top:10px" id="dp-pick"></div>
                     <div class="divider"></div>
                     <div class="row between" style="margin-bottom:8px"><span class="lab">优化目标</span><span class="small muted" id="dp-goal-help"></span></div>
                     <div class="seg" id="dp-goal" role="group" aria-label="优化目标"></div>
                     <div id="dp-offers"></div>
                 </section>
-                <section class="p">
+                <section class="p" id="dp-cards">
                     <div class="ph"><span class="pi">02</span><h2>显卡与显存上限</h2><span class="en">DEVICE GRANTS</span>
                         <div class="tools"><button type="button" class="b sm ghost" id="dp-probe">${ic('refresh')} 重新探测</button></div></div>
                     <p class="note" style="margin:-6px 0 4px">勾选参与的显卡，第一张为主卡。上限按 MiB 计，竖线为探测时扣除预留后的可用量。</p>
                     <div id="dp-devices"></div>
                 </section>
-                <section class="p">
+                <section class="p" id="dp-budget">
                     <div class="ph"><span class="pi">03</span><h2>容量上限</h2><span class="en">CAPACITY</span>
                         <div class="tools"><span class="lab" id="dp-host"></span></div></div>
                     <div class="chips" id="dp-presets" style="margin-bottom:14px">
-                        ${PRESETS.map(([name], i) => html`<button type="button" data-preset="${i}">${name}</button>`)}
+                        ${PRESETS.map(([name,,context,lanes], i) => html`<button type="button" data-preset="${i}">${name}
+                            <small class="ng-tip">每路 ${fmt.tokens(context)} · ${lanes} 路</small></button>`)}
                         <button type="button" data-cap="8192" title="将已选显卡的上限各自收紧到 8 GiB 以内">每卡 ≤ 8 GiB</button>
                     </div>
                     <div class="fields">${['cores','ram_mib','context','parallel'].map(field)}</div>
@@ -119,7 +120,7 @@ const nxDeploy = (() => {
                 </section>
             </div>
             <div class="c5 sticky"><section class="p dark" id="dp-plan"></section></div>
-        </form>`);
+        </form><div id="ng-actions" hidden></div>`);
 
         const form = root.querySelector('#dp-form');
         form.addEventListener('input', event => {
@@ -196,9 +197,12 @@ const nxDeploy = (() => {
             }
             if (b.id === 'dp-save') save();
         });
-        form.addEventListener('submit', event => { event.preventDefault(); quote(); });
+        form.addEventListener('submit', event => { event.preventDefault(); if (!nxGuide.advance()) quote(); });
         form.addEventListener('keydown', event => {
-            if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); current(nx.state) ? start() : quote(); }
+            if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+                event.preventDefault();
+                if (!nxGuide.advance()) current(nx.state) ? start() : quote();
+            }
         });
     }
 
@@ -258,6 +262,7 @@ const nxDeploy = (() => {
         const form = root.querySelector('#dp-form');
         if (!form.checkValidity()) {
             const bad = form.querySelector(':invalid');
+            if (!bad.getClientRects().length && !bad.closest('details')) nxGuide.reveal(bad);
             if (bad?.closest('details')) bad.closest('details').open = true;
             form.reportValidity();
             return false;
@@ -305,7 +310,7 @@ const nxDeploy = (() => {
                 review = `已填入「${row.title}」，请预览预算。`;
                 lastError = note = '';
                 render(nx.state);
-                $('dp-quote').focus();
+                if (!nxGuide.adopted(row.title, config.weights)) $('dp-quote').focus();
             };
         });
     }
@@ -331,7 +336,8 @@ const nxDeploy = (() => {
             if (task.status === 'done') {
                 reset();
                 prior = compare && {key:key(config), plan:compare};
-                return render(nx.state);
+                render(nx.state);
+                return nxGuide.quoted();
             }
             lastError = task.message || '预览未通过。';
             render(nx.state);
@@ -464,9 +470,9 @@ const nxDeploy = (() => {
             const i = c.gpus.findIndex(g => g.gpu === d.gpu), on = i >= 0;
             const free = d.free_bytes != null ? ceiling(d, c.reserve_mib) : null;
             return html`<div class="dev" ${attr('data-off', !on)}>
-                <input type="checkbox" data-grant="${d.gpu}" ${attr('checked', on)} ${attr('disabled', !on && c.gpus.length >= most)} aria-label="使用 GPU ${d.gpu}">
-                <div class="who"><span class="role ${i === 0 ? 'primary' : ''}">${i === 0 ? '主卡' : on ? '#' + (i + 1) : 'GPU ' + d.gpu}</span>
-                    <b>${fmt.gpu(d)}</b><small>GPU ${d.gpu} · SM ${d.sm ?? '—'} · ${fmt.finite(d.free_bytes) ? '空闲 ' + fmt.gib(d.free_bytes) + ' / ' : ''}${fmt.gib(d.vram_bytes)} GiB</small></div>
+                <input type="checkbox" id="dp-grant-${d.gpu}" data-grant="${d.gpu}" ${attr('checked', on)} ${attr('disabled', !on && c.gpus.length >= most)} aria-label="使用 GPU ${d.gpu} ${fmt.gpu(d)}">
+                <label class="who" for="dp-grant-${d.gpu}"><span class="role ${i === 0 ? 'primary' : ''}">${i === 0 ? '主卡' : on ? '#' + (i + 1) : 'GPU ' + d.gpu}</span>
+                    <b>${fmt.gpu(d)}</b><small>${on ? 'GPU ' + d.gpu + ' · ' : ''}SM ${d.sm ? (d.sm / 10).toFixed(1) : '—'} · ${fmt.finite(d.free_bytes) ? '空闲 ' + fmt.gib(d.free_bytes) + ' / ' : ''}${fmt.gib(d.vram_bytes)} GiB</small></label>
                 <div class="order">${on ? html`<button type="button" data-move="${d.gpu}:-1" ${attr('disabled', i === 0)} aria-label="上移">${ic('up')}</button>
                     <button type="button" data-move="${d.gpu}:1" ${attr('disabled', i === c.gpus.length - 1)} aria-label="下移">${ic('down')}</button>` : ''}</div>
                 ${on ? html`<div class="ctl">
@@ -738,9 +744,10 @@ const nxDeploy = (() => {
         const caps = s.capabilities, busy = nx.busy();
         const id = idOf(s, c), v = nxOpt.get(c), replicas = !!v.replica_lanes;
         const flash = id === nxOpt.FLASH, bonsai = String(id).startsWith('ternary-bonsai-');
-        write(root.querySelector('#dp-pick'), html`${s.download ? html`<button type="button" class="b sm" id="dp-download">${ic('down')} ${nxDownload.label(s.download)}</button>` : ''}
-            ${caps.pick_weights ? html`<button type="button" class="b sm" data-pick="file">${ic('file')} 选择文件</button>
-            <button type="button" class="b sm" data-pick="directory">${ic('folder')} 选择目录</button>` : ''}
+        write(root.querySelector('#dp-pick'), html`${s.download ? html`<button type="button" class="b sm" id="dp-download">${ic('down')} ${nxDownload.label(s.download)}
+                <small class="ng-tip">35B A3B · 约 49 GiB</small></button>` : ''}
+            ${caps.pick_weights ? html`<button type="button" class="b sm" data-pick="file">${ic('file')} 选择文件<small class="ng-tip">本机已有 .gguf 文件</small></button>
+            <button type="button" class="b sm" data-pick="directory">${ic('folder')} 选择目录<small class="ng-tip">多个分片放在同一目录</small></button>` : ''}
             ${id ? html`<span class="tag" data-tone="${nxOpt.experimental(id) ? 'warn' : 'ok'}">${nxOpt.name(id)}</span>` : ''}
             <span class="spacer"></span><span class="small faint ellipsis">${fmt.base(c.weights)}</span>`);
         write('dp-offers', caps.recommend && (!id || id === nxOpt.QWEN) ? html`
@@ -787,9 +794,10 @@ const nxDeploy = (() => {
         const diag = s.diagnostics.filter(d => d.level !== 'info' && d.code !== s.task?.code && !['no_gpu'].includes(d.code) &&
             !(s.plan?.prefill_helper && ['helper_context','helper_experiment'].includes(d.code)) && !s.task?.result?.notes?.includes(d.message));
         write(root.querySelector('#dp-diag'), diag.map(d => html`<div class="ban" data-tone="${d.level === 'error' ? 'err' : 'warn'}">${ic('alert')}<div>${d.message}</div></div>`));
+        if (nx.view === 'deploy') nxGuide.render(s);
     }
 
-    return {mount, render, picked, quote, start, current, clean, key, commands:s => !s ? [] : [
+    return {mount, render, picked, quote, start, current, clean, key, base, commands:s => !s ? [] : [
         {label:'预览预算', hint:'PLAN', keys:'plan preview budget', run:() => { location.hash = 'deploy'; setTimeout(quote); }, off:nx.busy()},
         {label:'启动服务', hint:'START', keys:'start launch', run:start, off:!current(s) || !nxFacts.canStart(s) || nx.busy()},
         {label:'打开配置库', hint:'LIBRARY', keys:'library preset config import export 导入 导出', run:() => { location.hash = 'deploy'; setTimeout(library); }},

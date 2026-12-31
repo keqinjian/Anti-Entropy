@@ -197,8 +197,9 @@ nx.register('overview', (() => {
                     <span class="role ${role === 'primary' ? 'primary' : ''}">${role === 'primary' ? '主卡' : role === 'helper' ? `辅卡 ${index + 1}` : '未选'}</span>
                     <span class="spacer"></span><span class="barcode" style="width:46px;height:12px"></span></div>
                 <div class="name">${fmt.gpu(d)}</div>
-                <div class="spec" title="SM ${d.sm ? (d.sm / 10).toFixed(1) : '—'} · PCI ${d.pci || '—'} · ${fmt.gib(d.vram_bytes)} GiB">SM ${d.sm ? (d.sm / 10).toFixed(1) : '—'} · PCI ${d.pci || '—'} · ${fmt.gib(d.vram_bytes)} GiB</div>
-                <div class="vbar" title="斜纹：其他进程已占用 · 灰：限额 · 黄：本次计划">
+                <div class="spec" title="PCI ${d.pci || '—'}">${fmt.gib(d.vram_bytes)} GiB · SM ${d.sm ? (d.sm / 10).toFixed(1) : '—'}
+                    <span> · PCI ${d.pci?.replace(/^0+:/, '') || '—'}</span></div>
+                <div class="vbar" title="斜纹为已用显存，灰色为限额，彩色为本次计划">
                     <i class="used" style="width:${fmt.pct(used, d.vram_bytes)}%"></i>
                     ${limit ? html`<i class="limit" style="width:${fmt.pct(limit, d.vram_bytes)}%"></i>` : ''}
                     ${planned ? html`<i class="plan gc gc${Math.max(0, index) % 4}" style="width:${fmt.pct(planned, d.vram_bytes)}%"></i>` : ''}</div>
