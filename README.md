@@ -30,7 +30,7 @@ C++20 / CUDA 本地推理引擎。可以混用不同型号的显卡，分别设�
 
 想先检查环境，运行 `.\Install.cmd -Doctor`。已有权重可用 `.\Install.cmd -Recommend balanced -Weights D:\models\Qwen4` 填入均衡档，再预览启动。想比较本机的实际速度，可做[首次实测调优](docs/preview.md#tune)。
 
-在[逆熵观测站](https://keqinjian.github.io/Anti-Entropy-Observatory/)查找相近配置的实测结果。也可以打开 Studio 的「观测站」，[测一测自己的机器](docs/preview.md#observatory)，自愿分享结果。
+在[逆熵观测站](https://keqinjian.github.io/Anti-Entropy-Observatory/)查找相近配置的实测结果。也可以在 Studio 的「调优」页，[测一测自己的机器](docs/preview.md#observatory)，自愿分享结果。
 
 [安装与排错](docs/preview.md) · [Qwen4 实测](docs/performance.md) · [HTTP 接入](docs/server.md) · [自动调优](tools/README-bunny.md)
 

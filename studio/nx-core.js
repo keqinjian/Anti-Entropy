@@ -78,20 +78,19 @@ const nx = (() => {
     const api = '/api/studio/v1/';
     const file = location.protocol === 'file:';
     const views = {};
-    const order = ['overview','deploy','runtime','tuning','archive','observatory'];
+    const order = ['overview','deploy','runtime','tuning','archive'];
     const meta = {
         overview:{sec:'SEC.00', title:'总览', en:'OVERVIEW', word:'ANTI-ENTROPY', sub:'逆熵'},
         deploy:{sec:'SEC.01', title:'部署', en:'DEPLOYMENT', word:'PRTS', sub:'SCHEDULER'},
         runtime:{sec:'SEC.02', title:'运行', en:'INFERENCE', word:'RUNTIME', sub:'LIVE'},
         tuning:{sec:'SEC.03', title:'调优', en:'CALIBRATION', word:'BUNNY 19C', sub:'PROJECT'},
         archive:{sec:'SEC.04', title:'档案', en:'ARCHIVE', word:'ARCHIVE', sub:'MEASURED'},
-        observatory:{sec:'SEC.03B', title:'观测站', en:'OBSERVATORY', word:'OBSERVATORY', sub:'COMMUNITY'},
         theme:{sec:'SEC.05', title:'外观', en:'APPEARANCE', word:'PALETTE', sub:'WORKSHOP'},
     };
     // Pages that need no engine state; the appearance page sits outside the rail.
     const local = ['archive', 'theme'], pages = [...order, 'theme'];
     // Anchors from older bookmarks and documents.
-    const aliases = {bunny:'tuning', replay:'archive', clock:'archive', flow:'archive'};
+    const aliases = {bunny:'tuning', observatory:'tuning', replay:'archive', clock:'archive', flow:'archive'};
     let state = null, issue = '', posting = null, poll = null, timer = null, connectedAt = null;
     let view = 'overview', prev = null, noticeText = '', dismissedTask = null;
     const callbacks = new Map();
@@ -307,8 +306,7 @@ const nx = (() => {
             void node.offsetWidth;
             node.classList.add('in');
         }
-        const section = view === 'observatory' ? 'tuning' : view;
-        document.querySelectorAll('#nx-nav a').forEach(a => a.hash === '#' + section ? a.setAttribute('aria-current','page') : a.removeAttribute('aria-current'));
+        document.querySelectorAll('#nx-nav a').forEach(a => a.hash === '#' + view ? a.setAttribute('aria-current','page') : a.removeAttribute('aria-current'));
         notice('');
         paint();
         window.scrollTo(0, 0);
@@ -447,7 +445,7 @@ const nx = (() => {
     function commandList() {
         const go = (id, label) => ({label, hint:meta[id].en, keys:id + meta[id].title, run:() => { location.hash = id; }});
         const list = order.map(id => go(id, '前往 · ' + meta[id].title));
-        list[order.indexOf('observatory')].keys += ' benchmark community 跑分 报告 贡献';
+        list[order.indexOf('tuning')].keys += ' observatory benchmark community 观测站 跑分 报告 贡献';
         list.push(
             {label:'新手引导', hint:'GUIDE', keys:'guide setup tutorial 首次部署', run:nxGuide.begin, off:!state},
             {label:'刷新状态', hint:'SYNC', keys:'refresh sync', run:sync},
@@ -507,7 +505,7 @@ const nx = (() => {
         $('nx-term-toggle').setAttribute('aria-expanded', open);
     }
     function help() {
-        const keys = [['Ctrl K', '指令面板：跳转、配色、服务操作'], ['Alt 0–5', '切换总览 / 部署 / 运行 / 调优 / 档案 / 观测站'],
+        const keys = [['Ctrl K', '指令面板：跳转、配色、服务操作'], ['Alt 0–4', '切换总览 / 部署 / 运行 / 调优 / 档案'],
             ['?', '打开这份快捷键一览'], ['Ctrl Enter', '部署页预览预算 · 运行页发送消息'], ['Esc', '关闭对话框或指令面板']];
         modal({title:'快捷键', sec:'KEYMAP', body:html`<dl class="keys">${keys.map(([k, v]) => html`<dt>${k.split(' ').map(x => html`<kbd>${x}</kbd>`)}</dt><dd>${v}</dd>`)}</dl>`});
     }
@@ -560,7 +558,7 @@ const nx = (() => {
             return;
         }
         if (document.querySelector('dialog[open]')) return;
-        if (event.altKey && /^[0-5]$/.test(event.key)) { event.preventDefault(); location.hash = order[Number(event.key)]; }
+        if (event.altKey && /^[0-4]$/.test(event.key)) { event.preventDefault(); location.hash = order[Number(event.key)]; }
         if (event.key === '?' && !event.target.closest('input, textarea, select, [contenteditable]')) { event.preventDefault(); help(); }
     });
     setInterval(() => write('nx-clock', fmt.clock()), 1000);

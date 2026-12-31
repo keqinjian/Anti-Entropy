@@ -34,23 +34,31 @@ nx.register('tuning', (() => {
     function hardwarePanel(s) {
         const clean = nxDeploy.clean(s);
         const h = clean && nxDeploy.measured(s.hardware, s.config) && s.hardware;
-        if (!s.capabilities.calibrate && !h) return '';
+        const report = nxObservatory.hasHardware(s);
+        if (!s.capabilities.calibrate && !h && !report) return '';
         const running = s.task?.action === 'calibrate' && s.task.status === 'running';
         const reason = clean ? nxDeploy.calibrationIssue(s, s.config) : '部署有未提交的修改，请到部署页标定新配置。';
         const cards = s.config.gpus.map(g => 'GPU ' + g.gpu).join(' → ');
         const manage = clean && !idle(s);
         return html`<div class="ph"><span class="pi">HW</span><h2>硬件标定${demo() || h?.demo ? ' · 模拟' : ''}</h2>
                 ${clean && cards ? html`<span class="small muted">${cards}</span>` : ''}
-                ${s.capabilities.calibrate ? html`<div class="tools"><a href="#observatory" class="b sm">${ic('observatory')} 观测站</a><button class="b sm" id="tn-calibrate"
+                ${s.capabilities.calibrate ? html`<div class="tools"><button class="b sm" id="tn-calibrate"
                     ${attr('disabled', nx.busy() || reason)}>${ic('settings')} ${running ? '标定中…' : h ? '重新标定' : '标定所选显卡'}</button></div>` : ''}
             </div>
+            ${h && !running ? html`<div class="obs-cards">${h.rows.map(r => html`<div>
+                <b>${fmt.gpu(s.devices.find(d => d.gpu === r.gpu) || r)}</b>
+                <span>${fmt.dec(r.device_gbps,1)} <small>GB/s</small></span>
+                <span>${fmt.dec(r.fp32_tflops,1)} <small>TFLOPS</small></span>
+            </div>`)}</div>` : ''}
             ${running ? html`<p class="note" role="status">${s.task.events?.at(-1)?.message || s.task.message || '正在测量显卡算力和传输带宽。'}</p>` :
                 reason ? html`<p class="note">${reason} <a class="b sm" href="${manage ? '#runtime' : '#deploy'}">${manage ? '管理服务' : '调整部署'}</a></p>` :
-                html`<p class="small muted">${demo() || h?.demo ? '演示数据，不会调用本机显卡。' :
-                    h ? '已匹配本机标定。预算允许时，推荐和调优的主动选样可复用这组数据。' :
+                h ? '' : html`<p class="small muted">${demo() ? '演示数据，不会调用本机显卡。' :
                     s.hardware?.source === 'local' ? '上次标定与所选显卡或顺序不符，可按当前顺序重新测量。' :
                     '测量显卡算力与传输带宽，供推荐和调优选样使用。无需加载模型。'}</p>`}
-            ${h && !running ? nxDeploy.readings(h) : ''}`;
+            ${!running && (h || report) ? html`<div class="row between">
+                ${h ? nxDeploy.readings(h) : ''}
+                ${report ? html`<button id="obs-preview-hardware" class="b sm ghost">${h ? '贡献标定' : '上次标定报告'}</button>` : ''}
+            </div>` : ''}`;
     }
 
     // The server supplies the compatible changes. Keep the original only for this card order and preview.
@@ -360,13 +368,15 @@ nx.register('tuning', (() => {
         root.innerHTML = esc(html`<div class="g">
             <div class="c8 stack"><section class="p flat" id="tn-hardware" hidden></section>
                 <section class="p" id="tn-live" hidden></section><section class="p" id="tn-setup"></section><section class="p" id="tn-records"></section></div>
-            <div class="c4 stack sticky"><section class="p dark" id="tn-policy"></section>
+            <div class="c4 stack sticky"><section class="p flat" id="tn-benchmark" hidden></section>
+                <section class="p dark" id="tn-policy"></section>
                 <section class="p flat"><div class="ph"><span class="pi">i</span><h2>工作方式</h2><span class="en">PROTOCOL</span></div>
                     <ol class="tn-proto"><li><span><b>范围</b>Qwen4 和 Flash 支持单卡或双卡，Bonsai 支持单卡。Qwen4 三、四卡均衡方案可同题实测分层。</span></li>
                         <li><span><b>快速实测</b>自动选一个候选，以两轮总耗时为目标。</span></li>
                         <li><span><b>完整试验</b>自选目标、候选和时间预算，先预览再运行。</span></li>
                         <li><span><b>应用</b>两份独立复测都达标且输出一致，才可手动切换。</span></li></ol></section></div>
         </div>`);
+        nxObservatory.mount(root);
         root.addEventListener('click', event => {
             const b = event.target.closest('button');
             if (!b || b.disabled) return;
@@ -434,6 +444,7 @@ nx.register('tuning', (() => {
         const running = live(s), hardware = hardwarePanel(s);
         root.querySelector('#tn-hardware').hidden = !hardware || !!running;
         write(root.querySelector('#tn-hardware'), hardware);
+        nxObservatory.render(s);
         root.querySelector('#tn-setup').hidden = !!running;
         if (!running) write(root.querySelector('#tn-setup'), setup(s));
         root.querySelector('#tn-live').hidden = !running;
