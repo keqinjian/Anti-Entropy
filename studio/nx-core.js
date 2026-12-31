@@ -61,7 +61,8 @@ const L = {
         drain:'排空请求', resume:'恢复接单', trial_plan:'预览试验', trial:'运行试验', activate:'应用策略', rollback:'撤回策略',
         learning:'本地学习', chat:'发送请求', cancel:'取消任务', save_config:'保存配置', load_config:'载入配置',
         import_config:'导入偏好', delete_config:'删除配置', pick_weights:'选择权重',
-        check_weights:'核对权重', calibrate:'硬件标定', recommend:'比较方案', layout_trial:'分层实测'},
+        check_weights:'核对权重', calibrate:'硬件标定', recommend:'比较方案', layout_trial:'分层实测',
+        benchmark:'标准跑分', community:'社区经验'},
     models: {'qwen4-35b-a3b':'Qwen4 35B A3B', 'ternary-bonsai-2.5-27b':'Bonsai 27B', 'ternary-bonsai-2-2b':'Bonsai 2B',
         'qwen3.8-flash-next-q8g':'Flash Next Q8G'},
     endings: {stop:'完成', length:'达到上限', cancelled:'已取消', canceled:'已取消', error:'失败', tool_calls:'工具调用'},
@@ -77,13 +78,14 @@ const nx = (() => {
     const api = '/api/studio/v1/';
     const file = location.protocol === 'file:';
     const views = {};
-    const order = ['overview','deploy','runtime','tuning','archive'];
+    const order = ['overview','deploy','runtime','tuning','archive','observatory'];
     const meta = {
         overview:{sec:'SEC.00', title:'总览', en:'OVERVIEW', word:'ANTI-ENTROPY', sub:'逆熵'},
         deploy:{sec:'SEC.01', title:'部署', en:'DEPLOYMENT', word:'PRTS', sub:'SCHEDULER'},
         runtime:{sec:'SEC.02', title:'运行', en:'INFERENCE', word:'RUNTIME', sub:'LIVE'},
         tuning:{sec:'SEC.03', title:'调优', en:'CALIBRATION', word:'BUNNY 19C', sub:'PROJECT'},
         archive:{sec:'SEC.04', title:'档案', en:'ARCHIVE', word:'ARCHIVE', sub:'MEASURED'},
+        observatory:{sec:'SEC.03B', title:'观测站', en:'OBSERVATORY', word:'OBSERVATORY', sub:'COMMUNITY'},
         theme:{sec:'SEC.05', title:'外观', en:'APPEARANCE', word:'PALETTE', sub:'WORKSHOP'},
     };
     // Pages that need no engine state; the appearance page sits outside the rail.
@@ -236,7 +238,7 @@ const nx = (() => {
         return html`<div class="ban" data-tone="${running ? 'busy' : failed ? 'err' : 'ok'}">
             ${running ? html`<i class="spin"></i>` : ic(failed ? 'alert' : 'check')}
             <div><b>${L.actions[t.action] || t.action} · ${running ? '进行中' : failed ? (t.code === 'cancelled' ? '已取消' : '失败') : '完成'}</b>${message ? html`　<span class="muted">${message}</span>` : ''}</div>
-            ${running && ['trial','layout_trial'].includes(t.action) ? html`<button class="b sm dan" data-cancel-task="${t.id}">取消试验</button>` : ''}
+            ${running && ['trial','layout_trial','benchmark'].includes(t.action) ? html`<button class="b sm dan" data-cancel-task="${t.id}">取消任务</button>` : ''}
             ${running ? '' : html`<button class="nx-iconbtn" data-dismiss-task aria-label="收起">${ic('close')}</button>`}
         </div>`;
     }
@@ -305,7 +307,8 @@ const nx = (() => {
             void node.offsetWidth;
             node.classList.add('in');
         }
-        document.querySelectorAll('#nx-nav a').forEach(a => a.hash === '#' + view ? a.setAttribute('aria-current','page') : a.removeAttribute('aria-current'));
+        const section = view === 'observatory' ? 'tuning' : view;
+        document.querySelectorAll('#nx-nav a').forEach(a => a.hash === '#' + section ? a.setAttribute('aria-current','page') : a.removeAttribute('aria-current'));
         notice('');
         paint();
         window.scrollTo(0, 0);
@@ -444,6 +447,7 @@ const nx = (() => {
     function commandList() {
         const go = (id, label) => ({label, hint:meta[id].en, keys:id + meta[id].title, run:() => { location.hash = id; }});
         const list = order.map(id => go(id, '前往 · ' + meta[id].title));
+        list[order.indexOf('observatory')].keys += ' benchmark community 跑分 报告 贡献';
         list.push(
             {label:'新手引导', hint:'GUIDE', keys:'guide setup tutorial 首次部署', run:nxGuide.begin, off:!state},
             {label:'刷新状态', hint:'SYNC', keys:'refresh sync', run:sync},
@@ -503,7 +507,7 @@ const nx = (() => {
         $('nx-term-toggle').setAttribute('aria-expanded', open);
     }
     function help() {
-        const keys = [['Ctrl K', '指令面板：跳转、配色、服务操作'], ['Alt 0–4', '切换总览 / 部署 / 运行 / 调优 / 档案'],
+        const keys = [['Ctrl K', '指令面板：跳转、配色、服务操作'], ['Alt 0–5', '切换总览 / 部署 / 运行 / 调优 / 档案 / 观测站'],
             ['?', '打开这份快捷键一览'], ['Ctrl Enter', '部署页预览预算 · 运行页发送消息'], ['Esc', '关闭对话框或指令面板']];
         modal({title:'快捷键', sec:'KEYMAP', body:html`<dl class="keys">${keys.map(([k, v]) => html`<dt>${k.split(' ').map(x => html`<kbd>${x}</kbd>`)}</dt><dd>${v}</dd>`)}</dl>`});
     }
@@ -556,7 +560,7 @@ const nx = (() => {
             return;
         }
         if (document.querySelector('dialog[open]')) return;
-        if (event.altKey && /^[0-4]$/.test(event.key)) { event.preventDefault(); location.hash = order[Number(event.key)]; }
+        if (event.altKey && /^[0-5]$/.test(event.key)) { event.preventDefault(); location.hash = order[Number(event.key)]; }
         if (event.key === '?' && !event.target.closest('input, textarea, select, [contenteditable]')) { event.preventDefault(); help(); }
     });
     setInterval(() => write('nx-clock', fmt.clock()), 1000);

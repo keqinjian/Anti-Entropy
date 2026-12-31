@@ -20,7 +20,7 @@ C++20 / CUDA 本地推理引擎。可以混用不同型号的显卡，分别设�
 
 ## 安装
 
-下载 [Windows 预编译包](https://github.com/keqinjian/Anti-Entropy/releases/download/v0.1.0-preview.4/Anti-Entropy-v0.1.0-preview.4-windows-x64.zip)，完整解压，双击 **`Install.cmd`**。源码包会在本机编译。首次使用可能需要联网，安装系统组件前会询问。
+下载 [Windows 预编译包](https://github.com/keqinjian/Anti-Entropy/releases/download/v0.1.0-preview.5/Anti-Entropy-v0.1.0-preview.5-windows-x64.zip)，完整解压，双击 **`Install.cmd`**。源码包会在本机编译。首次使用可能需要联网，安装系统组件前会询问。
 
 首发模型为 **Qwen4 35B A3B**。首次打开 Studio，跟随「新手引导」一键下载 Qwen4 或选择本地权重。顶部的「?」可以重新打开引导。
 
@@ -29,6 +29,8 @@ C++20 / CUDA 本地推理引擎。可以混用不同型号的显卡，分别设�
 选好显卡和资源上限，点「测量并推荐」，或直接「预览预算」。通过后点「启动服务」，在「运行」页按 Ctrl+Enter 发送问题。常用部署可以保存到「配置库」。
 
 想先检查环境，运行 `.\Install.cmd -Doctor`。已有权重可用 `.\Install.cmd -Recommend balanced -Weights D:\models\Qwen4` 填入均衡档，再预览启动。想比较本机的实际速度，可做[首次实测调优](docs/preview.md#tune)。
+
+在[逆熵观测站](https://keqinjian.github.io/Anti-Entropy-Observatory/)查找相近配置的实测结果。也可以打开 Studio 的「观测站」，[测一测自己的机器](docs/preview.md#observatory)，自愿分享结果。
 
 [安装与排错](docs/preview.md) · [Qwen4 实测](docs/performance.md) · [HTTP 接入](docs/server.md) · [自动调优](tools/README-bunny.md)
 

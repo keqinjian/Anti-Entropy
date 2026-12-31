@@ -41,6 +41,20 @@ class RecommendApiTest(unittest.TestCase):
         self.check.assert_called_once_with(Path(self.app.config["weights"]), require_qwen4=True)
         probe.assert_not_called()
 
+    def test_public_projection_excludes_private_identity_and_draft(self):
+        cfg = dict(self.app.config, weights="", cores=4)
+        profile = dict(source="local", gpus=[1], cores=4, measured_unix=12345,
+                       rows=[dict(gpu=0, sm=89, device_gbps=440, fp32_tflops=21.557, pci="private")])
+        with patch.object(self.app.calibration, "measure", return_value=profile):
+            self.assertEqual(self.submit("calibrate", config=cfg)["status"], "done")
+        state = self.app.snapshot()
+        entry = state["observations"]["hardware"]
+        self.assertEqual(entry["report"]["gpus"], [dict(name="NVIDIA GPU", sm=89, vram_mib=16384,
+                         fp32_tflops=21.56, device_gbps=440, copy_gbps=None, mapped_gbps=None)])
+        for private in ("private", "01:00.0", "12345", "fixture", "weights", "csrf", "port"):
+            self.assertNotIn(private, entry["raw"])
+        self.assertFalse(state["community"]["enabled"])
+
     def test_measurement_is_weight_independent_and_does_not_replace_deployment(self):
         app = self.app
         empty = dict(app.config, weights="", cores=4)

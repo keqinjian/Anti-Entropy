@@ -1,0 +1,66 @@
+/* Observatory */
+.obs-preferences summary { cursor: pointer; color: var(--ink2); font-size: 13px }
+.obs-preferences[open] summary { padding-bottom: 14px; margin-bottom: 16px; border-bottom: 1px solid var(--line) }
+#obs-view { container-type: inline-size; overflow-wrap: anywhere }
+#obs-view .ph { flex-wrap: wrap }
+.obs-header { display: grid; grid-template-columns: minmax(220px, 1fr) minmax(0, 2fr); gap: var(--pad); align-items: center }
+.obs-header::before { border-color: var(--accent) }
+.obs-identity { display: flex; align-items: center; gap: 14px; min-width: 0 }
+.obs-identity svg { width: 72px; color: var(--accent); flex: none }
+.obs-identity h2 { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 4px 0; font: 700 21px/1.25 var(--f-disp) }
+.obs-identity .lab { color: var(--accent) }
+.obs-stats { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); row-gap: 16px }
+.obs-stats > div { padding-left: clamp(12px,1.6cqw,26px); border-left: 1px solid var(--line2) }
+.obs-stats .num { display: flex; align-items: baseline; flex-wrap: wrap; margin-top: 7px; font-size: clamp(23px,2.5cqw,34px); line-height: 1.1 }
+.obs-stats .num small { font: 500 11px var(--f-mono) }
+
+.obs-panels { display: grid; grid-template-columns: minmax(0,1.7fr) minmax(300px,1fr); gap: var(--gap) }
+.obs-controls, .obs-progress { margin-top: 16px }
+.obs-progress span { display: inline-flex; gap: 9px; align-items: center }
+.obs-progress .spin { flex: none }
+.obs-results, .obs-report { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line) }
+.obs-case { display: grid; grid-template-columns: auto minmax(0,1fr) 7ch 60px; gap: 12px; align-items: center; margin-top: 10px;
+    font: 500 12px var(--f-mono) }
+.obs-case b { text-align: right }
+.obs-case .tag { justify-content: center }
+.obs-report { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; justify-content: space-between }
+.obs-report > div { flex: 1 1 130px; min-width: 0 }
+.obs-report .lab { letter-spacing: .04em }
+.obs-report p { margin-top: 4px }
+.obs-switch::before { content: ""; width: 22px; height: 12px; border: 1px solid var(--line2);
+    background: linear-gradient(var(--ink3),var(--ink3)) left 2px center / 7px 7px no-repeat }
+.obs-switch[aria-checked="true"]::before { border-color: var(--accent);
+    background: linear-gradient(var(--accent-ink),var(--accent-ink)) right 2px center / 7px 7px no-repeat var(--accent) }
+
+.obs-preview { overflow-wrap: anywhere; grid-template-columns: minmax(0,1fr) }
+.obs-fields { border: 1px solid var(--line) }
+.obs-fields h3 { background: var(--panel2); font-size: 13px; padding: 8px 12px }
+.obs-fields dl { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 12px; padding: 12px }
+.obs-fields dt { font-size: 12px; color: var(--ink2) }
+.obs-fields dd { font: 600 13px/1.5 var(--f-mono); margin-top: 2px }
+.obs-raw { display: grid; gap: 6px; font-weight: 600 }
+.obs-preview textarea { min-width: 0; font: 12px/1.5 var(--f-mono); overflow-wrap: anywhere; white-space: pre-wrap }
+.obs-agreement { background: var(--panel2); padding: 16px; border-left: 3px solid var(--accent) }
+.obs-agreement label { display: flex; gap: 10px; margin: 14px 0; font-size: 13px; cursor: pointer }
+.obs-agreement input { margin-top: 2px }
+
+@container (max-width: 960px) {
+    .obs-header { grid-template-columns: minmax(0,1fr) }
+    .obs-stats > div:first-child { padding-left: 0; border-left: 0 }
+    .obs-identity svg { width: 56px }
+}
+@container (max-width: 750px) {
+    .obs-panels { grid-template-columns: minmax(0,1fr) }
+}
+@container (max-width: 540px) {
+    .obs-stats { grid-template-columns: repeat(2,minmax(0,1fr)) }
+    .obs-stats > div:nth-child(3) { padding-left: 0; border-left: 0 }
+    .obs-case { gap: 6px }
+    .obs-identity svg { width: 42px }
+    .obs-identity h2 { font-size: 18px }
+    .obs-panels .tag { white-space: normal }
+}
+@media (max-width: 600px) {
+    .obs-fields dl { grid-template-columns: repeat(2,minmax(0,1fr)) }
+    .obs-agreement { padding: 12px }
+}

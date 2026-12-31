@@ -41,7 +41,7 @@ nx.register('tuning', (() => {
         const manage = clean && !idle(s);
         return html`<div class="ph"><span class="pi">HW</span><h2>硬件标定${demo() || h?.demo ? ' · 模拟' : ''}</h2>
                 ${clean && cards ? html`<span class="small muted">${cards}</span>` : ''}
-                ${s.capabilities.calibrate ? html`<div class="tools"><button class="b sm" id="tn-calibrate"
+                ${s.capabilities.calibrate ? html`<div class="tools"><a href="#observatory" class="b sm">${ic('observatory')} 观测站</a><button class="b sm" id="tn-calibrate"
                     ${attr('disabled', nx.busy() || reason)}>${ic('settings')} ${running ? '标定中…' : h ? '重新标定' : '标定所选显卡'}</button></div>` : ''}
             </div>
             ${running ? html`<p class="note" role="status">${s.task.events?.at(-1)?.message || s.task.message || '正在测量显卡算力和传输带宽。'}</p>` :
@@ -229,7 +229,7 @@ nx.register('tuning', (() => {
     }
     function runLayouts(s) {
         const config = structuredClone(s.config), key = setupKey(s);
-        nx.confirm('开始分层实测', '将在所选显卡上依次启动最多 3 个临时服务，完成对照后自动卸载。期间请暂停其它 GPU 任务。',
+        nx.confirm('开始分层实测', '依次对照均衡、标定或手选、可用的社区候选及主卡独立方案。最多启动 4 个临时服务，逐个加载并卸载。期间请暂停其它 GPU 任务。',
             '开始实测', () => nx.act('layout_trial', {config}, t => {
                 if (t.status === 'done') layoutResult = {key, runs:t.result.runs};
             }));

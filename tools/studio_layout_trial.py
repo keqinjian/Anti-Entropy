@@ -42,6 +42,17 @@ def layouts(app, config, rows, changed):
             if (candidate.plan["stages"] != base.plan["stages"]
                     and (fixed or partition.preserves(base.plan, candidate.plan))):
                 choices.append((title, candidate))
+    advice = app.observatory.advice(base.config, probe[0], rows)
+    cuts = advice and advice["cuts"]
+    if cuts and all(cuts != [s["end"] for s in item.plan["stages"][:-1]] for _, item in choices):
+        try:
+            other = preview(partition.fixed(base.config, cuts))
+        except native.Error as exc:
+            if native.explain(exc).code != "budget_shortfall":
+                raise
+        else:
+            if partition.preserves(base.plan, other.plan):
+                choices.append(("社区候选", other))
     # Keep the same primary, CPU budget and precision. Never trade extra RAM
     # or host streaming for a nominally feasible single-device alternative.
     first = config["gpus"][0]
