@@ -423,7 +423,8 @@ class Studio:
             cfg, notes = library.migrate(data.get("preset"))
         if weights:
             target = native.local_path(str(weights))
-            if action == "load_config" and target != Path(cfg["weights"]):
+            # Windows may return a short (8.3) path for the same model.
+            if action == "load_config" and (not cfg["weights"] or target != native.local_path(cfg["weights"])):
                 native.reset_kv(cfg, notes)
                 if cfg["inference"] or cfg["codec_policy"] != "baseline":
                     cfg.update(inference={}, codec_policy="baseline")

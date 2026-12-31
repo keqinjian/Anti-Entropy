@@ -73,7 +73,9 @@ class StudioTest(unittest.TestCase):
         with patch.object(studio_runtime, "inventory", return_value=("fixture +server", cards, HOST)):
             app = studio_server.Studio(self.ae, self.root)
         opts = dict(model_id=studio_runtime.FLASH, graph=True, checkpoint_mib=512, draft_dir=str(self.root))
-        cfg = dict(self.cfg, inference=opts, codec_policy="phase", kv_format="adaptive",
+        (self.root / "alias").mkdir()
+        cfg = dict(self.cfg, weights=str(self.root / "alias" / ".." / self.model.name),
+                   inference=opts, codec_policy="phase", kv_format="adaptive",
                    gpus=[dict(gpu=i, vram_mib=6500) for i in (0, 1)])
         app.store.save("RT", cfg, studio_runtime.FLASH, cards)
         app.preset("load_config", dict(name="RT"), self.model)
