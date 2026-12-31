@@ -17,7 +17,7 @@ window.nxDemo = (() => {
         dual_profiles:['wide-cache','compact','prefill-helper','primary'], trial_min_context:8192, api_key:'local',
         codec_policies:['baseline','residency','representation','joint','phase','mapped'], cpu_gate_option:true, batch_verify_option:true,
         replica_option:true, triple_replica_option:false, prefill_helper:true, prefill_cuts:true, performance_mode:'staged', draft_lookup_max:30,
-        has_nextn:true, recommend:true, quick:true, quick_min_context:8192};
+        has_nextn:true, recommend:true, quick:{seconds:180, max_runs:6, goal:'complete'}, quick_min_context:8192};
     const RESIDENT = {baseline:28, residency:34, representation:31, joint:36, phase:40, mapped:26};
     const config = {weights:WEIGHTS, gpus:[{gpu:0, vram_mib:21504}, {gpu:1, vram_mib:14336}], ram_mib:49152, pinned_mib:4096, reserve_mib:512,
         cores:12, context:32768, max_tokens:8192, parallel:2, goal:'balanced', port:0, inference:{}, kv_pool_tokens:0, kv_format:'f32', codec_policy:'baseline'};
@@ -161,9 +161,11 @@ window.nxDemo = (() => {
         const boost = Math.random() < .25 ? 1.35 : 1;
         const rate = (165 + Math.random() * 95) * boost;
         const thinking = args.reasoning_effort ? 60 + Math.round(Math.random() * 120) : 0;
-        let text = args.response_format ? JSON.stringify({answer:'逆熵把权重按层分配到所选显卡', layers:LAYERS, gpus:state.service.config.gpus.length, ok:true}) :
+        const answer = {answer:'逆熵把权重按层分配到所选显卡', layers:LAYERS, gpus:state.service.config.gpus.length, ok:true};
+        const text = args.response_format ? JSON.stringify(args.response_format === 'json_array' ? [answer] : answer) :
             replies[(args.text.length + (args.history?.length || 0)) % replies.length];
-        const total = Math.min(args.max_tokens, thinking + Math.round(text.length / 1.3));
+        const needed = thinking + Math.round(text.length / 1.3);
+        const total = Math.min(args.max_tokens, needed);
         const r = {id:req, status:'queued', input_tokens:input, cached_tokens:cached, prefilled_tokens:0, output_tokens:0, max_tokens:args.max_tokens,
             elapsed_ms:0, decode_tps:null, reasoning_tokens:0};
         const t0 = now();
@@ -174,6 +176,10 @@ window.nxDemo = (() => {
             if (task.status !== 'running') return false;
             const ms = t - t0;
             r.elapsed_ms = ms;
+            if (r.status === 'cancelling') {
+                done(task, r, 'cancelled', ms);
+                return false;
+            }
             if (ms < 120) return true;
             r.status = 'running';
             const fresh = input - cached, prefill = Math.max(150, fresh / 5.2);
@@ -185,11 +191,11 @@ window.nxDemo = (() => {
             r.reasoning_tokens = Math.min(thinking, r.output_tokens);
             const visible = Math.max(0, r.output_tokens - thinking);
             task.result.thinking = r.output_tokens < thinking;
-            const chars = visible >= total - thinking ? text.length : Math.floor(visible * 1.3);
+            const chars = r.output_tokens >= needed ? text.length : Math.floor(visible * 1.3);
             task.result.text = text.slice(0, chars);
             if (chars && first == null) first = task.result.first_answer_ms = ms;
             if (r.output_tokens < total) return true;
-            const reason = total < thinking + Math.round(text.length / 1.3) ? 'length' : 'stop';
+            const reason = total < needed ? 'length' : 'stop';
             done(task, r, reason, ms);
             return false;
         };
@@ -213,6 +219,10 @@ window.nxDemo = (() => {
 
     function trial(args) {
         const task = begin('trial', '准备试验');
+        if (args.quick) {
+            task.quick = true;
+            args = {...args, ...caps.quick};
+        }
         const order = state.trial_plan?.screening_order || ['v2', 'wide-cache', 'compact'];
         const steps = ['载入基线 ' + order[0], '选拔 · 首问与追问', '载入候选 ' + order[1], '选拔 · 首问与追问', '留出甲 · 候选先测', '留出乙 · 基线先测', '汇总判定'];
         const t0 = now();
@@ -230,7 +240,7 @@ window.nxDemo = (() => {
                     validation:[{score:1.061, matched:true}, {score:1.047, matched:true}]} :
                     {status:'incomplete', challenger:order[1], screening:{[order[1]]:{score:1.07, matched:true}}, validation:[]}};
             state.bunny.trials.unshift(record);
-            finish(task, null, '试验完成');
+            finish(task, {trial:record.trial}, '试验完成');
             return false;
         });
         return task;
@@ -246,6 +256,7 @@ window.nxDemo = (() => {
                     const p = planFor(c);
                     state.config = structuredClone(c);
                     state.plan = p;
+                    state.service.restart_required = !!state.service.config && nxDeploy.key(c) !== nxDeploy.key(state.service.config);
                     state.codec_baseline = p.codec_policy !== 'baseline' ? planFor({...c, codec_policy:'baseline', inference:{}}) : null;
                     state.prefill_advice = p.prefill_helper && c.gpus.length > 2 ? {input_tokens:24576, window:4096, prompt_ms:3820,
                         original:c.inference.cuts || null, candidates:[{cuts:[14, 26], estimated_prompt_ms:3310, estimated_saving_ms:510}]} : null;
@@ -281,12 +292,7 @@ window.nxDemo = (() => {
         chat,
         cancel:({id:target}) => {
             const r = state.requests.find(x => x.id === target);
-            if (r) {
-                const t = state.task;
-                r.status = 'cancelling';
-                after(300, () => { jobs.splice(jobs.indexOf(r.job), 1); if (t?.action === 'chat') done(t, r, 'cancelled', r.elapsed_ms); });
-                return null;
-            }
+            if (r) { r.status = 'cancelling'; return null; }
             if (state.task?.id === target && state.task.action === 'trial') {
                 state.task.events.push({message:'已取消，保留原方案'});
                 fail(state.task, '试验已取消', 'cancelled');

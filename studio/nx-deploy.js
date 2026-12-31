@@ -15,6 +15,7 @@ const nxDeploy = (() => {
     const base = s => draft || s.config;
     const clean = s => !review && key(base(s)) === key(s.config);
     const current = s => Boolean(s.plan && !planning && clean(s));
+    const launchable = s => s.capabilities.server && current(s) && nxFacts.canStart(s) && !nxOpt.problem(s, s.config);
     const ceiling = (d, reserve) => Math.max(1, Math.floor((d.free_bytes ?? d.vram_bytes) / 2**20) - (reserve || 0));
     const maxMib = d => Math.floor(d.vram_bytes / 2**20);
     const idOf = (s, c) => c.weights === s.config.weights ? nxOpt.modelOf(s) : null;
@@ -346,8 +347,14 @@ const nxDeploy = (() => {
     }
     function start() {
         const s = nx.state;
-        if (!current(s) || !nxFacts.canStart(s) || nx.busy() || nxOpt.problem(s, s.config)) return;
-        const go = () => nx.act('start', {config:s.config}, task => { if (task.status === 'done' && nx.view === 'deploy') location.hash = 'runtime'; });
+        if (!s || nx.busy() || !launchable(s)) return;
+        const go = () => {
+            if (!nx.state || !launchable(nx.state) || key(nx.state.config) !== key(s.config))
+                return nx.notice('部署方案已变化，请重新核对预算。');
+            nx.act('start', {config:s.config}, task => {
+                if (task.status === 'done' && nx.view === 'deploy') location.hash = 'runtime';
+            });
+        };
         const model = s.plan.model_id;
         if (nxOpt.experimental(model))
             nx.confirm('启动实验性模型', `${modelName(model)} 的硬件兼容性、精度和多轮对话仍在验证。此次启动沿用已预览的配置。`, '继续启动', go);
@@ -797,9 +804,9 @@ const nxDeploy = (() => {
         if (nx.view === 'deploy') nxGuide.render(s);
     }
 
-    return {mount, render, picked, quote, start, current, clean, key, base, commands:s => !s ? [] : [
+    return {mount, render, picked, quote, start, current, launchable, clean, key, base, commands:s => !s ? [] : [
         {label:'预览预算', hint:'PLAN', keys:'plan preview budget', run:() => { location.hash = 'deploy'; setTimeout(quote); }, off:nx.busy()},
-        {label:'启动服务', hint:'START', keys:'start launch', run:start, off:!current(s) || !nxFacts.canStart(s) || nx.busy()},
+        {label:'启动服务', hint:'START', keys:'start launch', run:start, off:!launchable(s) || nx.busy()},
         {label:'打开配置库', hint:'LIBRARY', keys:'library preset config import export 导入 导出', run:() => { location.hash = 'deploy'; setTimeout(library); }},
         {label:'模型与实验性功能', hint:'MODELS', keys:'model catalog experimental 模型', run:() => nxOpt.modelsDialog(s, base(s))},
         {label:'选择压缩与驻留策略', hint:'POLICY', keys:'policy codec residency 驻留 策略', run:() => { location.hash = 'deploy'; setTimeout(() => option('policy')); },

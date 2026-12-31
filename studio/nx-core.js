@@ -13,11 +13,11 @@ function esc(value) {
 function html(strings, ...values) {
     return {[MARKUP]: strings.reduce((s, part, i) => s + part + (i < values.length ? esc(values[i]) : ''), '')};
 }
-function write(target, content) {
+function write(target, content, fresh = false) {
     const node = typeof target === 'string' ? $(target) : target;
     if (!node) return;
     const text = esc(content);
-    if (node.nxRendered === text) return;
+    if (!fresh && node.nxRendered === text) return;
     const focus = node.contains(document.activeElement) && document.activeElement.id;
     node.innerHTML = text;
     node.nxRendered = text;
@@ -175,15 +175,17 @@ const nx = (() => {
         }
         for (const def of Object.values(views)) def.observe?.(state);
         const t = state?.task;
-        if (t && t.status !== 'running' && callbacks.has(t.id)) {
-            const done = callbacks.get(t.id);
-            callbacks.delete(t.id);
-            done(t);
+        // Studio exposes one task at a time. A second tab can replace a finished
+        // task before this tab polls it. Release its preview lock in that case.
+        if (state) for (const [id, done] of callbacks) {
+            if (id === t?.id && t.status === 'running') continue;
+            callbacks.delete(id);
+            done(id === t?.id ? t : {status:'error', message:'工作台已有新任务，请重新确认配置。'});
         }
         schedule();
         paint();
     }
-    async function act(action, args = {}, done) {
+    async function act(action, args = {}, done, accepted) {
         if (!state || posting || (busy() && action !== 'cancel')) return null;
         posting = action;
         poll?.abort();
@@ -198,6 +200,7 @@ const nx = (() => {
             });
             id = reply.task_id;
             if (done) callbacks.set(id, done);
+            accepted?.(id);
         } catch (error) {
             const message = error.name === 'TimeoutError' ? '提交超时，请刷新状态后再操作。' : error.message;
             notice(message);
@@ -313,9 +316,11 @@ const nx = (() => {
         const dialog = $('nx-modal');
         write('nx-modal-sec', sec);
         write('nx-modal-title', title);
-        $('nx-modal-body').onclick = null;
-        write('nx-modal-body', body);
-        write('nx-modal-actions', actions.map((a, i) => html`<button class="b ${a.cls || ''}" data-modal-action="${i}">${a.label}</button>`));
+        // A fresh dialog must discard edits and listeners from its previous opening.
+        const content = $('nx-modal-body');
+        content.onclick = content.onkeydown = null;
+        write(content, body, true);
+        write('nx-modal-actions', actions.map((a, i) => html`<button class="b ${a.cls || ''}" data-modal-action="${i}">${a.label}</button>`), true);
         dialog.style.width = wide ? 'min(94vw, 820px)' : '';
         $('nx-modal-actions').onclick = event => {
             const button = event.target.closest('[data-modal-action]');
@@ -325,7 +330,7 @@ const nx = (() => {
             action.run?.();
         };
         if (!dialog.open) dialog.showModal();
-        $('nx-modal-body').scrollTop = 0;
+        content.scrollTop = 0;
         return dialog;
     }
     const confirm = (title, text, label, run, cls = 'pri') =>
@@ -440,6 +445,7 @@ const nx = (() => {
         const go = (id, label) => ({label, hint:meta[id].en, keys:id + meta[id].title, run:() => { location.hash = id; }});
         const list = order.map(id => go(id, '前往 · ' + meta[id].title));
         list.push(
+            {label:'新手引导', hint:'GUIDE', keys:'guide setup tutorial 首次部署', run:nxGuide.begin, off:!state},
             {label:'刷新状态', hint:'SYNC', keys:'refresh sync', run:sync},
             {label:'重新探测设备', hint:'PROBE', keys:'probe gpu device', run:() => act('refresh'), off:!state || busy()},
             {label:'切换配色', hint:'PALETTE', keys:'theme palette color', run:choosePalette},
@@ -544,7 +550,11 @@ const nx = (() => {
     });
     document.addEventListener('keydown', event => {
         if (event.isComposing) return;
-        if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); openCommands(); return; }
+        if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+            event.preventDefault();
+            if (!$('nx-modal').open) openCommands();
+            return;
+        }
         if (document.querySelector('dialog[open]')) return;
         if (event.altKey && /^[0-4]$/.test(event.key)) { event.preventDefault(); location.hash = order[Number(event.key)]; }
         if (event.key === '?' && !event.target.closest('input, textarea, select, [contenteditable]')) { event.preventDefault(); help(); }

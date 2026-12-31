@@ -20,7 +20,7 @@ C++20 / CUDA 本地推理引擎。可以混用不同型号的显卡，分别设�
 
 ## 安装
 
-下载 [Windows 预编译包](https://github.com/keqinjian/Anti-Entropy/releases/download/v0.1.0-preview.2/Anti-Entropy-v0.1.0-preview.2-windows-x64.zip)，完整解压，双击 **`Install.cmd`**。源码包会在本机编译。首次使用可能需要联网，安装系统组件前会询问。
+下载 [Windows 预编译包](https://github.com/keqinjian/Anti-Entropy/releases/download/v0.1.0-preview.3/Anti-Entropy-v0.1.0-preview.3-windows-x64.zip)，完整解压，双击 **`Install.cmd`**。源码包会在本机编译。首次使用可能需要联网，安装系统组件前会询问。
 
 首发模型为 **Qwen4 35B A3B**。首次打开 Studio，跟随「新手引导」一键下载 Qwen4 或选择本地权重。顶部的「?」可以重新打开引导。
 

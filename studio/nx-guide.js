@@ -32,12 +32,13 @@ const nxGuide = (() => {
     }
     function begin() {
         const s = nx.state;
+        if (!s) return;
         remember(false);
         if (!nxFacts.canStart(s)) return move(5);
         move(page && page < 5 ? page : nxDeploy.current(s) ? 4 : 1);
     }
     help.onclick = () => {
-        if (root.hidden) return begin();
+        if (root.hidden || (nx.view === 'overview' && ready(nx.state))) return begin();
         if (root.getBoundingClientRect().bottom < help.getBoundingClientRect().bottom) return root.scrollIntoView();
         close();
     };
@@ -111,15 +112,16 @@ const nxGuide = (() => {
                 ${i+1 === page ? html`aria-current="step"` : ''}>
                 <b>${i+1 < page ? ic('check') : '0'+(i+1)}</b><span>${label}<small>${stats[i]}</small></span>
                 ${i+1 < page ? ic('arrow') : ''}</button></li>`)}</ol>
-            ${valid && page > 1 ? html`<div class="ng-proof">${ic('check')}${report.tensors ? report.quantization + ' · ' + report.tensors + ' 个张量' : 'GGUF 文件头通过检查'}
+            ${valid && !report.demo && page > 1 ? html`<div class="ng-proof">${ic('check')}${report.tensors ? report.quantization + ' · ' + report.tensors + ' 个张量' : 'GGUF 文件头通过检查'}
                 <small>${report.shards} 个文件 · ${fmt.mibGiB(report.total_mib)} GiB</small></div>` : ''}
             ${skip('切换到完整部署')}
         </div>`;
     }
     function chat(s) {
-        const t = s.task, online = s.service.status === 'ok';
-        if (t?.action === 'chat' && t.status === 'done' && t.result?.text) receipt = t.result;
-        const row = receipt && s.recent.find(r => r.id === receipt.request_id);
+        const online = s.service.status === 'ok';
+        if (receipt && receipt.incarnation !== s.service.incarnation) receipt = null;
+        if (receipt && !receipt.row) receipt.row = s.recent.find(r => r.id === receipt.request_id);
+        const row = receipt?.row;
         return html`<div class="ng-chat"><div class="ng-mark">${row ? '引导完成' : '新手引导'} <span> / 05 OF 05</span></div>
             ${skip(row ? '完成引导' : '退出引导')}
             <h2 id="ng-title" tabindex="-1">${row ? '你的模型已答复' : online ? '发送第一条消息' : L.service[s.service.status]}</h2>
@@ -154,7 +156,10 @@ const nxGuide = (() => {
     function check() {
         const path = nxDeploy.base(nx.state).weights;
         if (!path || nx.busy()) return;
-        if (window.nxDemo?.active) return move(2);
+        if (window.nxDemo?.active) {
+            report = {path,status:'ok',model_id:nxOpt.QWEN,demo:true};
+            return move(2);
+        }
         nx.act('check_weights',{weights:path}, task => {
             if (page !== 1 || nx.view !== 'deploy' || hidden || path !== nxDeploy.base(nx.state).weights) return;
             report = {path,...(task.status === 'done' ? task.result : {message:task.message})};
@@ -193,8 +198,7 @@ const nxGuide = (() => {
         if (action === 'compare') return $('dp-recommend').click();
         if (action === 'preview') return nxDeploy.quote();
         if (action === 'start') return nxDeploy.start();
-        if (action === 'recent') return Array.from(document.querySelectorAll('#rt-recent [data-recent]'))
-            .find(b => b.dataset.recent === receipt.request_id)?.click();
+        if (action === 'recent') return nxXray.detail(receipt.row);
         const area = $('rt-prompt');
         if (action.startsWith('sample')) {
             if (area.value && !samples.includes(area.value)) nx.notice('已保留你输入的内容。清空输入框后即可填入示例。');
@@ -217,5 +221,11 @@ const nxGuide = (() => {
         else if (field.closest('#dp-budget')) move(3);
         else close();
     }
-    return {render, advance, adopted, quoted, reveal};
+    function answered(s) {
+        if (!hidden && page === 5) {
+            const {request_id, first_answer_ms} = s.task.result;
+            receipt = {request_id, first_answer_ms, incarnation:s.service.incarnation};
+        }
+    }
+    return {begin, render, advance, adopted, quoted, reveal, answered};
 })();

@@ -898,6 +898,8 @@ dialog::backdrop { background: color-mix(in srgb, var(--rail) 55%, transparent);
 .stamp small { font: 700 8px/1.6 var(--f-mono); letter-spacing: .2em }
 
 /* Responsive */
+#tn-quick { white-space: normal; text-align: left; line-height: 1.5 }
+#tn-quick .ic { flex: none }
 @media (max-width: 1240px) {
     .c3,.c4,.c5,.c6,.c7,.c8 { grid-column: 1 / -1 }
     .sticky { position: static }

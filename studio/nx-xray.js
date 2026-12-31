@@ -135,7 +135,7 @@ const nxXray = (() => {
         nx.modal({title:'请求详情', sec:'RECEIPT · ' + fmt.short(r.id), wide:true, body:receiptBody(r, s)});
         $('nx-modal-body').onclick = event => {
             const id = event.target.closest('[data-xray]')?.dataset.xray;
-            if (id) xray(nx.state.recent, id);
+            if (id) xray(s.recent.includes(r) ? s.recent : [r], id);
         };
     }
 
