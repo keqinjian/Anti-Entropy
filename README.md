@@ -4,9 +4,23 @@ C++20 / CUDA 本地推理引擎。可以混用不同型号的显卡，分别设�
 
 **v0.1 技术预览** · Windows x64 · NVIDIA GPU
 
+## Why Anti-Entropy
+
+**手边的硬件，还能跑多快？**
+
+同一份显存，该留给上下文、常用专家，还是投机解码？
+
+用 RTX 4070 SUPER 跑 Qwen4 35B A3B UD-Q6_K_XL，给引擎 7 GiB 显存和 26 GiB 主存。关掉两步草稿，腾出的空间能多放 402 个专家。六次请求中，解码搬运量从 559 GiB 降到 174 GiB，速度从 **13.8 提到 31.7 tok/s**，逐条输出相同。
+
+逆熵把压缩、搬运和计算放在一起设计。权重尽量以紧凑形式传输，在计算时按需展开。不同代的显卡可以分担预填和生成，显存放不下的权重由主存和磁盘接力。哪些取舍值得做，交给本机实测。
+
+同一套权重在 RTX 4090 48 GiB 上，给引擎 44 GiB 显存，开启 Boost，单路首轮预填 **8,740 tok/s**，解码 **310.4 tok/s**。[实测条件、严格档对照与复现方法](docs/performance.md)
+
+我们想做一款**属于每个研究者的推理引擎**。你有自由决定资源上限和计算精度，也可以让[自己的 Agent](examples/bunny/README.md) 提出新策略，交给逆熵在本机验证。是否采用、何时撤回，由你决定。个人方案与引擎源码分开保存。
+
 ## 安装
 
-完整解压，双击 **`Install.cmd`**。有预编译程序时直接使用，源码包会在本机编译。首次使用可能需要联网，安装系统组件前会询问。
+下载 [Windows 预编译包](https://github.com/keqinjian/Anti-Entropy/releases/tag/first-public-snapshot)，完整解压，双击 **`Install.cmd`**。源码包会在本机编译。首次使用可能需要联网，安装系统组件前会询问。
 
 首发模型为 **Qwen4 35B A3B**。请准备 [Unsloth UD-Q6_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c/UD-Q6_K_XL) 的两片 GGUF，共 48.63 GiB，已含 Q8_0 嵌入表。将两片放在同一目录，在 Studio「部署」页选择该目录，或将目录拖到 `Install.cmd`。
 
