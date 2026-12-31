@@ -250,25 +250,51 @@ nx.register('runtime', (() => {
         render(nx.state);
         root.querySelector('#rt-prompt').focus();
     }
-    function detail(r) {
-        const s = nx.state, row = (k, v) => v == null || v === '' ? '' : html`<dt>${k}</dt><dd>${v}</dd>`;
-        nx.modal({title:'请求计时', sec:'RECEIPT · ' + fmt.short(r.id), wide:true, body:html`
-            <div class="metrics" style="margin-bottom:16px">
-                <div><span class="lab">${r.reasoning_tokens > 0 ? '首段（含思考）' : '首个片段'}</span><span class="num md">${fmt.num(r.first_visible_ms)}<small>ms</small></span></div>
-                <div><span class="lab">预填</span><span class="num md">${fmt.dec(r.prefill_tps, 1)}<small>tok/s</small></span></div>
-                <div><span class="lab">生成</span><span class="num md">${fmt.dec(r.decode_tps, 1)}<small>tok/s</small></span></div>
-                <div><span class="lab">总耗时</span><span class="num md">${fmt.sec(r.total_ms)}<small>s</small></span></div></div>
-            <dl class="kv">
-                ${row('请求 ID', r.id)}${row('结束', L.endings[r.reason] || r.reason)}
-                ${row('输入 / 命中 / 输出', `${fmt.num(r.input_tokens)} / ${fmt.num(r.cached_tokens)} / ${fmt.num(r.output_tokens)} token`)}
-                ${r.reasoning_tokens > 0 ? row('其中思考', fmt.num(r.reasoning_tokens) + ' token') : ''}
-                ${row('排队 / 模型首 token', `${fmt.num(r.queue_ms)} / ${fmt.num(r.model_first_ms)} ms`)}
-                ${row('预填 / 生成', `${fmt.num(r.prompt_ms)} / ${fmt.num(r.decode_ms)} ms`)}
-                ${r.proposed > 0 ? row('草稿采纳 / 提议', `${fmt.num(r.accepted)} / ${fmt.num(r.proposed)} token`) : ''}
-                ${r.handoff_bytes > 0 ? row('跨卡交接', `${fmt.mem(r.handoff_bytes)} · ${fmt.dec(r.handoff_ms)} ms`) : ''}
-                ${r.expert_h2d_bytes > 0 ? row('专家上传', fmt.mem(r.expert_h2d_bytes)) : ''}
-                ${fmt.finite(r.replica) && s.service.plan?.replicas ? row('副本', 'ABC'[r.replica]) : ''}
-            </dl>`});
+    function apiInfo() {
+        const svc = nx.state.service, external = nx.state.capabilities.api_key === 'external';
+        nx.modal({title:'接入本机 API', sec:'CLIENT', body:html`<dl class="kv">
+                <dt>API 地址</dt><dd><code>http://127.0.0.1:${svc.port}/v1</code></dd>
+                <dt>模型 ID</dt><dd><code>${svc.model || '等待服务就绪'}</code></dd>
+                <dt>对话接口</dt><dd><code>POST /v1/chat/completions</code></dd></dl>
+            <p class="note">本页只发送文本，不上传图片或调用工具。其他客户端可按模型能力接入。</p>
+            ${svc.plan?.batch_verify ? html`<p class="note">本页一次发送一笔。多个 API 请求同时生成时，引擎可联合验证各路候选，实际批次见请求详情。</p>` : ''}
+            <p class="note">${external ? '请在客户端使用启动 Studio 前提供的凭据。' :
+                '本次使用临时凭据。需要外部接入时，在终端设置 AE_API_KEY，并用 Install.cmd -UseApiKey 重启 Studio。'}</p>`,
+            actions:[{label:'复制地址', run:() => nx.copy(`http://127.0.0.1:${svc.port}/v1`)}, {label:'完成', cls:'pri'}]});
+    }
+    function stopService() {
+        const svc = nx.state.service, key = serviceKey;
+        const text = svc.status === 'unloaded' ? '模型已卸载。停止后将关闭本机 API 地址。' :
+            svc.active || svc.queued || svc.counting ? '停止接单，等在途请求完成后释放模型并关闭本机 API。排空超时可稍后重试。' :
+            '释放模型并关闭本机 API。若要保留地址，可选择「卸载模型」。';
+        nx.confirm('停止服务', text, '停止服务', () => {
+            if (key !== serviceKey) return nx.notice('服务已变化，请核对当前模型后再停止。');
+            nx.act('stop');
+        }, 'dan');
+    }
+    // Read-only view of the plan the running process was started with.
+    function budget(s) {
+        const svc = s.service, plan = svc.plan, c = svc.config;
+        if (!plan || !c || svc.status === 'unloaded') return '';
+        const lanes = plan.replicas ? nxOpt.replicaLabel(c.inference || {}) : plan.flash_duet === true ? '双流交错' : plan.flash_duet === false ? '已退回单路' : fmt.num(plan.parallel ?? c.parallel) + ' 路';
+        const view = {...s, plan, config:c, codec_baseline:null};
+        const status = nxOpt.status(view);
+        const facts = nxOpt.duetFacts(plan) || [plan.kv_pool_tokens > 0 ? ['共享 KV 池', `${fmt.num(plan.parallel)} 路共用 ${fmt.num(plan.kv_pool_tokens)} token`] :
+            ['上下文', `${fmt.num(plan.context_per_lane ?? c.context)} token × ${fmt.num(plan.parallel ?? c.parallel)} 路`]];
+        const stages = (plan.stages || []).map(x => {
+            const grant = c.gpus.find(g => g.gpu === x.gpu), d = s.devices.find(v => v.gpu === x.gpu), limit = (grant?.vram_mib || 0) * 2**20;
+            return {x, d, limit, order:c.gpus.findIndex(g => g.gpu === x.gpu)};
+        });
+        return html`<details class="fold" id="rt-budget-fold" ${attr('open', plan.flash_duet === false)}>
+            <summary>服务启动计划 · ${lanes} · 计划显存 ${fmt.gib(plan.vram_bytes)} GiB</summary>
+            <dl class="kv">${facts.map(([k, v]) => html`<dt>${k}</dt><dd>${v}</dd>`)}
+                ${status ? html`<dt>${status.label}</dt><dd>${status.text}</dd>` : ''}
+                <dt>计算档</dt><dd>${!plan.matmul || plan.matmul === 'strict' ? '日用 · 严格' : plan.matmul === 'flash-iq' ? 'Flash Boost · 实验' : '高性能 · 实验'}</dd></dl>
+            <div class="rt-place">${stages.map(({x, d, limit, order}) => html`<div>
+                <div class="row between small"><span>GPU ${x.gpu} · ${fmt.gpu(d)}${fmt.finite(x.begin) ? ` · L${x.begin}–${x.end - 1}` : ''}${fmt.finite(x.replica) ? ' · ' + 'ABC'[x.replica] : ''}</span>
+                    <span class="mono">${fmt.gib(x.bytes)} / ${fmt.gib(limit)} GiB</span></div>
+                <div class="bar"><i class="gc gc${Math.max(0, order) % 4}" style="width:${fmt.pct(x.bytes, limit)}%"></i></div></div>`)}</div>
+            ${nxOpt.storage(view, c)}</details>`;
     }
 
     // ---------- gauge ----------
@@ -348,15 +374,18 @@ nx.register('runtime', (() => {
             loading:'正在装载模型。', unloading:'正在释放模型资源。',
             error:s.diagnostics.find(d => d.level === 'error')?.message || '暂时无法取得服务状态，请查看诊断。',
         };
-        const matmul = svc.plan?.matmul;
+        const plan = svc.plan, tier = plan && [nxOpt.QWEN, nxOpt.FLASH].includes(plan.model_id) ? (nxOpt.mixed(svc.config || {}) ? '高性能 · 实验' : '日用 · 严格') : '';
+        const pilot = plan?.prefill_helper?.following?.length ? nxOpt.pilot(2 + plan.prefill_helper.following.length) : '';
         const mood = st === 'loading' || st === 'unloading' ? 'load' : nxFacts.fan(s) || (st === 'error' ? 'err' : 'off');
         return html`<div class="svc-art">${nxHw.emblem(mood)}</div>
             <div class="state"><span class="tag ${st === 'ok' ? 'acc' : 'solid'}" data-tone="${L.serviceTone[st]}">${L.serviceEn[st] || st}</span>
                 <b>${L.service[st] || st}</b></div>
             <div class="meta"><h2 class="ellipsis">${svc.model || modelName(svc.plan?.model_id) || fmt.base(svc.config?.weights) || '—'}
-                ${matmul ? html`<span class="tag" style="vertical-align:3px">${matmul === 'strict' ? '日用 · 严格' : '高性能 · ' + matmul}</span>` : ''}</h2>
+                ${tier ? html`<span class="tag" style="vertical-align:3px" ${attr('data-tone', tier.includes('实验') ? 'warn' : '')}>${tier}</span>` : ''}
+                ${pilot ? html`<span class="tag" data-tone="warn" style="vertical-align:3px">${pilot}</span>` : ''}</h2>
                 <div class="row" style="margin-top:6px">${svc.port ? html`<div class="endpoint" style="margin:0"><code>http://127.0.0.1:${svc.port}/v1</code>
-                    <button data-copy="http://127.0.0.1:${svc.port}/v1" title="复制 API 地址" aria-label="复制 API 地址">${ic('copy')}</button></div>` : ''}
+                    <button data-copy="http://127.0.0.1:${svc.port}/v1" title="复制 API 地址" aria-label="复制 API 地址">${ic('copy')}</button></div>
+                    <button class="b sm ghost" id="rt-api">${s.capabilities.api_key === 'external' ? '客户端接入' : '临时凭据 · 接入说明'}</button>` : ''}
                     <span class="small muted">${info[st] || ''}</span></div></div>
             <div class="controls">
                 ${fmt.finite(svc.load_trace?.serving_ms) ? html`<span class="lab" style="align-self:center;margin-right:6px">装载 ${fmt.sec(svc.load_trace.serving_ms)} s</span>` : ''}
@@ -365,6 +394,7 @@ nx.register('runtime', (() => {
                 ${st === 'ok' || st === 'draining' ? control('unload', '卸载模型', '', pending || chatting) : ''}
                 ${st === 'unloaded' ? control('load', '重新装载', 'pri', svc.restart_required) : ''}
                 ${control('stop', '停止服务', 'dan')}
+                <a class="b sm ghost" href="#deploy">${ic('deploy')} 部署设置</a>
             </div>`;
     }
     function loadBox(s) {
@@ -460,6 +490,7 @@ nx.register('runtime', (() => {
                         <div class="hint" id="rt-hint"></div>
                     </form>
                 </section>
+                <section class="p" id="rt-budget" hidden></section>
             </div>
             <div class="c4 stack" id="rt-side">
                 <section class="p dark" style="position:relative">
@@ -474,7 +505,7 @@ nx.register('runtime', (() => {
                     <div id="rt-jobs"></div><div class="empty" id="rt-jobs-idle" style="padding:14px 0">通道空闲，随时接单。</div>
                 </section>
                 <section class="p">
-                    <div class="ph"><span class="pi">04</span><h2>最近请求</h2><span class="en">LEDGER</span></div>
+                    <div class="ph"><span class="pi">04</span><h2>最近请求</h2><span class="en">LEDGER</span><div class="tools"><span class="lab">本账号 · 最多 32 条</span></div></div>
                     <div id="rt-recent"></div>
                 </section>
             </div>
@@ -506,7 +537,7 @@ nx.register('runtime', (() => {
             const s = nx.state;
             if (b.dataset.svc) {
                 const a = b.dataset.svc;
-                if (a === 'stop') nx.confirm('停止服务', '停止后本机 API 地址关闭，在途请求会中断。', '停止服务', () => nx.act('stop'), 'dan');
+                if (a === 'stop') stopService();
                 else if (a === 'unload') nx.confirm('卸载模型', '释放模型占用的显存和内存，API 地址保留，可随时重新装载。', '卸载', () => nx.act('unload'));
                 else nx.act(a);
             }
@@ -519,7 +550,9 @@ nx.register('runtime', (() => {
             if (b.id === 'rt-doc') configureMaterial();
             if (b.id === 'rt-doc-remove') setMaterial(null);
             if (b.id === 'rt-send') send();
-            if (b.dataset.recent) detail(s.recent.find(r => r.id === b.dataset.recent));
+            if (b.dataset.recent) nxXray.detail(s.recent.find(r => r.id === b.dataset.recent));
+            if (b.id === 'rt-api') apiInfo();
+            if (b.id === 'rt-plan-check') nx.act('plan', {config:s.config});
         });
     }
 
@@ -615,13 +648,18 @@ nx.register('runtime', (() => {
 
         thread(s);
         gauge(s);
-        write(root.querySelector('#rt-count'), `运行 ${svc.active} · 排队 ${svc.queued}`);
+        write(root.querySelector('#rt-count'), `运行 ${svc.active} · 排队 ${svc.queued}${svc.counting ? ' · 统计输入 ' + svc.counting : ''}`);
         queue(s);
-        const recent = s.recent.slice(0, 6);
-        write(root.querySelector('#rt-recent'), recent.length ? html`<table class="tbl"><tbody>${recent.map(r => html`<tr>
+        const wasOpen = root.querySelector('#rt-budget-fold')?.open;
+        const markup = budget(s), budgetBox = root.querySelector('#rt-budget');
+        budgetBox.hidden = !markup;
+        write(budgetBox, markup);
+        if (wasOpen) root.querySelector('#rt-budget-fold')?.setAttribute('open', '');
+        const recent = s.recent;
+        write(root.querySelector('#rt-recent'), recent.length ? html`<div class="rt-ledger"><table class="tbl"><thead><tr><th>请求</th><th class="r">输入→输出</th><th class="r">tok/s</th><th>结束</th></tr></thead><tbody>${recent.map(r => html`<tr>
             <td><button class="b sm ghost" data-recent="${r.id}" style="padding:2px 6px">${fmt.short(r.id)}</button></td>
             <td class="r">${fmt.num(r.input_tokens)}→${fmt.num(r.output_tokens)}</td><td class="r">${fmt.dec(r.decode_tps, 1)}</td>
-            <td class="t">${L.endings[r.reason] || r.reason || '—'}</td></tr>`)}</tbody></table>` : html`<div class="empty" style="padding:14px 0">暂无记录。</div>`);
+            <td class="t">${L.endings[r.reason] || r.reason || '—'}</td></tr>`)}</tbody></table></div>` : html`<div class="empty" style="padding:14px 0">暂无记录。</div>`);
     }
 
     return {mount, render, observe, commands:s => !s ? [] : [

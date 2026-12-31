@@ -22,7 +22,7 @@ C++20 / CUDA 本地推理引擎。可以混用不同型号的显卡，分别设�
 
 下载 [Windows 预编译包](https://github.com/keqinjian/Anti-Entropy/releases/tag/first-public-snapshot)，完整解压，双击 **`Install.cmd`**。源码包会在本机编译。首次使用可能需要联网，安装系统组件前会询问。
 
-首发模型为 **Qwen4 35B A3B**。请准备 [Unsloth UD-Q6_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c/UD-Q6_K_XL) 的两片 GGUF，共 48.63 GiB，已含 Q8_0 嵌入表。将两片放在同一目录，在 Studio「部署」页选择该目录，或将目录拖到 `Install.cmd`。
+首发模型为 **Qwen4 35B A3B**。在 Studio「部署」页点「一键下载 Qwen4」，或手动准备 [Unsloth UD-Q6_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c/UD-Q6_K_XL) 的两片 GGUF，共 48.63 GiB，已含 Q8_0 嵌入表。将两片放在同一目录，在「部署」页选择该目录，或将目录拖到 `Install.cmd`。
 
 选好显卡和资源上限，点「预览预算」，通过后点「启动服务」。在「运行」页按 Ctrl+Enter 发送问题。常用部署可以保存到「配置库」。
 

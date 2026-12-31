@@ -11,7 +11,7 @@
 
 首发使用 **Unsloth Qwen4 35B A3B UD-Q6_K_XL** 的两片 GGUF（共 48.63 GiB），含 Q6_K 专家、Q8_0 嵌入表和草稿头。两片放在同一目录，无需另下 `engram` 文件。其他量化版本即使模型名相同，张量布局也可能不同。
 
-- **首次下载**　建议在 SSD 上预留 50 GiB。从 [Hugging Face 固定版本](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c/UD-Q6_K_XL) 下载 `00001-of-00002` 和 `00002-of-00002` 两片。也可以用 [ModelScope](https://modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF) 的 `0cf55b45d14d0748b18b60b317acef3f8acf6091` 版本。上游同名文件有过更新，请勿混用不同版本的分片。
+- **首次下载**　建议在 SSD 上预留 50 GiB。在「部署」页点「一键下载 Qwen4」，选择下载源和目录。两片通过 SHA-256 校验后，点「配置部署」填入路径。也可以从 [Hugging Face 固定版本](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c/UD-Q6_K_XL) 下载 `00001-of-00002` 和 `00002-of-00002` 两片。也可以用 [ModelScope](https://modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF) 的 `0cf55b45d14d0748b18b60b317acef3f8acf6091` 版本。上游同名文件有过更新，请勿混用不同版本的分片。
 - **已有权重**　在「部署」页选择整套分片所在的目录。目录里有多套权重时，选其中一片带编号的 GGUF。也可以把文件或目录直接拖到 `Install.cmd` 上。要核对文件完整性，可用 PowerShell 的 `Get-FileHash` 对照[两片的 SHA-256](../tools/studio_weights.py)。
 
 ## 第一次对话
@@ -20,7 +20,7 @@
 2. 点「预览预算」，通过后点「启动服务」。预览只核算容量，修改设置后需重新预览。
 3. 等模型装载完成，在「运行」页输入问题，按 Ctrl+Enter 发送。
 
-想自动填写部署参数，可在解压目录用 PowerShell 启动 Studio，`-Recommend` 支持以下三档。默认都用单路、严格计算和 FP32 历史。Boost 需手动选择，可能改变回答。
+在「部署」页点「比较三档推荐」可自动填写参数。用 PowerShell 启动 Studio 时，`-Recommend` 支持以下三档。默认都用单路、严格计算和 FP32 历史。Boost 需手动选择，可能改变回答。
 
 | 档位 | 适用场景 |
 |---|---|

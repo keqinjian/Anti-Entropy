@@ -3,7 +3,7 @@
 // Front-end only simulator for previewing Studio NX without a host, an engine or a GPU.
 window.nxDemo = (() => {
     if (!new URLSearchParams(location.search).has('demo')) return {active:false};
-    const GiB = 2**30, MiB = 2**20, LAYERS = 48, WEIGHTS = 'D:\\models\\Qwen4-35B-A3B\\Qwen4-35B-A3B-Q6_K.gguf';
+    const GiB = 2**30, MiB = 2**20, LAYERS = 40, WEIGHTS = 'D:\\models\\Qwen4-35B-A3B\\Qwen4-35B-A3B-Q6_K.gguf';
     let seq = 1000, port = 18080, incarnation = 0;
     const id = p => `${p}-${(++seq).toString(16)}${Math.random().toString(16).slice(2, 8)}`;
     const now = () => performance.now();
@@ -14,7 +14,11 @@ window.nxDemo = (() => {
     const caps = {engine:'ae 0.1.0-demo +server +cublas', server:true, bunny:true, bunny_v2:true, bunny_named:true, model_id:'qwen4-35b-a3b',
         pick_weights:true, kv_formats:['f32','adaptive'], goals:['balanced','decode','ttft','prefill','throughput'],
         trial_goals:['balanced','complete','ttft','prefill','decode'], single_profiles:['wide-cache','compact','no-draft'],
-        dual_profiles:['wide-cache','compact','prefill-helper','primary'], trial_min_context:8192, api_key:'local'};
+        dual_profiles:['wide-cache','compact','prefill-helper','primary'], trial_min_context:8192, api_key:'local',
+        codec_policies:['baseline','residency','representation','joint','phase','mapped'], cpu_gate_option:true, batch_verify_option:true,
+        replica_option:true, triple_replica_option:false, prefill_helper:true, prefill_cuts:true, performance_mode:'staged', draft_lookup_max:30,
+        has_nextn:true, recommend:true, quick:true, quick_min_context:8192};
+    const RESIDENT = {baseline:28, residency:34, representation:31, joint:36, phase:40, mapped:26};
     const config = {weights:WEIGHTS, gpus:[{gpu:0, vram_mib:21504}, {gpu:1, vram_mib:14336}], ram_mib:49152, pinned_mib:4096, reserve_mib:512,
         cores:12, context:32768, max_tokens:8192, parallel:2, goal:'balanced', port:0, inference:{}, kv_pool_tokens:0, kv_format:'f32', codec_policy:'baseline'};
 
@@ -24,16 +28,51 @@ window.nxDemo = (() => {
         if (!c.weights) throw Error('请先填写权重路径。');
         if (!c.gpus.length) throw Error('至少选择一张显卡。');
         if (limit < need) throw Error(`显存上限合计 ${(limit / GiB).toFixed(2)} GiB，此配置至少需要 ${(need / GiB).toFixed(2)} GiB。可收紧上下文或增加显卡。`);
+        const v = c.inference || {}, policy = c.codec_policy || 'baseline', helper = v.prefill_helper && c.gpus.length > 1;
         let at = 0;
-        const stages = c.gpus.map((g, i) => {
+        const stages = helper ? [{gpu:c.gpus[0].gpu, begin:0, end:LAYERS, bytes:Math.round(need * .86), slots:320}] : c.gpus.map((g, i) => {
             const share = g.vram_mib * MiB / limit, n = i === c.gpus.length - 1 ? LAYERS - at : Math.round(LAYERS * share);
-            const st = {gpu:g.gpu, begin:at, end:at + n, bytes:Math.round(need * n / LAYERS)};
+            const st = {gpu:g.gpu, begin:at, end:at + n, bytes:Math.round(need * n / LAYERS), slots:Math.round(384 * n / LAYERS)};
             at += n;
             return st;
         });
-        return {model_id:'qwen4-35b-a3b', vram_bytes:need, stages, context_per_lane:c.context, parallel:c.parallel, kv_pool_tokens:c.kv_pool_tokens,
-            prefill_window:c.goal === 'prefill' ? 8192 : 4096, expert_cache_slots:384, projection_cache_bytes:1.4 * GiB, state_and_work_bytes:2.1 * GiB,
-            pinned_bytes:c.pinned_mib * MiB, matmul:'strict', kv_format:c.kv_format || 'f32'};
+        const resident = v.cpu_experts ? 26 : RESIDENT[policy] ?? 28, cold = (LAYERS - resident) / LAYERS;
+        const fixed = v.mtp && !['engine','auto'].includes(v.mtp), mtp = v.cpu_experts ? 0 : fixed ? Number(v.mtp) : 3;
+        const kv = c.context * c.parallel * 20 * 1024, adaptive = c.kv_format === 'adaptive';
+        const p = {model_id:'qwen4-35b-a3b', vram_bytes:need, stages, context_per_lane:c.context, parallel:c.parallel, kv_pool_tokens:c.kv_pool_tokens,
+            prefill_window:v.window || (c.goal === 'prefill' ? 8192 : 4096), expert_cache_slots:policy === 'joint' ? 352 : 384,
+            projection_cache_bytes:v.wide_cache || v.matmul ? 1.4 * GiB : 0, state_and_work_bytes:2.1 * GiB, per_lane_bytes:168 * MiB,
+            pinned_bytes:c.pinned_mib * MiB, peak_pinned_bytes:Math.min(c.pinned_mib * MiB, 2.4 * GiB), matmul:v.matmul || 'strict',
+            boost_matmul:'staged', codec_policy:policy, resident_expert_layers:resident, host_weights:Math.round(9.6 * GiB * cold),
+            ssd_backing_bytes:['joint','phase'].includes(policy) ? 0 : Math.round(1.8 * GiB * cold), max_expert_h2d_per_step:Math.round(420 * MiB * cold),
+            expert_full_bytes:12 * GiB, expert_cache_bytes:Math.round(12 * GiB * resident / LAYERS),
+            mtp_max:mtp, adaptive_mtp:!fixed && !v.cpu_experts, lookup_max:v.cpu_experts ? 0 : v.lookup ?? 16, batch_verify:!!v.batch_verify,
+            kv_format:adaptive ? 'mixed' : 'f32', kv_bytes:adaptive ? kv * .7 : kv, kv_f32_bytes:kv, kv_layers:10, kv_fp16_layers:adaptive ? 4 : 0, kv_i8_layers:adaptive ? 2 : 0,
+            kv_pool_bytes:c.kv_pool_tokens * 20 * 1024, mapped_expert_bytes:policy === 'mapped' ? 3.2 * GiB : 0,
+            codec_decision:`policy=${policy} resident=${resident}/${LAYERS} slots=${policy === 'joint' ? 352 : 384}`};
+        if (v.cpu_experts) Object.assign(p, {cpu_gate_slots:v.cpu_experts * 8, cpu_gate_workers:c.cores - 2});
+        if (policy === 'phase') p.adaptive_layers = 6;
+        if (helper) {
+            const following = c.gpus.slice(2).map((g, i) => ({gpu:g.gpu, begin:12 + i * 8, end:20 + i * 8, bytes:3.1 * GiB}));
+            p.prefill_helper = {gpu:c.gpus[1].gpu, layers:12, bytes:4.4 * GiB, following, minimum_tokens:8192, while_decoding_minimum:16384, parallel_load:true};
+        }
+        if (v.replica_lanes) {
+            const groups = [c.gpus.slice(0, 1), c.gpus.slice(1)];
+            p.replicas = groups.map((gpus, r) => ({replica:r, parallel:r ? c.parallel - v.replica_lanes : v.replica_lanes, cores:Math.floor(c.cores / 2),
+                stages:gpus.map(g => ({gpu:g.gpu, begin:0, end:LAYERS, bytes:need / 2})), context_per_lane:c.context, prefill_window:4096, kv_format:'f32',
+                kv_bytes:kv / 2, ram_limit_bytes:c.ram_mib * MiB / 2, pinned_limit_bytes:c.pinned_mib * MiB / 2}));
+            p.stages = p.replicas.flatMap(x => x.stages.map(st => ({...st, replica:x.replica})));
+        }
+        return p;
+    }
+    function preset(name, c, boost = null) {
+        const keep = ['cores','ram_mib','pinned_mib','reserve_mib','context','max_tokens','parallel','kv_pool_tokens','goal','codec_policy','kv_format'];
+        const {cpu_experts, ...portable} = c.inference || {};
+        return {name, model_id:'qwen4-35b-a3b', devices:c.gpus.map(g => ({name:devices[g.gpu].name, pci:devices[g.gpu].pci, vram_mib:g.vram_mib})),
+            goal:c.goal, codec_policy:c.codec_policy, kv_format:c.kv_format, context:c.context, parallel:c.parallel,
+            cpu_experts:cpu_experts || 0, rt_chain:false, ahead:false, replica_lanes:c.inference?.replica_lanes || 0, replica_count:c.inference?.replica_count ?? null,
+            portable:{format:'ae.studio.intent.v1', model_id:'qwen4-35b-a3b', vram_mib:c.gpus.map(g => g.vram_mib), ...Object.fromEntries(keep.map(k => [k, c[k]])),
+                inference:portable.replica_lanes ? {} : portable}, config:structuredClone(c), boost};
     }
     const command = c => `ae serve --model "${c.weights}" --gpus ${c.gpus.map(g => g.gpu + ':' + g.vram_mib).join(',')} --ram ${c.ram_mib} --cores ${c.cores} --context ${c.context} --parallel ${c.parallel} --goal ${c.goal}`;
 
@@ -53,7 +92,10 @@ window.nxDemo = (() => {
         service:{status:'ok', port, model:'Qwen4 35B A3B', active:0, queued:0, config:structuredClone(config), plan, incarnation:++incarnation,
             capabilities:{reasoning_efforts:['low','high','xhigh'], response_formats:['json_object','json_array'], json_with_reasoning:false, max_tokens:8192},
             restart_required:false, load_trace:{prepare_ms:820, ready_ms:5400, serving_ms:5610, elapsed_ms:5610, segments:[]}},
-        requests:[], recent, presets:[{name:'4090 长文 32K', model_id:'qwen4-35b-a3b', devices:[{name:'NVIDIA GeForce RTX 4090', vram_mib:21504}], goal:'prefill', context:32768, parallel:1}],
+        requests:[], recent, presets:[
+            preset('4090 长文 32K', {...config, gpus:[{gpu:0, vram_mib:21504}], goal:'prefill', parallel:1}),
+            preset('双卡 · 四路并发', {...config, context:8192, parallel:4, goal:'throughput', kv_format:'adaptive', codec_policy:'joint'}),
+            preset('双卡 · CPU 协助', {...config, parallel:1, codec_policy:'mapped', inference:{model_id:'qwen4-35b-a3b', mtp:'0', lookup:0, cpu_experts:2}})],
         bunny:{revision:3, profile:'v2', scope:'demo', can_rollback:false, previous:null, trial:null,
             demand:{enabled:true, requests:128, follow_fraction:.42, mean_fresh:1830, mean_steps:412, decode_tps:188.4, loads:6, requests_per_load:21},
             trials:[{trial:'t-0193', goal:'decode', started_unix:Date.now() / 1000 - 86400 * 2, elapsed:288.4, seconds:300, max_runs:6, runs:new Array(6).fill({}),
@@ -108,7 +150,7 @@ window.nxDemo = (() => {
 
     const replies = [
         `## 逆熵的分层调度\n\n引擎会先读取每张卡的**实际可用显存**，再按层把权重切开：\n\n- 主卡负责嵌入、前段层和采样\n- 辅卡承担后段层，并在长文预填时分担窗口\n- 中间激活通过 \`handoff\` 缓冲交接\n\n\`\`\`text\nGPU0  L0 ─────── L28   21.0 GiB\nGPU1  L29 ────── L47   13.8 GiB\n\`\`\`\n\n预算方案锁定后，所有优化都在你设定的上限之内进行。`,
-        `可以。下面是一个最小的 OpenAI 兼容调用示例：\n\n\`\`\`python\nfrom openai import OpenAI\n\nclient = OpenAI(base_url="http://127.0.0.1:${port}/v1", api_key="local")\nreply = client.chat.completions.create(\n    model="qwen4-35b-a3b",\n    messages=[{"role": "user", "content": "你好"}],\n)\nprint(reply.choices[0].message.content)\n\`\`\`\n\n1. \`base_url\` 指向本机服务地址\n2. 本地凭据可在运行页复制\n3. 流式输出把 \`stream\` 设为 \`True\` 即可`,
+        `可以。下面是一个最小的 OpenAI 兼容调用示例：\n\n\`\`\`python\nimport os\nfrom openai import OpenAI\n\nclient = OpenAI(base_url="http://127.0.0.1:${port}/v1", api_key=os.environ["AE_API_KEY"])\nreply = client.chat.completions.create(\n    model=client.models.list().data[0].id,\n    messages=[{"role": "user", "content": "你好"}],\n)\nprint(reply.choices[0].message.content)\n\`\`\`\n\n1. \`base_url\` 指向本机服务地址\n2. 设置 \`AE_API_KEY\` 后用 \`Install.cmd -UseApiKey\` 启动 Studio，客户端使用同一密钥\n3. 流式输出把 \`stream\` 设为 \`True\` 即可`,
         `这段代码的问题在于**锁的粒度**：\n\n> 每次写入都持有全局锁，导致并发请求在同一个临界区排队。\n\n建议改为按请求分片的锁，或者用无锁环形缓冲区承接日志。改动后，四路并发的尾延迟预计会明显下降，但仍需要实测确认。`,
     ];
     function chat(args) {
@@ -204,6 +246,9 @@ window.nxDemo = (() => {
                     const p = planFor(c);
                     state.config = structuredClone(c);
                     state.plan = p;
+                    state.codec_baseline = p.codec_policy !== 'baseline' ? planFor({...c, codec_policy:'baseline', inference:{}}) : null;
+                    state.prefill_advice = p.prefill_helper && c.gpus.length > 2 ? {input_tokens:24576, window:4096, prompt_ms:3820,
+                        original:c.inference.cuts || null, candidates:[{cuts:[14, 26], estimated_prompt_ms:3310, estimated_saving_ms:510}]} : null;
                     state.command = command(c);
                     state.bunny.scope = 'demo';
                     finish(t, null, '预览完成');
@@ -248,18 +293,44 @@ window.nxDemo = (() => {
             }
             return null;
         },
-        save_config:({name, config:c}) => {
+        save_config:({name, config:c, remember_boost}) => {
             const t = begin('save_config', '保存');
-            state.presets.push({name, model_id:'qwen4-35b-a3b', devices:c.gpus.map(g => ({name:devices[g.gpu].name, vram_mib:g.vram_mib})), goal:c.goal, context:c.context, parallel:c.parallel});
+            if (state.presets.some(p => p.name === name)) { fail(t, '已有同名配置，请换一个名称。', 'duplicate_name'); return t; }
+            const boost = remember_boost && c.inference?.matmul ? {inference:structuredClone(c.inference), matmul:c.inference.matmul} : null;
+            state.presets.push(preset(name, structuredClone(c), boost));
             finish(t, {notes:['已保存「' + name + '」。']});
             return t;
         },
         load_config:({name}) => {
             const t = begin('load_config', '载入');
-            const p = state.presets.find(x => x.name === name);
-            Object.assign(state.config, {goal:p.goal, context:p.context, parallel:p.parallel, gpus:p.devices.map((d, i) => ({gpu:i, vram_mib:d.vram_mib}))});
+            const p = state.presets.find(x => x.name === name), c = structuredClone(p.config);
+            if (c.inference?.matmul) { delete c.inference.matmul; if (Object.keys(c.inference).length <= 1) c.inference = {}; }
+            state.config = c;
             state.plan = null;
-            finish(t, {notes:['已载入，请重新预览。']});
+            finish(t, {notes:['已载入「' + name + '」，请重新预览。'], saved_boost:p.boost && {name, ...p.boost}});
+            return t;
+        },
+        import_config:({preset:intent}) => {
+            const t = begin('import_config', '导入');
+            const {format, model_id, vram_mib, ...rest} = intent;
+            state.config = {...state.config, ...rest, kv_format:'f32', weights:'', gpus:[]};
+            state.plan = null;
+            finish(t, {notes:[`原显存上限为 ${vram_mib.join(' / ')} MiB。请重新选择本机模型和显卡。`, '仅导入资源偏好，原设备的测量和激活记录不会迁移。']});
+            return t;
+        },
+        recommend:({config:c}) => {
+            const t = begin('recommend', '比较三档');
+            after(900, () => {
+                const tier = (kind, title, reason, ram, ctx, scale) => {
+                    const cfg = {...structuredClone(c), parallel:1, kv_format:'f32', inference:{}, codec_policy:'baseline', ram_mib:ram, context:ctx,
+                        gpus:c.gpus.map(g => ({...g, vram_mib:Math.round(g.vram_mib * scale / 256) * 256}))};
+                    try { return {kind, title, reason, ok:true, config:cfg, plan:planFor(cfg)}; }
+                    catch (error) { return {kind, title, reason, ok:false, error:{message:error.message}}; }
+                };
+                finish(t, {recommendations:[tier('balanced', '均衡', '保留常用上下文与缓存，适合日常对话和代码。', 49152, 32768, 1),
+                    tier('speed', '速度优先', '多留专家缓存与锁页内存，减少生成时的权重搬运。', 57344, 16384, 1),
+                    tier('economy', '节省资源', '收紧显存与内存，给其他程序留出空间。', 32768, 8192, .78)]}, '比较完成');
+            });
             return t;
         },
         delete_config:({name}) => { const t = begin('delete_config', '删除'); state.presets = state.presets.filter(x => x.name !== name); finish(t); return t; },
