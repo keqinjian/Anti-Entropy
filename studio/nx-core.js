@@ -371,7 +371,7 @@ const nx = (() => {
         ['penguin','物流橙','CARGO','dark',['#100f0e','#f3ede6','#ff7a1a']],
         ['aurora','极光','AURORA','dark',['#0b0a10','#ece9f5','#a98bff']],
     ];
-    const palette = () => document.documentElement.dataset.palette || 'field';
+    const palette = () => document.documentElement.dataset.palette || nxTheme.defaultPalette;
     // Custom colours live in localStorage; without a saved set the editor opens instead.
     function setPalette(id) {
         if (id === 'custom') {

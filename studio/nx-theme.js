@@ -42,7 +42,7 @@ nx.register('theme', (() => {
     ];
     let root, pick = null, active = false, previewing = false, tour = 0;
 
-    const stored = () => { try { return localStorage.getItem('ae-nx-palette') || 'field'; } catch { return 'field'; } };
+    const stored = () => { try { return localStorage.getItem('ae-nx-palette') || nxTheme.defaultPalette; } catch { return nxTheme.defaultPalette; } };
     const guided = () => { try { return localStorage.getItem('ae-nx-theme-guide') === 'done'; } catch { return true; } };
     const hue = (hex, turn) => {
         const [r, g, b] = nxTheme.rgb(hex).map(v => v / 255), max = Math.max(r, g, b), min = Math.min(r, g, b), l = (max + min) / 2, d = max - min;

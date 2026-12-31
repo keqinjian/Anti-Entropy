@@ -57,7 +57,8 @@ const nxTheme = (() => {
             return valid(keys) ? keys : null;
         } catch { return null; }
     }
-    return {KEYS, derive, apply, clear, saved, valid, contrast, rgb, mix};
+    const defaultPalette = document.documentElement.dataset.palette;
+    return {KEYS, defaultPalette, derive, apply, clear, saved, valid, contrast, rgb, mix};
 })();
 
 try {
