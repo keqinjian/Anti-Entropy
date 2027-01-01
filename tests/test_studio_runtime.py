@@ -22,7 +22,9 @@ def setup(gpus, codec="baseline", **opts):
 class StudioRuntimeTest(unittest.TestCase):
     def test_default_picks_a_supported_card_over_a_larger_legacy_card(self):
         devices = [dict(CARDS[3], vram_bytes=24 << 30), dict(CARDS[2], vram_bytes=11 << 30)]
-        self.assertEqual(native.defaults(HOST, devices)["gpus"], [dict(gpu=2, vram_mib=10240)])
+        self.assertEqual(native.defaults(HOST, devices)["gpus"], [dict(gpu=2, vram_mib=11 * 1024 - 256)])
+        devices[1].update(vram_bytes=16 << 30, free_bytes=15 << 30)
+        self.assertEqual(native.defaults(HOST, devices)["gpus"], [dict(gpu=2, vram_mib=15 * 1024 - 256)])
 
     def test_candidate_respects_card_selection_and_keeps_strict_by_default(self):
         for cards, mode in [([0], "guarded"), ([1], "guarded"), ([0, 1], "guarded"),

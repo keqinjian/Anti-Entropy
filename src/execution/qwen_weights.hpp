@@ -95,6 +95,8 @@ struct Layout {
     uint64_t locked_payload() const { return locked_experts()+input_tile+mapped_input; }
     uint64_t device_total() const { return weights+workspace+transfer+cache_bytes()+projection_bytes; }
     bool q6x4=false;
+    uint64_t lift_gates=0,lift_down=0;
+    uint64_t lift_experts(const Model&,uint64_t room);
     bool volta_decode(int sm) const {
         return sm==70 && (q6x4 || mixed) && !slots && resident==segment.end;
     }
@@ -104,6 +106,7 @@ struct Layout {
     uint64_t projection_bytes=0;
     struct Projection { const Tensor* tensor; uint64_t bytes; bool short_fp32=false; };
     std::vector<Projection> projections;
+    std::vector<const Tensor*> verify_inputs;
     struct VerifyMixer { int layer; bool ffn; };
     std::vector<VerifyMixer> verify_mixers;
     // The two planes contain all Q8 bytes. Only their norm table is extra.
@@ -190,6 +193,8 @@ struct Matrix {
     const std::byte* expanded=nullptr;
     const float* short_fp32=nullptr;
 
+    const std::byte* verify=nullptr;
+
     // A borrowed panel remains valid until the next use of the dense slab.
     const void* half_view(int n,int offset=0) const {
         if (!dense || dense->path(format,cols,rows,n,expanded!=nullptr).layout!=cuda::Layout::half)
@@ -198,6 +203,7 @@ struct Matrix {
     }
 
     void operator()(const float* in,float* out,cudaStream_t s,int n=1) const {
+        if (n<=3 && verify) return cuda::verify_q5(verify,in,out,rows,n,s);
         if (n>=2 && n<=4 && format==cuda::Encoding::Q8x4 && cols==4096 && rows==2048 &&
             cuda::verify_q8_output(data,in,out,s,n)) return;
         if (n>=32 && dense && dense->multiply(format,data,in,out,cols,rows,n,0,expanded,short_fp32)) return;
@@ -278,9 +284,7 @@ public:
     void read(int layer,int projection,int id,std::byte* dst,unsigned lane=0) const;
     void read_input(std::span<const int> ids,float* dst,int* tokens,cudaStream_t stream);
     void enable_resident_tiles(cuda::Dense& dense);
-    struct Cancelled : std::exception {
-        const char* what() const noexcept override { return "weight loading cancelled"; }
-    };
+    using Cancelled = LoadCancelled;
     Weights(const Model&,const Layout&,int gpu,const std::function<bool()>& cancelled,
             const cuda::Dense* dense=nullptr,MatmulMode mode=MatmulMode::strict,bool tile_output=false);
 };

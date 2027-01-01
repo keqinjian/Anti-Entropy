@@ -1,0 +1,126 @@
+"""Offline portable update tests using the public Windows archive structure."""
+import hashlib
+import io
+import json
+import tempfile
+import unittest
+import zipfile
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+from tools import studio_update as update
+
+
+class UpdateTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.old = Path(temp.name) / "旧版"
+        (self.old / ".local").mkdir(parents=True)
+        (self.old / ".local/model.gguf").write_bytes(b"old")
+        self.urls = []
+        for obj in (patch.object(update, "ROOT", self.old), patch.object(update, "ENGINE", "0.1.0-preview.6"),
+                    patch.object(update, "urlopen", self.fetch)):
+            obj.start()
+            self.addCleanup(obj.stop)
+        self.latest = "0.1.0-preview.10"
+        self.target = self.old.parent / f"Anti-Entropy-v{self.latest}"
+        self.name = f"Anti-Entropy-v{self.latest}-windows-x64.zip"
+        self.base = f"{update.RELEASES}/download/v{self.latest}/"
+        self.package()
+
+    def package(self, extra=None):
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w", zipfile.ZIP_DEFLATED) as bundle:
+            for path in ("Install.cmd", "bin/ae.exe", "tools/studio_server.py", "studio/index.html"):
+                bundle.writestr("Anti-Entropy/" + path, b"new")
+            bundle.writestr("Anti-Entropy/tools/observation.py", f'ENGINE = "{self.latest}"\n')
+            if extra:
+                bundle.writestr(extra, "invalid")
+        self.zip = data.getvalue()
+        digest = hashlib.sha256(self.zip).hexdigest()
+        self.sums = f"{'0' * 64}  source.zip\r\n{digest}  {self.name}\r\n".encode()
+        self.asset = dict(name=self.name, size=len(self.zip), digest=f"sha256:{digest}",
+                          browser_download_url="https://invalid.example/other")
+        self.releases = [dict(tag_name=f"v{self.latest}", prerelease=True,
+                              assets=[self.asset, dict(name=update.SUMS)])]
+
+    def fetch(self, request, timeout):
+        self.urls.append(request.full_url)
+        return io.BytesIO({update.API: json.dumps(self.releases).encode(),
+                           self.base + update.SUMS: self.sums, self.base + self.name: self.zip}[request.full_url])
+
+    def test_preview_order_and_check_without_download(self):
+        self.releases.extend([dict(tag_name="v0.1.0-preview.9", assets=[
+            dict(name="Anti-Entropy-v0.1.0-preview.9-windows-x64.zip", size=1), dict(name=update.SUMS)]),
+            dict(tag_name="v0.2.0", draft=True, assets=[dict(name="Anti-Entropy-v0.2.0-windows-x64.zip")])])
+        result = update.check()
+        self.assertEqual((result["available"], result["latest"], result["size_bytes"]),
+                         (True, self.latest, len(self.zip)))
+        with patch.object(update, "ENGINE", "0.1.0"):
+            self.assertFalse(update.install()["available"])
+        with self.assertRaisesRegex(ValueError, "重新检查"):
+            update.install("0.1.0-preview.9")
+        self.assertEqual(self.urls, [update.API] * 3)
+
+    def test_unnumbered_preview_follows_preview_six(self):
+        versions = ("0.1.0-preview.6", "0.1.0-preview", "0.1.0-preview.7", "0.1.0", "0.1.1-preview")
+        for earlier, later in zip(versions, versions[1:]):
+            self.assertLess(update._version(earlier), update._version(later))
+
+    def test_install_once_json_and_reuse(self):
+        out = io.StringIO()
+        with patch.object(update, "_show") as show, redirect_stdout(out):
+            self.assertEqual(update.main(["--install", self.latest, "--json"]), 0)
+            show.assert_not_called()
+        self.assertEqual(json.loads(out.getvalue())["folder"], str(self.target))
+        self.assertEqual((self.old / ".local/model.gguf").read_bytes(), b"old")
+        self.assertFalse((self.target / ".local").exists())
+        self.assertEqual((self.target / "Install.cmd").read_bytes(), b"new")
+        result = update.check()
+        self.assertTrue(result["installed"])
+        self.assertFalse(result["available"])
+        self.assertNotIn(str(self.target), result["message"])
+        self.assertEqual(self.urls, [update.API, self.base + update.SUMS, self.base + self.name, update.API])
+
+    def test_existing_folder_preserved(self):
+        self.target.mkdir()
+        sentinel = self.target / "Install.cmd"
+        sentinel.write_bytes(b"keep")
+        with self.assertRaisesRegex(ValueError, "同名目录"):
+            update.install()
+        self.assertEqual(sentinel.read_bytes(), b"keep")
+        self.assertEqual(self.urls, [update.API])
+
+    def test_interactive_install_selects_launcher_but_check_does_not(self):
+        (self.old / ".local/PAUSE-CUDA").touch()
+        with patch.object(update, "_show") as show, redirect_stdout(io.StringIO()):
+            self.assertEqual(update.main([]), 0)
+            self.assertEqual(update.main(["--check"]), 0)
+            show.assert_called_once_with(str(self.target))
+        self.assertTrue((self.target / ".local/PAUSE-CUDA").is_file())
+        self.assertFalse((self.target / ".local/model.gguf").exists())
+
+    def test_start_only_a_freshly_verified_install(self):
+        with patch.object(update.os, "startfile", create=True) as start, patch.object(update, "_show") as show, \
+                patch("builtins.input", return_value=""), redirect_stdout(io.StringIO()):
+            self.assertEqual(update.main(["--pause"]), 0)
+            start.assert_called_once_with(str(self.target / "Install.cmd"), cwd=str(self.target))
+            show.assert_not_called()
+            self.assertEqual(update.main(["--pause"]), 0)
+            start.assert_called_once()
+            show.assert_called_once_with(str(self.target))
+
+    def test_wrong_sha_traversal_and_ambiguous_sums_leave_no_files(self):
+        self.zip = b"x" * len(self.zip)
+        with self.assertRaisesRegex(ValueError, "SHA256"):
+            update.install()
+        self.package("Anti-Entropy/../../../escaped")
+        with self.assertRaisesRegex(ValueError, "无效路径"):
+            update.install()
+        self.package()
+        self.sums += self.sums
+        with self.assertRaisesRegex(ValueError, "唯一"):
+            update.install()
+        self.assertEqual(list(self.old.parent.iterdir()), [self.old])

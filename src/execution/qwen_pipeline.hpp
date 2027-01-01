@@ -2,6 +2,7 @@
 #include "execution/qwen_stage.hpp"
 #include "core/double_buffer.hpp"
 #include "core/load_progress.hpp"
+#include <future>
 
 namespace ae::qwen::detail {
 
@@ -252,19 +253,19 @@ public:
             }
         };
         if (plan.summary.parallel_load) {
-            // Keep the caller's cancellation callback on the calling thread.
-            // On a primary failure jthread requests stop before joining.
-            std::exception_ptr failure;
-            std::jthread worker([&](std::stop_token token) {
-                try {
-                    load_helper([&]{return token.stop_requested();});
-                } catch (...) {
-                    failure=std::current_exception();
-                }
+            // Poll on the caller even after the primary finishes. On cancellation
+            // or primary failure, jthread requests stop before joining the helper.
+            std::packaged_task<void(std::stop_token)> helper([&](std::stop_token token) {
+                load_helper([&]{return token.stop_requested();});
             });
+            auto result=helper.get_future();
+            std::jthread worker(std::move(helper));
             stages_.push_back(load(plan.stages.front(),req,reference,cancelled));
-            worker.join();
-            if (failure) std::rethrow_exception(failure);
+            if (cancelled) {
+                while (result.wait_for(std::chrono::milliseconds(50))==std::future_status::timeout)
+                    if (cancelled()) throw LoadCancelled{};
+            }
+            result.get();
         } else {
             for (auto& a:plan.stages) stages_.push_back(load(a,req,reference,cancelled));
             if (!plan.helpers.empty()) {

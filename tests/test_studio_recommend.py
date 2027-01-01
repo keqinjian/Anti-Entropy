@@ -56,7 +56,7 @@ class StudioRecommendTest(unittest.TestCase):
             self.assertEqual(c["ram_mib"], 11264)
             self.assertEqual(c["cores"], 2)
             self.assertEqual(c["max_tokens"], 5000)
-            self.assertEqual(c["gpus"], [dict(gpu=3, vram_mib=6144)])
+            self.assertEqual(c["gpus"], [dict(gpu=3, vram_mib=7 * 1024 - 256)])
 
     def test_mapped_and_compact_use_real_caps_including_pin(self):
         cfg = native.defaults(HOST, [GPU], WEIGHTS)
@@ -194,7 +194,7 @@ class StudioRecommendTest(unittest.TestCase):
         base = dict(expert_full_bytes=BANK_BYTES, expert_cache_bytes=720 * EXPERT_BYTES,
                     expert_cache_slots=720, prefill_window=512)
         fast = recommend(HOST, [card], cfg, baseline=base)[1]["config"]
-        self.assertEqual(fast["gpus"][0]["vram_mib"], 6144)
+        self.assertEqual(fast["gpus"][0]["vram_mib"], 7 * 1024 - 256)
         self.assertEqual((fast["codec_policy"], fast["inference"]["mtp"]), ("elastic", "0"))
 
     def test_iq3_uses_the_largest_authorized_single_card_without_q6_priors(self):
@@ -204,7 +204,7 @@ class StudioRecommendTest(unittest.TestCase):
         cfg = native.defaults(HOST, [GPU, small], WEIGHTS)
         cfg.update(gpus=[dict(gpu=3, vram_mib=9000), dict(gpu=1, vram_mib=15000)], pinned_mib=26000)
         for row in recommend(HOST, [GPU, small], cfg, variant="iq3_xxs"):
-            self.assertEqual(row["config"]["gpus"], [dict(gpu=1, vram_mib=14 * 1024)])
+            self.assertEqual(row["config"]["gpus"], [dict(gpu=1, vram_mib=15000)])
             self.assertEqual(row["config"]["codec_policy"], "baseline")
             self.assertNotIn("cpu_experts", row["config"]["inference"])
             self.assertNotIn("pin_offer", row)
@@ -222,7 +222,7 @@ class StudioRecommendTest(unittest.TestCase):
             plan = dict(graph=True, matmul="guarded", expert_full_bytes=14 << 30,
                         expert_cache_bytes=12 << 30, host_weights=2 << 30, mtp_max=2,
                         mapped_expert_bytes=(2 << 30) if direct else 0)
-            return SimpleNamespace(config=config, plan=plan)
+            return SimpleNamespace(config=config, plan=plan, host=HOST)
 
         for grant, direct in ((128, False), (1024, False), (3072, True)):
             attempts.clear()
@@ -233,15 +233,28 @@ class StudioRecommendTest(unittest.TestCase):
             self.assertEqual(chosen.config["codec_policy"] == "mapped", direct)
             self.assertEqual(chosen.config["inference"]["mtp"], "auto")
             self.assertEqual(chosen.config["inference"]["lookup"], 0 if direct else 7)
+            self.assertEqual(offer.get("pin_offer"), None if direct else dict(ram_mib=cfg["ram_mib"], pinned_mib=2560))
+
+    def test_iq3_pin_offer_needs_engine_support_ram_and_desktop_room(self):
+        cfg = native.defaults(HOST, [GPU], WEIGHTS)
+        plan = dict(matmul="guarded", host_weights=6944 << 20, mtp_max=2)
+        for grant, ram, free, expected in ((128, 8192, 20, True), (0, 8192, 20, False),
+                                           (128, 7680, 20, False), (128, 8192, 13, False)):
+            def preview(config):
+                self.assertEqual(config["pinned_mib"], 128)
+                self.assertEqual(config["codec_policy"], "baseline")
+                return SimpleNamespace(config=config, plan=plan, host=dict(available_bytes=free << 30))
+            offer, _ = preview_iq3(dict(config=dict(cfg, ram_mib=ram)), None, "guarded", preview, pin_limit=grant)
+            self.assertEqual(offer.get("pin_offer"), dict(ram_mib=ram, pinned_mib=7456) if expected else None)
 
     def test_selected_order_and_free_memory_are_independent_limits(self):
         devices = [GPU, dict(GPU, gpu=4, free_bytes=None), dict(GPU, gpu=2, free_bytes=13 << 30)]
         cfg = native.defaults(HOST, devices, WEIGHTS)
         cfg["gpus"] = [dict(gpu=2, vram_mib=15000), dict(gpu=4, vram_mib=8000)]
         balanced, fast, economy = self.proposals(cfg, devices=devices)
-        self.assertEqual(balanced["gpus"], [dict(gpu=2, vram_mib=12288), dict(gpu=4, vram_mib=8000)])
+        self.assertEqual(balanced["gpus"], [dict(gpu=2, vram_mib=13 * 1024 - 256), dict(gpu=4, vram_mib=8000)])
         self.assertEqual(fast["gpus"], balanced["gpus"])
-        self.assertEqual(economy["gpus"], balanced["gpus"][:1])
+        self.assertEqual(economy["gpus"], [dict(gpu=2, vram_mib=12 * 1024)])
 
     def test_unavailable_resources_produce_actionable_reasons(self):
         cfg = native.defaults(HOST, [GPU], WEIGHTS)

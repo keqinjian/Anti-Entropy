@@ -72,6 +72,41 @@ class FieldBench(unittest.TestCase):
         data["recipe"] = "q4-mapped-24"
         self.assertIsNone(field.label(data)[1])
 
+    def test_cross_quant_splits_elapsed_time_and_depth_without_ranking(self):
+        a = dict(sample(8192, "fast", 50), variant="q6_k_xl")
+        b = dict(sample(8192, "fast", 50), variant="iq3_xxs", weights=[dict(bytes=48, sampled_sha256="second")])
+        for run in (a, b):
+            for name in field.view.TURNS:
+                run["records"][name]["engine"].update(verified_batches=2, proposed=3, accepted=2,
+                                                       prefill_dense_rows=dict(fp32=6, f16=18))
+        b["records"]["review1"].update(output_sha256="changed", total_ms=83)
+        b["records"]["review1"]["engine"].update(output_tokens=7, prompt_ms=18, decode_ms=42,
+                                                verified_batches=3, proposed=6, accepted=3)
+        b["records"]["follow1"]["input_sha256"] = "new-history"
+        delta = field.quant_deltas(a, b, field.view.differences(a, b))
+        d = delta["six"]
+        self.assertEqual(delta["follow"]["wall"], 0)
+        self.assertEqual((d["wall"], d["prompt"], d["length"], d["rate"], d["other"]), (33, 8, 12, 10, 3))
+        self.assertAlmostEqual(sum(d[k] for k in ("batch", "acceptance", "depth", "remainder")), d["rate"])
+        self.assertGreater(d["acceptance"], 0)
+        self.assertLess(d["depth"], 0)
+        with redirect_stdout(StringIO()) as out:
+            field.report([a, b], cross_quant=True)
+        self.assertIn("1/3 follow-up histories", out.getvalue())
+        self.assertIn("f16 75.0%", out.getvalue())
+        self.assertNotIn("best measured", out.getvalue())
+        with self.assertRaisesRegex(ValueError, "quantization"):
+            field.report([a, b], pair=True)
+        with self.assertRaisesRegex(ValueError, "weight samples"):
+            field.report([a, dict(b, weights=a["weights"])], cross_quant=True)
+        with self.assertRaisesRegex(ValueError, "same GPUs"):
+            field.report([a, dict(b, devices=[dict(gpu=1)])], cross_quant=True)
+        del a["records"]["follow2"]["engine"]["accepted"]
+        self.assertNotIn("acceptance", field.quant_deltas(a, b, field.view.differences(a, b))["six"])
+        b["records"]["review2"]["input_sha256"] = "different"
+        with self.assertRaisesRegex(ValueError, "initial prompts"):
+            field.report([a, b], cross_quant=True)
+
     def test_engine_comparison_separates_output_contracts_and_rejects_cache(self):
         base = dict(prompt_tokens=100, sampled_tokens=20, finish="limit", first_ms=10, prefill_tps=1000,
                     decode_tps=50, cached_tokens=0, output_sha256="private", output_ids_sha256="private")

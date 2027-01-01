@@ -21,6 +21,8 @@ struct ExpertPath {
     int l2_bytes=0;
     void grouped_raw(const void* w,const float* x,float* y,int k,int m,int routes,
                      const int* offsets,const int* order,const int* slots,int divisor,cudaStream_t) const;
+    void iq_gate_up(Encoding,const void* gate,const void* up,const float* x,float* y,int n,
+                    const int* offsets,const int* order,cudaStream_t) const;
     // Call Gate, Up, Down in order. Gate and Up use the same output.
     void iq_projection(Encoding,int p,const void* w,const float* x,float* y,int n,
                        const int* offsets,const int* order,const int* slots,int stride,cudaStream_t) const;
@@ -70,8 +72,9 @@ public:
     ~Dense();
     bool enabled() const { return backend_!=nullptr; }
     bool half_mix() const { return half_mix_; }
-    // Enable the two layer ranges together after Qwen4 has bound its banks.
+    // The shared HC mixer can be enabled independently of Q8x4 tail projections.
     void enable_resident_tiles(Dense& prefix);
+    void enable_volta_tail();
     bool block_mixer() const;
     // Precision views share the owner's stream and current window shape.
     // A panel split from a full window must not select a short-tail recipe.

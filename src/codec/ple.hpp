@@ -22,8 +22,10 @@ class PleTable {
     size_t stride_;
     size_t window_=0;
 #ifdef _WIN32
+    static constexpr unsigned max_readers=4;
     unsigned readers_=1,hint_steps_=0;
     std::unique_ptr<Workers> crew_;
+    void gather_parallel(const qwen::PleIndex&,std::span<const int> history,std::span<Tile> dst);
 #endif
     struct Row { int id,offset; };
     std::vector<Row> pending_;
@@ -49,6 +51,8 @@ public:
         return window_/2/(sizeof(Tile)+16*sizeof(Row))/tile*tile;
     }
     void gather(const qwen::PleIndex&,std::span<const int> history,std::span<Tile> dst);
+private:
+    void read_row(int id,Packed&,Stats&);
 };
 
 void bench_ple(const Host&, const Limits&, const Model&, std::span<const int> tokens);

@@ -16,6 +16,13 @@ struct IQ3S {
     __half d;
     std::uint8_t qs[64], qh[8], signs[32], scales[4];
 };
+// IQ3_S has only 16 signed values. A nibble recovers each one as
+// 2*u-15, avoiding codebook and sign gathers without requantization.
+struct IQ3P {
+    __half d;
+    std::uint8_t scales[4],qs[128];
+};
+static_assert(sizeof(IQ3P)==134);
 struct IQ4XS {
     __half d;
     std::uint16_t high;
@@ -70,6 +77,23 @@ __device__ __forceinline__ unsigned iq3_word(const IQ3S& b, int g, int q,
     return __ldg(iq_grid.iq3s + key);
 }
 
+__device__ __forceinline__ float iq3_gain(const IQ3P& b,int g) {
+    return __half2float(b.d)*(1+2*((b.scales[g/2]>>(4*(g&1)))&15));
+}
+
+__device__ __forceinline__ unsigned iq3_bytes(const IQ3P& b,int g,int q) {
+    const unsigned raw=reinterpret_cast<const std::uint16_t*>(b.qs)[g*8+q];
+    const unsigned nibbles=__byte_perm(raw,raw>>4,0x5140)&0x0f0f0f0fu;
+    return 2*nibbles+0x71717171u;
+}
+
+__device__ __forceinline__ unsigned iq3_word(const IQ3P& b,int g,int q,float& gain,unsigned& signs) {
+    const unsigned codes=iq3_bytes(b,g,q);
+    gain=iq3_gain(b,g);
+    signs=((~codes&0x80808080u)*0x00204081u)>>28;
+    return __vabsdiffu4(codes,0x80808080u);
+}
+
 __device__ __forceinline__ float iq3_value(unsigned word, float gain, unsigned signs, int j) {
     const float w = gain * int((word >> (8 * j)) & 255);
     return __uint_as_float(__float_as_uint(w) ^ (((signs >> j) & 1u) << 31));
@@ -84,6 +108,11 @@ __device__ __forceinline__ float iq3(const T& b, int g, int lane) {
 }
 __device__ __forceinline__ float value(const IQ3XXS* p, int i) {
     return iq3(p[i / 256], i / 32 % 8, i % 32);
+}
+__device__ __forceinline__ float value(const IQ3P* p,int i) {
+    const auto& b=p[i/256];
+    const int code=(b.qs[(i/2)%128]>>(4*(i&1)))&15;
+    return iq3_gain(b,i/32%8)*(2*code-15);
 }
 __device__ __forceinline__ float value(const IQ3S* p, int i) {
     return iq3(p[i / 256], i / 32 % 8, i % 32);

@@ -33,6 +33,43 @@ class RecommendApiTest(unittest.TestCase):
         self.assertFalse(self.app.worker.is_alive())
         return self.app.task
 
+    def test_update_uses_checked_release_and_independent_console(self):
+        release = dict(current=studio_server.studio_update.ENGINE, latest="9.0.1", available=True,
+                       installed=False, size_bytes=123, message="可更新")
+        with patch.object(studio_server, "WINDOWS_UPDATE", True), \
+                patch.object(studio_server.studio_update, "check", return_value=dict(release, folder="private")) as check, \
+                patch.object(studio_server.subprocess, "CREATE_NEW_CONSOLE", 16, create=True), \
+                patch.object(studio_server.subprocess, "Popen") as spawn:
+            state = self.app.snapshot()
+            self.assertTrue(state["capabilities"]["update"])
+            self.assertIsNone(state["update"])
+            self.assertEqual(self.submit("install_update", version="9.0.1")["code"], "update_required")
+            check.assert_not_called()
+            self.assertEqual(self.submit("check_update")["result"], release)
+            self.assertEqual(self.app.snapshot()["update"], release)
+            self.assertEqual(self.submit("install_update", version="8.0.0")["code"], "update_required")
+            self.assertEqual(self.submit("install_update", version="9.0.1", url="other")["code"], "update_options")
+            spawn.assert_not_called()
+            spawn.return_value.poll.return_value = None
+            self.assertTrue(self.submit("install_update", version="9.0.1")["result"]["launched"])
+            self.assertEqual(spawn.call_args.args[0][-3:], ["--install", "9.0.1", "--pause"])
+            self.assertEqual(spawn.call_args.kwargs["creationflags"], 16)
+            self.assertTrue(self.app.snapshot()["capabilities"]["update_running"])
+            self.assertEqual(self.submit("check_update")["code"], "update_running")
+            spawn.return_value.poll.return_value = 0
+            self.assertIsNone(self.app.snapshot()["update"])
+            self.assertEqual(self.submit("install_update", version="9.0.1")["code"], "update_required")
+            spawn.assert_called_once()
+
+    def test_cancelling_calibration_reaches_its_observer(self):
+        def interrupt(host, devices, config, observer):
+            self.app.submit(dict(action="cancel", id=self.app.task["id"]))
+            observer.check()
+
+        with patch.object(self.app.calibration, "measure", side_effect=interrupt):
+            result = self.submit("calibrate", config=self.app.config)
+        self.assertEqual(result["code"], "cancelled")
+
     def test_incompatible_weight_stops_before_gpu_probe(self):
         self.check.return_value = dict(status="blocked", message="wrong PLE layout")
         with patch.object(native, "probe_selected") as probe:
@@ -100,7 +137,7 @@ class RecommendApiTest(unittest.TestCase):
             rows = result["result"]["recommendations"]
             self.assertEqual([r["kind"] for r in rows], ["balanced", "fast", "economy"])
             self.assertEqual([r["ok"] for r in rows], [True, False, True])
-            self.assertEqual(rows[0]["config"]["gpus"], [dict(gpu=1, vram_mib=9 * 1024)])
+            self.assertEqual(rows[0]["config"]["gpus"], [dict(gpu=1, vram_mib=10 * 1024 - 256)])
             self.assertEqual(rows[0]["plan"]["stages"], plan["stages"])
             self.assertNotIn("internal", rows[0]["plan"])
             self.assertIsNone(rows[1]["config"])
@@ -114,7 +151,7 @@ class RecommendApiTest(unittest.TestCase):
     def test_unavailable_and_replaced_cards_do_not_reach_planner(self):
         cfg = self.app.config
         with patch.object(native, "run") as run, patch.object(native, "probe_selected") as probe:
-            probe.return_value = [dict(self.card, free_bytes=1 << 30)], ""
+            probe.return_value = [dict(self.card, free_bytes=256 << 20)], ""
             result = self.submit("recommend", config=cfg)
             rows = result["result"]["recommendations"]
             self.assertEqual([r["error"]["code"] for r in rows], ["unavailable"] * 3)
@@ -170,7 +207,7 @@ class RecommendApiTest(unittest.TestCase):
                              "--cores", "8", "--ram-mib", "20480", "--pinned-mib", "18432")
         probe.assert_called_once()
         self.assertEqual(preview.call_count, 2)  # Mapped layout plus its control only.
-        self.assertEqual(state["config"]["gpus"], [dict(gpu=0, vram_mib=14 * 1024)])
+        self.assertEqual(state["config"]["gpus"], [dict(gpu=0, vram_mib=15 * 1024 - 256)])
         self.assertEqual(state["config"]["inference"]["cpu_experts"], 4)
         self.assertEqual(state["capabilities"]["model_id"], native.QWEN)
         self.assertTrue(state["capabilities"]["cpu_gate_option"])
@@ -185,7 +222,7 @@ class RecommendApiTest(unittest.TestCase):
                 patch.object(native, "preview", side_effect=native.Error("engine_error", "fixture")) as preview:
             state = self.cli("--recommend", "economy", "--recommend-gpu", "0", "--cores", "2")
             preview.assert_called_once()
-            self.assertEqual(state["config"]["gpus"], [dict(gpu=0, vram_mib=14 * 1024)])
+            self.assertEqual(state["config"]["gpus"], [dict(gpu=0, vram_mib=16 * 1024 - 256)])
             self.assertEqual(state["config"]["cores"], 2)
             self.assertFalse(state["config"]["inference"])
             self.assertIn("fixture", state["diagnostics"][0]["message"])

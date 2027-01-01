@@ -177,6 +177,20 @@ $dual = @('--gpu','1','--vram-mib','29440','--gpu','2','--vram-mib','8192','--co
 
 默认 `off`，`low` 加入简短思考指令，`high` 和 `xhigh` 同义。可用 `--plain`、`--prompt-file` 或 `--tokens`。每次输入和输出合计最多 262,144 token，实际可用长度取决于预算。HTTP 服务支持工具调用。CUDA 开启主机断点后，可在长文中插入短问、回传工具结果，或让两条输出流交替生成。
 
+### 实验性纯 CPU INT8 激活
+
+默认 CPU 路径仍按 FP32 激活计算，不改变原有归约顺序。具备 AVX2、FMA 和 F16C 的 x86 CPU 可以显式加 `--cpu-int8`，尝试在 FFN 的共享 / 路由专家和 Q6_K / Q8_0 词表输出投影中，将每 32 个激活按对称尺度量化。它不修改权重文件，Gate / Up 共用一次打包，SwiGLU 后为 Down 重新打包；不支持的权重格式、异常激活或形状，以及非舍入到最近值的 CPU 浮点舍入模式，仍走原 FP32 路径，不改变调用方的舍入模式。路由、注意力、PLE、超连接、归一化与 GPU 执行不直接使用这一内核。
+
+```powershell
+# 相同权重、核数、上下文、输入和采样参数，分别运行两次。
+.\out\cpu\ae.exe run $weights --cpu --cores 6 --prompt $q --max-tokens 8 --trace-output
+.\out\cpu\ae.exe run $weights --cpu --cpu-int8 --cores 6 --prompt $q --max-tokens 8 --trace-output
+```
+
+先用 `--plan` 确认 `matmul: "cpu-int8"`、`cpu_int8: true` 与状态 / 工作区预算。这是改变数值的独立实验档，不能当作 Strict 或保证输出一致；某些层即使启用也可能退回 FP32。当前合成数据测试只验证内核、路由归并和执行策略，不能据此推断真实整模的速度或质量收益。
+
+服务端必须由管理员在启动时选择 `ae serve ... --cpu --cpu-int8`（需原有 HTTP 构建）；HTTP 请求不能更改精度。C++ 中，`Request::cpu_int8` 默认为 false。对于固定布局的 `Engine` 或 eager `flash::Runtime`，请在构造时配置，此后默认请求仍按已加载精度执行；对已加载 Strict 的运行时再传 true 将被拒绝。对于 lazy `flash::Runtime`，每次请求指定所需档位，在 Strict / CPU INT8 之间切换会使现有前缀失效。禁止将此开关用于 GPU 或其他模型。
+
 <a id="service"></a>
 
 ## HTTP 服务与工具回传

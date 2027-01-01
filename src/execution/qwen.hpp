@@ -30,6 +30,11 @@ inline constexpr unsigned lookup_limit=max_verify_rows-1;
 inline constexpr unsigned lookup_limit=8;
 #endif
 
+// Model constructors may stop before a generation result can be returned.
+struct LoadCancelled : std::exception {
+    const char* what() const noexcept override { return "weight loading cancelled"; }
+};
+
 struct ContextOverflow : std::invalid_argument {
     using std::invalid_argument::invalid_argument;
 };
@@ -74,6 +79,7 @@ struct Request {
     unsigned mtp=0, lookup=0, parallel=1;
     bool adaptive_mtp=false, mtp_cost=false, batch_verify=false, share_prefix=true;
     bool plain=false, compact=true, plan_only=false, cpu_sampling=false;
+    bool cpu_int8=false; // Experimental Flash CPU projection precision; opt in when loading.
     Dispatch dispatch=Dispatch::automatic;
     Effort effort=Effort::off;
     unsigned cpu_experts=0, split=0;
@@ -250,6 +256,7 @@ struct Plan {
     uint64_t flash_draft_bytes=0;
     unsigned flash_rt_max_proposals=0;
     bool flash_packed_experts=false;
+    bool cpu_int8=false;
     bool flash_ahead=false;
     // Stages own the canonical state. Nonzero cuts borrow the resident
     // overlap for the cold pipeline or the two simultaneous writers.

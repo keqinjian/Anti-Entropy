@@ -1,5 +1,6 @@
 #include "layers.hpp"
 #include "matrix.hpp"
+#include "matrix_int8.hpp"
 #include "device.hpp"
 #include "slots.hpp"
 #include "core/binary_file.hpp"
@@ -91,9 +92,11 @@ struct Weight {
 class Dense {
     Workers& workers_;
     Accelerator* gpu_;
+    const bool cpu_int8_;
     std::unordered_map<std::string,Weight> bank_;
 public:
-    Dense(const Container& c,Workers& pool,Accelerator* gpu,unsigned context):workers_(pool),gpu_(gpu) {
+    Dense(const Container& c,Workers& pool,Accelerator* gpu,unsigned context,bool cpu_int8):
+        workers_(pool),gpu_(gpu),cpu_int8_(cpu_int8) {
         BinaryFile f(c.path);
         std::vector<const Tensor*> sorted;
         for (const auto& t:c.tensors) if (trunk(t,context)) sorted.push_back(&t);
@@ -122,6 +125,16 @@ public:
             return y;
         }
 #endif
+        // Only the final output matrix opts into the dense CPU path.
+        // Attention, hyper-connections, PLE and the BF16 router stay unchanged.
+        if (cpu_int8_ && name=="output" && (w.code.name=="Q6_K" || w.code.name=="Q8_0")) {
+            if (const auto packed=pack_int8(x.data(),cols,n)) {
+                workers_.chunks(out,[&](unsigned lo,unsigned hi) {
+                    rows_int8(w,lo,hi,*packed,y.data());
+                },team);
+                return y;
+            }
+        }
         auto rows=[&](unsigned lo,unsigned hi){w.rows(lo,hi,n,x.data(),y.data());};
         if (out<128) rows(0,out);
         else workers_.chunks(out,rows,team);
@@ -655,6 +668,10 @@ std::size_t checkpoint_bytes(const qwen::Plan& p,unsigned position,unsigned comp
 qwen::Plan plan(const Model& model,const Host& host,const Limits& limits,const qwen::Request& req,
                 const Profile* prior,const DraftPack* draft) {
     if (!limits.cores || limits.cores>host.cores) throw std::invalid_argument("unavailable Flash CPU cores");
+    if (req.cpu_int8 && (!limits.gpus.empty() || req.matmul!=MatmulMode::strict))
+        throw std::invalid_argument("Flash CPU INT8 requires CPU-only execution and no other matrix recipe");
+    if (req.cpu_int8 && !int8_supported())
+        throw std::invalid_argument("Flash CPU INT8 requires AVX2, FMA and F16C");
     if (limits.gpus.size()>layers || (req.split && (limits.gpus.size()!=2 || req.split>=layers)))
         throw std::invalid_argument("Flash needs one layer per GPU and --split 1..47 only supports two GPUs");
     if (!req.context || req.context>max_context || !req.window || req.parallel!=1)
@@ -702,6 +719,8 @@ qwen::Plan plan(const Model& model,const Host& host,const Limits& limits,const q
     qwen::Plan result{};
     result.context=req.context;
     result.matmul=req.matmul;
+    result.cpu_int8=req.cpu_int8;
+    if (result.cpu_int8) result.codec_decision="experimental CPU INT8 activations (FFN and Q6/Q8 output, with FP32 fallback)";
     result.mtp=depth;
     result.adaptive_mtp=req.adaptive_mtp;
     result.mtp_cost=req.mtp_cost;
@@ -755,6 +774,10 @@ qwen::Plan plan(const Model& model,const Host& host,const Limits& limits,const q
     // Tokenizer, temporary activations, one compressed projection per worker,
     // and one router buffer that is also reused by the first worker.
     result.workspace=result.per_lane_bytes+(320+4*std::uint64_t(limits.cores))*MiB;
+    // One activation pack per expert worker. Gate/Up share it, and release
+    // it before packing Down. Reserve the widest possible CPU input.
+    if (result.cpu_int8)
+        result.workspace+=std::uint64_t(limits.cores)*max_rows*(width/32)*sizeof(Int8Block);
     // CPU sampling and score callbacks share the same two verification rows.
     // A suspended request can still own its pending bonus while a guest runs.
     if (draft) result.workspace+=2*vocabulary*sizeof(float)*(req.flash_checkpoint_bytes ? 2 : 1);
@@ -852,7 +875,7 @@ struct Backbone::Impl {
 #ifdef AE_CUDA
         gpu(layout.stages.empty() ? nullptr : std::make_unique<Accelerator>(model.parts.front(),layout,workers,draft)),
 #endif
-        dense(model.parts.front(),workers,gpu.get(),layout.context),ple(model,layout,cores),
+        dense(model.parts.front(),workers,gpu.get(),layout.context,layout.cpu_int8),ple(model,layout,cores),
         pipeline(layout.stages),overlap(layout.prefill_buffer_bytes!=0),has_draft(draft!=nullptr),
         read_ahead(layout.resident==layers && layout.codec_policy==CodecPolicy::phase && layout.ple_mapping_bytes),
         read_decode(read_ahead && layout.graph && layout.flash_packed_experts),
@@ -862,7 +885,7 @@ struct Backbone::Impl {
         if (layout.flash_ahead) ahead.history.reserve(layout.context);
 #endif
         if (!gpu) {
-            cpu=std::make_unique<ExpertGroup>(model,workers);
+            cpu=std::make_unique<ExpertGroup>(model,workers,layout.cpu_int8);
             recurrent.resize(36);
             attention.reserve(12);
             for (int i=0; i<12; ++i) attention.emplace_back(layout.context);

@@ -38,7 +38,7 @@ struct NextN {
 };
 
 struct Weights {
-    struct Cancelled {};
+    using Cancelled = qwen::LoadCancelled;
     static constexpr std::uint64_t staging_bytes = 8 * MiB;
 
     const Shape shape;

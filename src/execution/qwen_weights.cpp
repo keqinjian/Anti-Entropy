@@ -1,6 +1,7 @@
 #include "execution/qwen_weights.hpp"
 #include "execution/sweep_space.hpp"
 #include "codec/matvec.cuh"
+#include "codec/batch.cuh"
 #include "codec/ple.hpp"
 #include "codec/expert_pull.hpp"
 #include "codec/residency.hpp"
@@ -139,6 +140,7 @@ struct View {
     bool tiled=false;
     const std::byte* expanded=nullptr;
     const float* short_fp32=nullptr;
+    const std::byte* verify=nullptr;
 };
 
 class Bind {
@@ -162,8 +164,9 @@ public:
         auto v=experts ? get(name+".weight",{in,out,256})
                        : get(name+".weight",{in,out});
         const auto type=!v.tiled ? cuda::encoding(v.t->type)
-                                : experts ? cuda::Encoding::Q6x4 : cuda::Encoding::Q8x4;
-        return {v.data,type,int(in),int(out),dense_,v.expanded,v.short_fp32};
+                                : !experts ? cuda::Encoding::Q8x4
+                                : v.t->type=="IQ3_S" ? cuda::Encoding::IQ3_P : cuda::Encoding::Q6x4;
+        return {v.data,type,int(in),int(out),dense_,v.expanded,v.short_fp32,v.verify};
     }
     const float* vec(const std::string& name,uint64_t n) const {
         return reinterpret_cast<const float*>(get(name,{n},"F32").data);
@@ -195,6 +198,27 @@ static codec::Panel panel_cost(Layout::Projection v,int window) {
         if (t.dims[0]==c.k && t.dims[1]==c.m)
             return {t.bytes,v.bytes,c.prepare[index],c.saved[index]};
     return {};
+}
+
+uint64_t Layout::lift_experts(const Model& m,uint64_t room) {
+    if (!mixed || slots || resident!=segment.end || projection_bytes<(screen?screen_bytes:0)+110*MiB) return 0;
+    // IQ3_P and IQ3_S use 134 and 110 bytes per block. Keep projection
+    // pairs together, and never displace an already cached dense projection.
+    uint64_t used=0;
+    for (int i=segment.end-1;i>=segment.begin;--i) {
+        const auto prefix="blk."+std::to_string(i)+".ffn_";
+        auto fits=[&](const char* name) {return m.find(prefix+name+"_exps.weight").type=="IQ3_S";};
+        if (used+48*MiB<=room && fits("gate") && fits("up")) {
+            lift_gates|=1ull<<i;
+            used+=48*MiB;
+        }
+        if (used+24*MiB<=room && fits("down")) {
+            lift_down|=1ull<<i;
+            used+=24*MiB;
+        }
+    }
+    weights+=used;
+    return used;
 }
 
 void Layout::retain_projections(const Model& m,uint64_t room,const Request& req,int sm,unsigned reads) {
@@ -242,6 +266,16 @@ void Layout::retain_projections(const Model& m,uint64_t room,const Request& req,
         projection_bytes+=c.view.bytes;
     }
 
+    if (mixed && sm>=80 && !reads && req.mtp && resident==segment.end && stream_boost(req.matmul)) {
+        for (const auto& part:m.parts) for (const auto& t:part.tensors) {
+            if (t.type!="Q5_K" || t.dims.size()!=2 || t.dims[0]!=2048 || t.dims[1]!=12288 ||
+                !t.name.starts_with("blk.") || !needed(t.name,*this)) continue;
+            const auto size=t.dims[1]*8*cuda::q5_panel_bytes;
+            if (projection_bytes+size>room) break;
+            verify_inputs.push_back(&t);
+            projection_bytes+=size;
+        }
+    }
     // Never evict a prefill panel or an expert. Reserve complete pairs
     // from the same device and projection limits as the existing views.
     if (reads || sm<89 || !req.mtp || req.matmul==MatmulMode::tiled || resident!=segment.end) return;
@@ -557,6 +591,25 @@ Layout WeightIndex::layout(uint64_t cap,uint64_t ram,uint64_t pinned,uint64_t wo
             const auto peak=std::max(plan.pinned,plan.load_pinned+plan.locked_payload());
             require_budget("pinned RAM",peak,pinned);
             require_budget("RAM",peak+host_reserve,ram);
+
+            // A fractional bank may not hold even one residual tile. Reassign
+            // one equal-pitch layer to reusable slots without reducing total
+            // expert capacity. Charge its host mirror and the larger directory.
+            const auto tile=req.window*SweepSpace::row;
+            if (req.goal!=Goal::decode && plan.resident>segment.begin && segment.end-plan.resident>1 &&
+                (plan.slots-256)*plan.pitch<tile && plan.slots*plan.pitch>=tile &&
+                max_projection[plan.resident-1]==plan.pitch && expert_layers[plan.resident-1]==256*slot) {
+                auto flex=plan;
+                --flex.resident;
+                flex.slots+=256;
+                flex.weights-=256*slot;
+                flex.host_weights+=256*slot;
+                flex.map_bytes=codec::PullMap::bytes(blocks*256,flex.slots);
+                flex.workspace+=flex.map_bytes-plan.map_bytes;
+                flex.pinned+=flex.map_bytes-plan.map_bytes+256*slot;
+                const auto limit=std::max(flex.pinned,flex.load_pinned+flex.locked_payload());
+                if (flex.device_total()<=cap && limit<=pinned && limit+host_reserve<=ram) return flex;
+            }
             return plan;
         }
         require_budget("pinned RAM",plan.pinned+2*slot,pinned);
@@ -665,8 +718,7 @@ Weights::Weights(const Model& m,const Layout& plan,int gpu,const std::function<b
     : gpu_(plan.weights+plan.projection_bytes),locked_(plan.locked_payload()),
       ram_(std::make_unique_for_overwrite<std::byte[]>((plan.map_bytes?0:plan.host_weights)+plan.host_input)),
       expert_bank(plan.cache_bytes()) {
-    // The same layout backs resident layers and the streaming tail. Never
-    // allocate an expanded copy of an expert matrix on either side.
+    // The same layout backs resident layers and the streaming tail.
     std::unordered_map<std::string,View> weights;
     uint64_t host=0,device=0;
     const bool staged=plan.slots && plan.elastic && plan.row_slab && (!plan.map_bytes || plan.host_slots);
@@ -734,11 +786,20 @@ Weights::Weights(const Model& m,const Layout& plan,int gpu,const std::function<b
             }
             auto& offset=cpu?host:device;
             const bool split=plan.screen && t.name=="output.weight";
-            const auto allocation=bytes(t)+(split?plan.screen_bytes:0);
+            const bool lift=layer>=0 && ((projection()==2 ? plan.lift_down:plan.lift_gates)>>layer&1);
+            const auto allocation=bytes(t)+(split?plan.screen_bytes:0)+(lift?24*MiB:0);
             if (offset+allocation>(cpu?plan.host_weights:weight_end))
                 throw std::runtime_error("weight plan and shard disagree");
             auto dst=(cpu ? (plan.map_bytes ? locked_.data() : ram_.get()) : gpu_.data())+offset;
             offset+=allocation;
+            if (lift) {
+                auto* temp=gpu_.data()+weight_end;
+                load(temp,false);
+                cuda::pack_iq3s_tiles(temp,dst,int(t.bytes/110),upload.stream());
+                weights.emplace(t.name,View{dst,&t,true});
+                progress.submit(t);
+                continue;
+            }
             if (split) {
                 // The projection slab is unused until all uploads complete.
                 // Borrow one chunk on the same stream, no peak memory increase.
@@ -788,6 +849,12 @@ Weights::Weights(const Model& m,const Layout& plan,int gpu,const std::function<b
         if (short_fp32) view.short_fp32=reinterpret_cast<const float*>(dst);
         else view.expanded=dst;
         dst+=size;
+    }
+    for (const auto* t:plan.verify_inputs) {
+        auto& view=weights.at(t->name);
+        cuda::cache_q5(view.data,dst,int(t->dims[1]),upload.stream());
+        view.verify=dst;
+        dst+=t->dims[1]*8*cuda::q5_panel_bytes;
     }
     Bind root(weights,dense);
     if (plan.input) input=root.matrix("token_embd",width,vocab);

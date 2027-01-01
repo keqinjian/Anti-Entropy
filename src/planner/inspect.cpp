@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <charconv>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <stdexcept>
 
@@ -139,7 +140,13 @@ Model read_model(std::span<const fs::path> inputs) {
         }
     }
     for (const auto& part : m.parts) {
-        for (const auto& t : part.tensors) m.bytes += t.bytes;
+        for (const auto& t : part.tensors) {
+            if (t.bytes > std::numeric_limits<uint64_t>::max()-m.bytes)
+                throw std::runtime_error("model size overflow");
+            m.bytes += t.bytes;
+        }
+        if (part.tensors.size() > std::numeric_limits<size_t>::max()-m.count)
+            throw std::runtime_error("model tensor count overflow");
         m.count += part.tensors.size();
     }
     return m;

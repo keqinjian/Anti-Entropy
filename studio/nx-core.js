@@ -62,7 +62,8 @@ const L = {
         learning:'本地学习', chat:'发送请求', cancel:'取消任务', save_config:'保存配置', load_config:'载入配置',
         import_config:'导入偏好', delete_config:'删除配置', pick_weights:'选择权重',
         check_weights:'核对权重', calibrate:'硬件标定', recommend:'比较方案', layout_trial:'分层实测',
-        benchmark:'标准跑分', community:'社区经验', kernels:'算子标定', autonomy:'自动调优设置'},
+        benchmark:'标准跑分', community:'社区经验', kernels:'算子标定', autonomy:'自动调优设置',
+        check_update:'检查更新', install_update:'启动更新助手'},
     models: {'qwen4-35b-a3b':'Qwen4 35B A3B', 'ternary-bonsai-2.5-27b':'Bonsai 27B', 'ternary-bonsai-2-2b':'Bonsai 2B',
         'qwen3.8-flash-next-q8g':'Flash Next Q8G'},
     endings: {stop:'完成', length:'达到上限', cancelled:'已取消', canceled:'已取消', error:'失败', tool_calls:'工具调用'},
@@ -235,17 +236,21 @@ const nx = (() => {
         if (posting) return html`<div class="ban" data-tone="busy"><i class="spin"></i><div><b>正在提交</b>　${L.actions[posting] || posting}</div></div>`;
         if (!t || t.id === dismissedTask || t.action === 'chat' || (['pick_weights','check_weights','plan','refresh'].includes(t.action) && t.status === 'done')) return '';
         const running = t.status === 'running', failed = t.status === 'error';
-        const message = running || failed ? t.message || t.events?.at(-1)?.message : t.result?.notes?.join(' ');
+        const message = running || failed ? t.message || t.events?.at(-1)?.message :
+            t.action === 'install_update' && t.result?.launched ? '请在独立窗口查看下载与校验进度。' :
+            t.action === 'check_update' ? (t.result?.available ? `发现新版 v${t.result.latest}` : t.result?.message) : t.result?.notes?.join(' ');
         return html`<div class="ban" data-tone="${running ? 'busy' : failed ? 'err' : 'ok'}">
             ${running ? html`<i class="spin"></i>` : ic(failed ? 'alert' : 'check')}
             <div><b>${L.actions[t.action] || t.action} · ${running ? '进行中' : failed ? (t.code === 'cancelled' ? '已取消' : '失败') : '完成'}</b>${message ? html`　<span class="muted">${message}</span>` : ''}</div>
-            ${running && ['trial','layout_trial','benchmark','kernels'].includes(t.action) ? html`<button class="b sm dan" data-cancel-task="${t.id}">取消任务</button>` : ''}
+            ${running && ['trial','layout_trial','benchmark','kernels','calibrate'].includes(t.action) ? html`<button class="b sm dan" data-cancel-task="${t.id}">取消任务</button>` : ''}
+            ${t.status === 'done' && t.action === 'check_update' && state.update?.available ? html`<button class="b sm" data-update-info>查看新版</button>` : ''}
             ${running ? '' : html`<button class="nx-iconbtn" data-dismiss-task aria-label="收起">${ic('close')}</button>`}
         </div>`;
     }
     function header() {
         const s = state;
         const link = $('nx-link');
+        link.title = s?.capabilities.update ? '本机连接与诊断 · 检查更新' : '本机连接与诊断';
         const err = s?.diagnostics?.find(d => d.level === 'error' && d.code !== 'cancelled');
         const demo = transport();
         link.dataset.tone = !s ? (issue ? 'err' : file ? 'muted' : 'busy') : err || s.service.status === 'error' ? 'err' : demo ? 'warn' : 'ok';
@@ -289,6 +294,7 @@ const nx = (() => {
         }
         if (!state || view !== 'deploy') nxGuide.render(state);
         if (state) nxDownload.render(state);
+        if ($('nx-modal').open) renderUpdate();
     }
     function route() {
         const page = location.hash.slice(1);
@@ -354,10 +360,51 @@ const nx = (() => {
         }
     }
 
+    // Only the two explicit user actions below may start an update request.
+    const updateTask = action => action === 'check_update' || action === 'install_update';
+    let updateError = '';
+    function runUpdate(version) {
+        if (!state?.capabilities.update || state.capabilities.update_running || busy()) return;
+        updateError = '';
+        act(version ? 'install_update' : 'check_update', version ? {version} : {}, t => {
+            if (t.status === 'error' && !t.id) updateError = t.message;
+        });
+    }
+    function renderUpdate() {
+        const box = $('nx-update');
+        if (!box) return;
+        if (!state) return write(box, issue || '等待本机重新连接。');
+        const {update:u, capabilities:c, task:t} = state;
+        const current = c.current_version || u?.current;
+        const active = posting || (t?.status === 'running' ? t.action : '');
+        const waiting = updateTask(active);
+        const error = updateError || (updateTask(t?.action) && t.status === 'error' && t.message);
+        const launched = c.update_running || (t?.action === 'install_update' && t.status === 'done' && t.result?.launched);
+        const ready = c.update && u?.available && u.latest && !waiting && !error && !launched;
+        const checked = !!u?.latest || launched;
+        const note = waiting ? '' : error ? html`<span class="err">${error}</span>` :
+            launched ? html`安装完成后，退出旧版 Studio，在更新窗口按回车启动新版。` :
+            ready ? '将打开独立窗口，下载、校验并解压至同级目录。当前服务继续运行，原版保留。' :
+            checked ? u.message || '已是最新版本。' : c.update && busy() ? '当前任务结束后可检查更新。' : '';
+        write(box, html`<div class="row between">
+            <div><span class="lab">当前版本</span><b class="mono">${current ? 'v' + current : '逆熵 Studio'}</b></div>
+            ${c.update_running ? html`<span class="tag">助手已打开</span>` : c.update ? html`<button class="b sm" type="button" id="nx-check-update" ${attr('disabled', busy())}>
+                ${waiting ? html`<i class="spin"></i> ${active === 'install_update' ? '正在启动助手' : '正在检查'}` :
+                    checked && !error ? '重新检查' : '检查更新'}</button>` : ''}
+        </div>
+        ${ready ? html`<div class="row between nx-new-version">
+            <div><span class="lab">新版${u.size_bytes ? ' · ' + fmt.mem(u.size_bytes) : ''}</span><b class="mono">v${u.latest}</b></div>
+            <button class="b sm pri" type="button" id="nx-install-update" data-version="${u.latest}" ${attr('disabled', busy())}>${ic('down')} 立即更新</button>
+        </div>` : ''}
+        ${note ? html`<p class="note">${note}</p>` : ''}`);
+    }
     function diagnostics() {
         if (!state) return modal({title:'本机连接', sec:'LINK', body:html`<p>${issue || '尚未连接管理端。'}</p>`});
-        const {capabilities:c, diagnostics:d, task:t} = state;
-        modal({title:'本机连接与诊断', sec:'DIAGNOSTICS', body:html`<dl class="kv">
+        const {capabilities:c, task:t} = state;
+        const d = state.diagnostics.filter(x => !(updateTask(t?.action) && t.status === 'error' && x.code === t.code && x.message === t.message));
+        modal({title:'本机连接与诊断', sec:'DIAGNOSTICS', body:html`
+            ${c.current_version || c.update ? html`<section id="nx-update" class="small" aria-live="polite"></section>` : ''}
+            <dl class="kv">
             <dt>管理端</dt><dd>${transport() ? '演示数据' : location.origin}</dd>
             <dt>最近同步</dt><dd>${connectedAt?.toLocaleTimeString() || '—'}</dd>
             <dt>引擎</dt><dd>${c.engine || '未发现'}</dd>
@@ -365,8 +412,14 @@ const nx = (() => {
             <dt>服务</dt><dd>${L.service[state.service.status] || state.service.status}</dd>
             <dt>自动调优</dt><dd>${c.bunny ? '可用' : '未启用'}</dd></dl>
             ${d.length ? d.map(x => html`<div class="diag ${x.level}"><b>${x.code}</b>${x.message}</div>`) : html`<p class="note">没有诊断提示。</p>`}
-            ${t ? html`<div class="divider"></div><p class="lab">最近任务 · ${L.actions[t.action] || t.action}</p>
+            ${t && !updateTask(t.action) ? html`<div class="divider"></div><p class="lab">最近任务 · ${L.actions[t.action] || t.action}</p>
                 <p class="mono small faint">${t.id}</p><p class="small">${t.message}</p>` : ''}`});
+        updateError = '';
+        renderUpdate();
+        if ($('nx-update')) $('nx-update').onclick = e => {
+            const button = e.target.closest('button');
+            if (button) runUpdate(button.dataset.version);
+        };
     }
 
     // ---------- palette ----------
@@ -458,6 +511,8 @@ const nx = (() => {
             ...palettes.map(([id,name]) => ({label:'配色 · ' + name, hint:id.toUpperCase(), keys:'theme ' + id + name, run:() => setPalette(id)})),
             {label:'展开或收起事件记录', hint:'EVENTS', keys:'log terminal event', run:toggleTerm},
             {label:'本机连接与诊断', hint:'DIAG', keys:'diag link', run:diagnostics},
+            ...(state?.capabilities.update ? [{label:'检查更新', hint:'UPDATE', keys:'update version 新版 升级 版本',
+                run:() => { diagnostics(); runUpdate(); }, off:busy()}] : []),
             {label:transport() ? '退出演示数据' : '进入演示数据', hint:'DEMO', keys:'demo mock',
                 run:() => { location.href = (transport() ? location.pathname : '?demo') + location.hash; }},
             {label:'快捷键一览', hint:'KEYS', keys:'help shortcut keyboard 帮助 快捷键', run:help},
@@ -548,6 +603,7 @@ const nx = (() => {
         if (!b) return;
         if (b.hasAttribute('data-dismiss-notice')) notice('');
         if (b.hasAttribute('data-retry')) sync();
+        if (b.hasAttribute('data-update-info')) diagnostics();
         if (b.hasAttribute('data-dismiss-task')) { dismissedTask = state?.task?.id; write('nx-task', ''); }
         if (b.dataset.cancelTask) act('cancel', {id:b.dataset.cancelTask});
         if (b.dataset.copy) copy(b.dataset.copy, b);

@@ -38,6 +38,7 @@ struct ExpertPolicy {
     bool integer_mma=false;
     bool compensated_tail=false;
     int volta_min_rows=0;
+    int volta_panel_rows=0;
 
     constexpr RoutedMath select(RoutedMath request,Encoding bank,int n) const {
         // Eight routes per row over 256 experts. At eight routes per expert
@@ -46,8 +47,12 @@ struct ExpertPolicy {
         const bool native=integer_mma && bank==Encoding::Q6_K;
         if ((native || (compensated_tail && integer_mma && bank==Encoding::Q6x4)) &&
             request==RoutedMath::i8x2 && n>=256 && n<1024) return RoutedMath::i8x3;
-        if ((bank==Encoding::IQ3_S || bank==Encoding::IQ3_XXS) && n<=4096 &&
-            ((integer_mma && n>=256) || (sm==70 && volta_min_rows && n>=1024)) &&
+        // A resident Volta Q6 tile can use the IQ panel threshold, but
+        // keeps all three digits until the normal 1024-row path takes over.
+        const bool iq=bank==Encoding::IQ3_S || bank==Encoding::IQ3_P || bank==Encoding::IQ3_XXS;
+        const bool volta_tail=sm==70 && compensated_tail && bank==Encoding::Q6x4 && n<1024;
+        if ((iq || volta_tail) && n<=4096 &&
+            ((integer_mma && n>=256) || (sm==70 && volta_panel_rows && n>=volta_panel_rows)) &&
             (request==RoutedMath::i8x2 || request==RoutedMath::i8x3))
             return n<=1024 ? RoutedMath::i8x3 : request;
         if (n>4096 || n<512) return RoutedMath::fp32;
@@ -126,6 +131,7 @@ struct MatrixPolicy {
     bool compressed_q8=false;
     Q8Kernel q8=Q8Kernel::aligned;
     bool tune_q8=false;
+    int k_min_rows=1024;
     static MatrixPolicy resolve(MatrixProfile,int sm);
 
     // Sizing is deterministic before the CUDA context exists. At load time
@@ -135,6 +141,12 @@ struct MatrixPolicy {
 
     constexpr Layout prepare(Encoding enc,int k,int m) const {
         if (enc==Encoding::F32) return Layout::original;
+        // K-block projections in the guarded prefix can share the verified
+        // Volta half pair. Its two planes replace the FP32 panel byte for byte.
+        if (paired_q8() &&
+            ((enc==Encoding::Q5_K && k==2048 && m==12288) ||
+             (enc==Encoding::Q6_K && ((k==2048 && m==8192) || (k==4096 && m==2048)))))
+            return Layout::pair;
         if (enc==Encoding::Q5_K && k==2048 && m==12288 && q8_candidate())
             return Layout::q8_digits;
         if (enc==Encoding::Q8x4 && k==2048 && (m==12288 || m==8192)) {
@@ -160,8 +172,10 @@ struct MatrixPolicy {
         const auto stored=prepare(enc,k,m);
         // The paired GEMM accepts an arbitrary number of real rows. The
         // 64-row tile boundary belongs only to the integer kernels.
-        if (stored==Layout::pair && paired_q8())
-            return n>=1024 && n<=4096 ? MatrixPath{stored,retained} : MatrixPath{Layout::rows,false};
+        if (stored==Layout::pair && paired_q8()) {
+            const int minimum=enc==Encoding::Q8x4 ? 1024 : k_min_rows;
+            return n>=minimum && n<=4096 ? MatrixPath{stored,retained} : MatrixPath{Layout::rows,false};
+        }
         if (stored==Layout::q8_digits) {
             if (enc==Encoding::Q5_K)
                 return n>=256 && n<=4096 ? MatrixPath{stored,retained,Q8Kernel::block32}

@@ -27,6 +27,8 @@ Family identify(const Model& model) {
 
 Family identify_request(const Model& m,const Request& r) {
     const auto family=identify(m);
+    if (r.cpu_int8 && family!=Family::flash_next)
+        throw std::invalid_argument("CPU INT8 requires Flash Next");
     if (r.stream_owner && family!=Family::qwen4)
         throw std::invalid_argument("stream placement requires Qwen4");
     if (!r.stage_cuts.empty() && family!=Family::qwen4)
@@ -273,6 +275,8 @@ size_t Engine::input_tokens(const Request& r) const {
     return std::visit([&](const auto& engine){return engine.input_tokens(r);},impl_->runtime);
 }
 Completion Engine::run(const Request& r,const Callbacks& cb) {
+    if (r.cpu_int8 && !std::holds_alternative<flash::Runtime>(impl_->runtime))
+        throw std::invalid_argument("CPU INT8 requires Flash Next");
     return std::visit([&](auto& engine){return engine.run(r,cb);},impl_->runtime);
 }
 #ifdef AE_CUDA

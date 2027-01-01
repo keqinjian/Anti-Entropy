@@ -1,5 +1,6 @@
 #include "experts.hpp"
 #include "matrix.hpp"
+#include "matrix_int8.hpp"
 #include "device.hpp"
 #include "core/binary_file.hpp"
 #include "planner/inspect.hpp"
@@ -50,12 +51,14 @@ const Tensor& require(const Container& part, const std::string& name,
 }
 
 void project(Reader& reader, const Tensor& t, unsigned expert, unsigned rows,
-             const float* x, float* y) {
+             const float* x, float* y,const PackedInput* packed=nullptr) {
     const auto& c=codec(t);
     const auto cols=unsigned(t.dims[0]), out=unsigned(t.dims[1]);
     if (cols%c.width) throw std::invalid_argument(t.name+": unaligned compressed row");
     const auto* p=reader.slice(t,expert,t.dims.size()==2 ? 1 : experts);
-    Projection{c,cols,out,p}.rows(0,out,rows,x,y);
+    const Projection projection{c,cols,out,p};
+    if (packed && int8_codec(c)) rows_int8(projection,0,out,*packed,y);
+    else projection.rows(0,out,rows,x,y);
 }
 
 Floats route_logits(Reader& reader, const Tensor& t, std::span<const float> x) {
@@ -128,11 +131,21 @@ struct Workspace {
     Floats gate, up;
     Workspace(unsigned rows):gate(rows*hidden),up(rows*hidden) {}
 
-    void run(Reader& reader, const Bank& bank, unsigned id, unsigned rows, const float* x, float* y) {
-        project(reader,bank.gate,id,rows,x,gate.data());
-        project(reader,bank.up,id,rows,x,up.data());
+    void run(Reader& reader,const Bank& bank,unsigned id,unsigned rows,const float* x,float* y,
+             bool cpu_int8) {
+        {
+            // Gate and Up see the same rows even when their weight encodings differ.
+            // Keep the packed buffer private to this worker and this expert job.
+            const auto packed=cpu_int8 && (int8_codec(codec(bank.gate)) || int8_codec(codec(bank.up)))
+                ? pack_int8(x,width,rows) : std::nullopt;
+            const auto* input=packed ? &*packed : nullptr;
+            project(reader,bank.gate,id,rows,x,gate.data(),input);
+            project(reader,bank.up,id,rows,x,up.data(),input);
+        }
         for (unsigned i=0; i<rows*hidden; ++i) gate[i]=gate[i]*sigmoid(gate[i])*up[i];
-        project(reader,bank.down,id,rows,gate.data(),y);
+        const auto packed=cpu_int8 && int8_codec(codec(bank.down))
+            ? pack_int8(gate.data(),hidden,rows) : std::nullopt;
+        project(reader,bank.down,id,rows,gate.data(),y,packed ? &*packed : nullptr);
     }
 };
 
@@ -164,8 +177,10 @@ struct detail::ExpertGroup::Lane {
     explicit Lane(const Container& part):io(part),inputs(max_rows*width),outputs(max_rows*width) {}
 };
 
-detail::ExpertGroup::ExpertGroup(const Model& model, Workers& workers)
-    :part_(model.owner("blk.0.ffn_gate_inp.weight")),workers_(workers) {
+detail::ExpertGroup::ExpertGroup(const Model& model,Workers& workers,bool cpu_int8)
+    :part_(model.owner("blk.0.ffn_gate_inp.weight")),workers_(workers),cpu_int8_(cpu_int8) {
+    if (cpu_int8_ && !int8_supported())
+        throw std::invalid_argument("Flash CPU INT8 requires AVX2, FMA and F16C");
     if (part_.meta.at("general.architecture")!="qwen4exp" ||
         part_.meta.at("qwen4exp.expert_used_count")!="10")
         throw std::invalid_argument("expected Flash Next 512x10 GGUF");
@@ -213,7 +228,7 @@ Result detail::ExpertGroup::run(unsigned layer, std::span<const float> x) {
         if (!job) {
             const auto begin=Clock::now();
             const auto before=lane.io.bytes;
-            lane.work.run(lane.io,shared,0,rows,x.data(),shared_output.data());
+            lane.work.run(lane.io,shared,0,rows,x.data(),shared_output.data(),cpu_int8_);
             r.shared_ms=since(begin);
             r.shared_bytes=lane.io.bytes-before;
             return;
@@ -223,7 +238,7 @@ Result detail::ExpertGroup::run(unsigned layer, std::span<const float> x) {
         const auto n=unsigned(picks.size());
         for (unsigned i=0; i<n; ++i)
             std::copy_n(x.data()+picks[i]/active*width,width,lane.inputs.data()+i*width);
-        lane.work.run(lane.io,routed,id,n,lane.inputs.data(),lane.outputs.data());
+        lane.work.run(lane.io,routed,id,n,lane.inputs.data(),lane.outputs.data(),cpu_int8_);
         for (unsigned i=0; i<n; ++i)
             std::copy_n(lane.outputs.data()+i*width,width,by_pick.data()+picks[i]*width);
     });

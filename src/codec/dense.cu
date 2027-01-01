@@ -21,10 +21,20 @@
 #endif
 
 namespace ae::cuda {
+static int volta_mma_rows(int fallback) {
+    static const int rows=[] {
+        const char* mode=std::getenv("AE_Q6_VOLTA_MMA");
+        const std::string_view option=mode ? mode : "";
+        return option=="0" ? 0 : option=="512" ? 512 : option=="1024" ? 1024 : -1;
+    }();
+    return rows<0 ? fallback : rows;
+}
+
 // Freeze layout options before sizing the arena. The same choice governs
 // the retained panel, temporary packing and each individual projection.
 MatrixPolicy MatrixPolicy::resolve(MatrixProfile profile,int sm) {
     MatrixPolicy p{profile.dense,sm,profile.half_min_rows,profile.compressed_q8};
+    if (sm==70 && p.paired_q8() && volta_mma_rows(512)==512) p.k_min_rows=512;
     if (!p.q8_candidate()) return p;
     if (profile.q8!=Q8Kernel::automatic) {
         p.q8=profile.q8;
@@ -540,9 +550,8 @@ void Dense::init(MatrixProfile profile) {
     const bool needs_mma=profile.routed!=RoutedMath::fp32 || profile.compressed_q8;
     b.routed={sm,sm>=80 && needs_mma && routed_tensor_supported()};
     if (sm==70 && needs_mma && routed_tensor_target()==70) {
-        const char* mode=std::getenv("AE_Q6_VOLTA_MMA");
-        const std::string_view option=mode ? mode : "";
-        b.routed.volta_min_rows=option=="0" ? 0 : option=="512" ? 512 : 1024;
+        b.routed.volta_min_rows=volta_mma_rows(1024);
+        b.routed.volta_panel_rows=volta_mma_rows(512);
     }
     if (b.policy.q8_candidate() || b.policy.paired_q8()) {
         static_assert(detail::q8_product::probe::bytes<=tile);
@@ -582,6 +591,10 @@ void Dense::init(MatrixProfile profile) {
 ExpertPath Dense::experts(Encoding bank,int n,RoutedMath request) const {
     if (!backend_) return {};
     return {storage_.data(),backend_->routed.select(request,bank,n),backend_->l2};
+}
+
+void Dense::enable_volta_tail() {
+    if (backend_) backend_->routed.compensated_tail=true;
 }
 
 void Dense::enable_resident_tiles(Dense& prefix) {
@@ -783,8 +796,9 @@ bool Dense::multiply(Encoding enc,const void* src,const float* x,float* y,int co
         if (kernel>=0) view.q8=q8_resolve(static_cast<Q8Kernel>(kernel),n);
     }
     if (lib.trace_input && cols==2048 && (view.layout==Layout::q8_digits || view.layout==Layout::pair)) {
-        std::fprintf(stderr,"ae.bunny device=%d sm=%d op=q8x4-input kernel=%s n=%d m=%d retained=%d\n",
-                     lib.device,lib.policy.sm,view.layout==Layout::pair ? "fp16-pair" : q8_name(view.q8),
+        const char* op=enc==Encoding::Q5_K ? "q5k-input" : enc==Encoding::Q6_K ? "q6k-input" : "q8x4-input";
+        std::fprintf(stderr,"ae.bunny device=%d sm=%d op=%s kernel=%s n=%d m=%d retained=%d\n",
+                     lib.device,lib.policy.sm,op,view.layout==Layout::pair ? "fp16-pair" : q8_name(view.q8),
                      n,rows,int(view.retained));
         lib.trace_input=false;
     }
@@ -942,6 +956,7 @@ void Dense::init(MatrixProfile) {
 }
 ExpertPath Dense::experts(Encoding,int,RoutedMath) const { return {}; }
 void Dense::enable_resident_tiles(Dense&) {}
+void Dense::enable_volta_tail() {}
 bool Dense::block_mixer() const { return false; }
 MatrixPath Dense::path(Encoding,int,int,int,bool) const { return {Layout::original,false}; }
 bool Dense::independent_panels(int) const { return false; }

@@ -52,6 +52,19 @@ jobs:
       - name: Native regression tests
         run: ctest --test-dir out/ci -C Release --no-tests=error --output-on-failure
 
+      # The native generation server requires CUDA, but its HTTP parser is
+      # ordinary C++20. Check it with the same header versions as Studio.
+      - name: Compile HTTP request parser without CUDA toolkit
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p out/http-headers/nlohmann
+          curl --fail --location --retry 3 --max-time 60 \
+            https://raw.githubusercontent.com/nlohmann/json/v3.12.0/single_include/nlohmann/json.hpp \
+            --output out/http-headers/nlohmann/json.hpp
+          echo "aaf127c04cb31c406e5b04a63f1ae89369fccde6d8fa7cdda1ed4f32dfc5de63  out/http-headers/nlohmann/json.hpp" | sha256sum --check
+          c++ -std=c++20 -DAE_CUDA -DAE_SOLO_JOURNAL -Isrc -isystem out/http-headers \
+            -fsyntax-only src/server/input.cpp
+
       - name: Install CLI and SDK
         run: cmake --install out/ci --config Release --prefix "${{ github.workspace }}/out/sdk"
       - name: Check installed CLI

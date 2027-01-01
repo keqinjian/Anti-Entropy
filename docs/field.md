@@ -19,6 +19,8 @@ python tools/field_bench.py report out/field
 
 `report` 支持离线读取 [preview_bench](../tools/preview_bench.py) 和 [compare_qwen](../tools/compare_qwen.py) 的计时报告。旧配方只有完整参数摘要吻合才显示显存上限。用 `python tools/field_bench.py report --pair before.json after.json` 可拆解两次六轮实测的时间变化，适合核对升级前后或不同精度的表现。
 
+在同一张卡上比较两种量化，运行 `python tools/field_bench.py report --cross-quant q6.json iq3.json`。先看首轮预填，再看生成长度、每批验证耗时和草稿接受率各自影响了多少时间。追问会继承上一轮回答，工具会标出实际变化的历史。
+
 跨引擎长读对照可以直接复用 Studio 下载的 GGUF 目录。将 `--data` 指向单一量化的两份分片，`--prompt-file` 传入本地 UTF-8 文件。每个引擎读两次相同输入，关闭提示缓存。报告区分首轮与复读、精度和草稿设置。Strata 或原始 ID 回放仍需带转换文件的目录。
 
 ```powershell
@@ -27,7 +29,7 @@ python tools/compare_qwen.py --ae bin/ae.exe --llama D:/llama/llama-server.exe -
 
 固定配方可用 `preview_bench.py --recipe` 复现。比较 `q4-mapped-12` 和 `q4-boost-mapped-12` 时，只有矩阵计算档不同。同组还有 7 和 24 GiB 两档，三档均需 32 GiB 主存预算，含 26 GiB 锁页额度。要复现 Q6 与 IQ3 的等显存对照，用 `q4-boost-auto-11` 或 `q4-boost-auto-22` 跑 Q6，主存和锁页额度相同，草稿深度自动选择。
 
-UD-IQ3_XXS 使用 `q4-iq3-boost-5`、`-7`、`-11`、`-15`、`-18`、`-22` 或 `-31`，末尾数字是显存预算（GiB）。预填窗口和 MTP 自动选择，常规锁页上限 128 MiB。主存宽裕时可对照 `q4-iq3-mapped-7`、`-11`、`-15`，分别允许锁定 12、8、3 GiB 主存，关闭原文查找，用 GPU 直读压缩专家。两组配方都给引擎 24 GiB 主存。其余 `q4-*` 配方用于 UD-Q6_K_XL，启动前会检查实际量化布局。
+UD-IQ3_XXS 使用 `q4-iq3-boost-5`、`-7`、`-11`、`-15`、`-18`、`-22` 或 `-31`，末尾数字是显存预算（GiB）。预填窗口和 MTP 自动选择，常规锁页上限 128 MiB。主存宽裕时可对照 `q4-iq3-mapped-5`、`-7`、`-11`、`-15`，锁页上限分别为 13596、12288、8192、3072 MiB，关闭原文查找，用 GPU 直读压缩专家。两组配方都给引擎 24 GiB 主存。其余 `q4-*` 配方用于 UD-Q6_K_XL，启动前会检查实际量化布局。
 
 ### V100
 

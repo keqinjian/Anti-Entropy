@@ -1,6 +1,7 @@
 #include <anti_entropy/engine.hpp>
 #include <array>
 #include <iostream>
+#include <stdexcept>
 
 int main(int argc,char** argv) try {
     if (argc!=2) {
@@ -13,8 +14,9 @@ int main(int argc,char** argv) try {
     ae::Limits budget;
     budget.gpus={0};
     budget.caps={32*1024*ae::MiB};
-    auto host=ae::probe(budget.gpus);
-    ae::limit_cores(budget.cores);
+    auto host=ae::probe_limited(budget.gpus,budget.cores);
+    if (!budget.cores || budget.cores>host.cores)
+        throw std::runtime_error("invalid physical CPU budget");
     ae::Request settings;
     const auto flash=ae::flash::matches(model);
     settings.context=flash?2048:4096;

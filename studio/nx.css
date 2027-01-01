@@ -415,6 +415,9 @@ dialog::backdrop { background: color-mix(in srgb, var(--rail) 55%, transparent);
 #nx-modal-body { padding: 18px 20px; max-height: 70vh; overflow-y: auto }
 #nx-modal-body:has(#dl-variants) { max-height: calc(92dvh - 68px) }
 #nx-modal-body p + p { margin-top: 10px }
+#nx-update { padding: 12px 14px; margin-bottom: 16px; border: 1px solid var(--line); background: var(--panel2); overflow-wrap: anywhere }
+#nx-update .lab { display: block; margin-bottom: 2px }
+#nx-update .nx-new-version { border-top: 1px solid var(--line); margin-top: 10px; padding-top: 10px; color: var(--hi) }
 .nx-modal-actions:not(:empty) { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 20px 18px }
 .pal-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px,1fr)); gap: 10px }
 .pal-grid button { display: grid; gap: 8px; text-align: left; padding: 10px; border: 1px solid var(--line2); background: var(--field); font: 600 13px/1.2 var(--f-body); color: var(--ink) }

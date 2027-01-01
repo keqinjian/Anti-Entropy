@@ -15,17 +15,41 @@ const nxDownload = (() => {
     const selected = d => d.variants?.find(v => v.variant === variant) || d;
     let timer, revision = 0, phase, pending = false, enough = false, variant;
 
+    function budget(s) {
+        // Mirror the recommender's single-card choice, including manual limits.
+        const c = nxDeploy.base(s), grants = new Map(c.gpus.map(g => [g.gpu, g.vram_mib]));
+        const cards = s.devices.filter(d => d.sm >= 70 && (!grants.size || grants.has(d.gpu)));
+        const limit = d => Math.min(nxDeploy.gpuRoom(d,c.reserve_mib), grants.get(d.gpu) ?? Infinity);
+        const card = cards.sort((a,b) => limit(b) - limit(a))[0];
+        const {available_bytes, ram_bytes} = s.host;
+        return {card, vram:card && limit(card) * 2**20, selected:grants.size,
+            ram:Math.min(available_bytes ?? ram_bytes, c.ram_mib * 2**20)};
+    }
     function hardware(s) {
-        const capacity = d => d.free_bytes ?? d.vram_bytes;
-        const card = s.devices.filter(d => d.sm >= 70).sort((a,b) => capacity(b) - capacity(a))[0];
-        const {available_bytes:ram, ram_bytes:total} = s.host;
+        const {card,vram,ram,selected} = budget(s);
         const metric = (title, bytes) => html`<div><span class="lab">${title}</span>
             <b class="num sm">${fmt.gib(bytes)}<small>GiB</small></b></div>`;
         return html`<div class="metrics">
-            ${metric(fmt.finite(card?.free_bytes) ? '空闲显存' : '总显存', card && capacity(card))}
-            ${metric(fmt.finite(ram) ? '可用内存' : '总内存', ram ?? total)}
+            ${metric(selected > 1 ? '所选单卡最高上限' : '单卡显存上限', vram)}
+            ${metric('可用内存上限', ram)}
         </div>
-        ${card ? html`<p class="note">${fmt.gpu(card)} · 总显存 ${fmt.mem(card.vram_bytes)}</p>` : ''}`;
+        ${card ? html`<p class="note">GPU ${card.gpu} · ${fmt.gpu(card)} · 总显存 ${fmt.mem(card.vram_bytes)} · 已扣预留${fmt.finite(card.free_bytes) ? '' : '，待探测空闲显存'}</p>` : ''}`;
+    }
+    function advice(s, fallback) {
+        const {card,vram,ram,selected} = budget(s);
+        if (!card) return selected ? {status:'warning', message:'所选显卡中未检测到 SM 7.0 及以上设备。请重新探测或换卡。'} : fallback;
+        if (!vram) return {status:'warning', message:'扣除预留后已无可用显存。请先释放显存或更换显卡。'};
+        if (!s.download.variants) return fallback;
+        // The server's general advice uses installed capacity. Use the same
+        // 24/30 GiB reference points here with the user's actual allowance.
+        if (variant === 'iq3_xxs') {
+            if (vram + 64 * 2**20 < 24 * 2**30) return {message:'部分专家可能放在主存。建议从单路 8K 起步，比较「速度优先」与「节省资源」的主存占用和 MTP。'};
+        } else if (vram < 30 * 2**30) {
+            if (selected > 1) return {message:'Q6 可组合所选显卡。下载后先预览各卡用量，IQ3_XXS 仅使用单卡。'};
+            if (ram < 32 * 2**30) return {message:'Q6 单卡可能需分层加载。主存有限时可选更小的 IQ3_XXS，先保留小额锁页。'};
+            return {message:'优先精度可选 Q6，预览时比较主存直读方案。想减少专家搬运可试更小的 IQ3_XXS。'};
+        }
+        return fallback;
     }
     function select(source) {
         const d = selected(nx.state.download);
@@ -48,7 +72,8 @@ const nxDownload = (() => {
                 if (!current()) return;
                 const {free, required, total, folder, qwen4} = info;
                 enough = required <= free;
-                write('dl-hint', qwen4?.message ? html`<p class="note"><span class="${qwen4.status === 'warning' ? 'warn' : ''}">${qwen4.message}</span></p>` : '');
+                const hint = advice(nx.state, qwen4);
+                write('dl-hint', hint?.message ? html`<p class="note"><span class="${hint.status === 'warning' ? 'warn' : ''}">${hint.message}</span></p>` : '');
                 write('dl-folder', folder);
                 write('dl-room', html`磁盘可用 ${fmt.mem(free)} · 还需下载 ${fmt.mem(required)}
                     ${enough ? '' : html`<b class="err">空间不足，请换目录。</b>`}`);

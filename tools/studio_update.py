@@ -1,0 +1,250 @@
+"""Explicit, side-by-side updates for the portable Windows release."""
+import argparse
+import hashlib
+import json
+import ntpath
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import zipfile
+from http.client import HTTPException
+from pathlib import Path, PureWindowsPath
+from urllib.request import Request, urlopen
+
+if __package__:
+    from .observation import ENGINE
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from observation import ENGINE
+
+
+ROOT = Path(__file__).resolve().parents[1]
+REPO = "keqinjian/Anti-Entropy"
+API = f"https://api.github.com/repos/{REPO}/releases?per_page=100"
+RELEASES = f"https://github.com/{REPO}/releases"
+SUMS = "SHA256SUMS.txt"
+MIB = 1024 * 1024
+REQUIRED = ("Install.cmd", "bin/ae.exe", "tools/studio_server.py", "studio/index.html")
+
+
+def _version(version):
+    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:-([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*))?", version, re.ASCII)
+    if not match:
+        return None
+    # The unnumbered 0.1 preview followed preview.6. Keep later releases
+    # and other version series in their normal semver order.
+    suffix = "preview.6.1" if version == "0.1.0-preview" else match[4]
+    parts = tuple((0, int(p)) if p.isdigit() else (1, p) for p in (suffix or "").split("."))
+    return tuple(map(int, match.groups()[:3])), suffix is None, parts
+
+
+def _open(url):
+    return urlopen(Request(url, headers={"User-Agent": f"Anti-Entropy-Update/{ENGINE}"}), timeout=30)
+
+
+def _read(url, limit):
+    with _open(url) as response:
+        data = response.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("GitHub 发行信息过大。")
+    return data
+
+
+def _release():
+    try:
+        releases = json.loads(_read(API, 4 * MIB))
+    except (OSError, HTTPException, ValueError):
+        raise ValueError("无法读取 GitHub 发行信息，请检查网络或稍后重试。") from None
+    candidates = []
+    if not isinstance(releases, list):
+        raise ValueError("GitHub 发行信息格式无效。")
+    for item in releases:
+        tag = item.get("tag_name", "")
+        key = _version(tag[1:]) if tag.startswith("v") else None
+        if key and not item.get("draft"):
+            name = f"Anti-Entropy-{tag}-windows-x64.zip"
+            assets = {asset["name"]: asset for asset in item.get("assets", [])}
+            if name in assets:
+                candidates.append((key, tag, name, assets))
+    if not candidates:
+        raise ValueError("未找到官方 Windows x64 发行包。")
+    _, tag, name, assets = max(candidates, key=lambda entry: entry[0])
+    asset = assets[name]
+    if SUMS not in assets or type(asset.get("size")) is not int or not 0 < asset["size"] <= 1024 * MIB:
+        raise ValueError("官方发行包大小异常或缺少 SHA256SUMS.txt，暂时无法更新。")
+    return tag[1:], name, asset
+
+
+def _valid(folder, version):
+    if not all((folder / name).is_file() for name in REQUIRED):
+        return False
+    try:
+        source = (folder / "tools/observation.py").read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return False
+    match = re.search(r"""^ENGINE\s*=\s*["']([^"']+)["']""", source, re.M)
+    return match is not None and match[1] == version
+
+
+def _check():
+    latest, name, asset = _release()
+    target = ROOT.parent / f"Anti-Entropy-v{latest}"
+    newer = _version(latest) > _version(ENGINE)
+    installed = newer and _valid(target, latest)
+    available = newer and not installed
+    if available and os.path.lexists(target):
+        raise ValueError("同名目录已存在，无法确认版本。请先移走同名目录，更新不会覆盖已有文件。")
+    message = (f"已准备好 {latest}，请退出旧版并双击新版目录中的 Install.cmd。" if installed else
+               f"可更新到 {latest}，旧版将保留。" if available else "已是最新版本。")
+    result = dict(current=ENGINE, latest=latest, available=available, installed=installed,
+                  size_bytes=asset["size"] if available else 0, url=f"{RELEASES}/tag/v{latest}",
+                  folder=str(target) if installed else "", message=message)
+    return result, target, name, asset
+
+
+def check():
+    """Look up official releases, including previews, without downloading any assets."""
+    return _check()[0]
+
+
+def _download(url, name, asset, archive, verbose):
+    sums = _read(url + SUMS, 64 * 1024).decode("utf-8-sig")
+    pattern = r"^([0-9a-fA-F]{64})[ \t]+\*?" + re.escape(name) + r"\r?$"
+    hashes = re.findall(pattern, sums, re.M)
+    if len(hashes) != 1:
+        raise ValueError("官方 SHA256SUMS.txt 中未找到唯一对应的校验值。")
+    expected = hashes[0].lower()
+    if asset.get("digest") and asset["digest"] != f"sha256:{expected}":
+        raise ValueError("GitHub 发行信息与 SHA256SUMS.txt 不一致。")
+
+    size = asset["size"]
+    if verbose:
+        print(f"正在下载 {name}（{size / MIB:.1f} MiB）")
+    digest = hashlib.sha256()
+    with _open(url + name) as source, archive.open("xb") as output:
+        while chunk := source.read(MIB):
+            if output.tell() + len(chunk) > size:
+                raise ValueError("发行包超过官方标注的大小。")
+            digest.update(chunk)
+            output.write(chunk)
+            if verbose:
+                print(f"\r已下载 {output.tell() / size:.0%}", end="", flush=True)
+        if verbose:
+            print()
+        if output.tell() != size or digest.hexdigest() != expected:
+            raise ValueError("发行包大小或 SHA256 校验失败。")
+
+
+def _invalid(part):
+    if not part or part.endswith((" ", ".")) or re.search(r'[\\:\x00]', part):
+        return True
+    if hasattr(ntpath, "isreserved"):
+        return ntpath.isreserved(part)
+    return PureWindowsPath(part).is_reserved()
+
+
+def _extract(archive, folder):
+    with zipfile.ZipFile(archive) as bundle:
+        if sum(entry.file_size for entry in bundle.infolist()) > 2048 * MIB:
+            raise ValueError("发行包解压后过大。")
+        for entry in bundle.infolist():
+            parts = entry.orig_filename.removesuffix("/").split("/")
+            if parts[0] != "Anti-Entropy" or stat.S_ISLNK(entry.external_attr >> 16) or any(map(_invalid, parts)):
+                raise ValueError("发行包中存在无效路径。")
+            if entry.is_dir():
+                continue
+            path = folder.joinpath(*parts[1:])
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with bundle.open(entry) as src, path.open("xb") as dest:
+                shutil.copyfileobj(src, dest, MIB)
+
+
+def install(expected=None, *, verbose=False):
+    """Recheck the selected release and publish a verified sibling directory in one rename."""
+    info, target, name, asset = _check()
+    latest = info["latest"]
+    if expected is not None and latest != expected:
+        raise ValueError("官方最新版本已发生变化，请重新检查更新。")
+    if not info["available"]:
+        return info
+
+    with tempfile.TemporaryDirectory(prefix=".ae-update-", dir=ROOT.parent) as tmp:
+        archive = Path(tmp) / name
+        folder = Path(tmp) / "Anti-Entropy"
+        _download(f"{RELEASES}/download/v{latest}/", name, asset, archive, verbose)
+        if verbose:
+            print("SHA256 校验通过，正在解压。")
+        _extract(archive, folder)
+        if not _valid(folder, latest):
+            raise ValueError("发行包缺少启动文件或版本与标签不符。")
+        # A host-wide CUDA pause must survive switching to the new installation.
+        if (ROOT / ".local/PAUSE-CUDA").exists():
+            (folder / ".local").mkdir(exist_ok=True)
+            with (folder / ".local/PAUSE-CUDA").open("x", encoding="utf-8") as pause:
+                pause.write("旧版已暂停 CUDA，请先检查主机和旧目录中的暂停记录。\n")
+        if os.path.lexists(target):
+            raise ValueError("同名目录已存在，已取消安装。")
+        folder.rename(target)
+    info.update(installed=True, available=False, fresh=True, folder=str(target),
+                message=f"{latest} 已准备好。请退出旧版 Studio，再双击新版目录中的 Install.cmd。")
+    return info
+
+
+def _show(folder):
+    script = Path(folder) / "Install.cmd"
+    print(script)
+    print("预设和模型保留在原处，请保留旧版目录。需要回退时可运行旧版 Install.cmd。")
+    if os.name == "nt":
+        explorer = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "explorer.exe"
+        try:
+            subprocess.Popen([str(explorer), "/select,", str(script)])
+        except OSError:
+            print("请在资源管理器中打开上方路径。")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="仅检查更新")
+    mode.add_argument("--install", metavar="VERSION", help="指定预期版本。若官方最新版本已改变，取消安装")
+    parser.add_argument("--json", action="store_true", help="仅输出 JSON")
+    parser.add_argument("--pause", action="store_true", help="退出前等待按键")
+    args = parser.parse_args(argv)
+    try:
+        if not args.json:
+            print(f"当前版本 {ENGINE}，正在检查 GitHub 官方发行版本。", flush=True)
+        info = check() if args.check else install(args.install, verbose=not args.json)
+        if args.json:
+            print(json.dumps(info))
+        else:
+            if args.pause and info.get("fresh") and hasattr(os, "startfile"):
+                print(f"{info['latest']} 安装完成，旧版和权重已保留。请先退出旧版 Studio。")
+                try:
+                    if not input("按回车启动新版，或输入 N 稍后手动启动。").strip():
+                        folder = Path(info["folder"])
+                        os.startfile(str(folder / "Install.cmd"), cwd=str(folder))
+                        return 0
+                except (EOFError, OSError):
+                    pass  # A detached console can still reveal the verified launcher.
+            else:
+                print(info["message"])
+            if info["installed"] and not args.check:
+                _show(info["folder"])
+        status = 0
+    except (ValueError, OSError, HTTPException, zipfile.BadZipFile) as exc:
+        print(json.dumps({"error": str(exc)}) if args.json else f"更新失败，旧版已保留。{exc}")
+        status = 1
+    if args.pause and not args.json:
+        try:
+            input("按回车键关闭窗口。")
+        except EOFError:
+            pass
+    return status
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -35,6 +35,11 @@ u64 times(u64 a, u64 b) {
     return a * b;
 }
 
+u64 sum(u64 a, u64 b) {
+    require(b <= numeric_limits<u64>::max() - a, "model size overflow");
+    return a + b;
+}
+
 u64 number(string_view x) {
     u64 value;
     auto [end, ec] = from_chars(x.data(), x.data() + x.size(), value);
@@ -42,20 +47,49 @@ u64 number(string_view x) {
     return value;
 }
 
+// Limit metadata, not model weight bytes. The limits leave room for large
+// vocabularies while bounding memory and time spent on untrusted headers.
+constexpr u64 max_metadata_text = 100'000'000;
+constexpr u64 max_gguf_header = 256ull << 20;
+constexpr u64 max_array_materialization = 256ull << 20;
+constexpr u64 max_descriptors = 1'000'000;
+
+void count_descriptor(u64& count, const char* reason) {
+    require(count < max_descriptors, reason);
+    ++count;
+}
+
+const Path& regular_file(const Path& path) {
+    require(filesystem::is_regular_file(path), "expected a regular model file");
+    return path;
+}
+
 // Sequential scans avoid a system seek per token in a large GGUF vocabulary.
 struct Reader {
     ifstream in;
     u64 pos, limit;
+    bool bounded_header = false;
 
     explicit Reader(const Path& path, u64 offset = 0)
-        : in(path, ios::binary), pos(offset), limit(filesystem::file_size(path)) {
-        require(in && offset <= limit, "cannot open model file or invalid offset");
+        : in(regular_file(path), ios::binary), pos(offset), limit(0) {
+        require(bool(in), "cannot open model file");
         in.exceptions(ios::badbit | ios::failbit);
-        if (offset) in.seekg(offset);
+        // Measure the opened stream, not a second lookup of the pathname.
+        in.seekg(0, ios::end);
+        const auto end = static_cast<streamoff>(in.tellg());
+        require(end >= 0, "cannot determine model file size");
+        limit = static_cast<u64>(end);
+        require(offset <= limit, "invalid model file offset");
+        in.seekg(static_cast<streamoff>(offset), ios::beg);
+    }
+
+    void check_extent(u64 n, const char* reason) const {
+        require(n <= limit - pos, bounded_header ?
+                "GGUF metadata exceeds 256 MiB header limit" : reason);
     }
 
     void consume(u64 n) {
-        require(n <= limit - pos, "truncated metadata");
+        check_extent(n, "truncated metadata");
         pos += n;
     }
 
@@ -68,7 +102,7 @@ struct Reader {
     }
 
     string text(u64 n) {
-        require(n <= 100'000'000, "metadata string too large");
+        require(n <= max_metadata_text, "metadata string too large");
         consume(n);
         string out(n, '\0');
         in.read(out.data(), n);
@@ -79,8 +113,11 @@ struct Reader {
 
     void skip(u64 n) {
         consume(n);
-        if (n > 4096) in.seekg(pos);
-        else in.ignore(n);
+        if (n > 4096) in.seekg(static_cast<streamoff>(pos), ios::beg);
+        else {
+            in.ignore(static_cast<streamsize>(n));
+            require(static_cast<u64>(in.gcount()) == n, "truncated metadata");
+        }
     }
 };
 
@@ -110,13 +147,17 @@ string scalar(Reader& r, u32 kind) {
     }
 }
 
-Container::Array array_info(Reader& r) {
+u64 array_width(u32 type) {
     constexpr unsigned width[] = {1,1,2,2,4,4,4,1,8,0,8,8,8};
-    const auto type = r.read<u32>();
     require(type < size(width) && width[type], "unsupported GGUF array type");
+    return width[type];
+}
+
+Container::Array array_info(Reader& r) {
+    const auto type = r.read<u32>();
     const auto count = r.read<u64>(), start = r.pos;
-    const auto lower_bound = times(count, width[type]);
-    require(lower_bound <= r.limit - start, "truncated GGUF array");
+    const auto lower_bound = times(count, array_width(type));
+    r.check_extent(lower_bound, "truncated GGUF array");
     if (type == 8) {
         for (u64 i = 0; i < count; ++i) r.skip(r.read<u64>());
     } else {
@@ -173,6 +214,18 @@ void gguf(Reader& r, Container& c) {
     const auto version = r.read<u32>();
     require(version == 2 || version == 3, "unsupported GGUF version");
     const auto nt = r.read<u64>(), nm = r.read<u64>();
+    const auto file_size = r.limit;
+    // Bound how far a claimed header may drive a scan.
+    // Each tensor descriptor needs at least 32 bytes and
+    // every metadata entry at least 13 (including even an empty key).
+    r.limit = min(r.limit, max_gguf_header);
+    r.bounded_header = r.limit < file_size;
+    const auto remaining = r.limit - r.pos;
+    require(nt <= remaining / 32 && nm <= (remaining - nt * 32) / 13,
+            r.bounded_header ? "GGUF header counts exceed 256 MiB header limit" :
+                               "GGUF header counts exceed metadata extent");
+    require(nt <= max_descriptors && nm <= max_descriptors - nt,
+            "GGUF header exceeds descriptor count limit");
     for (u64 i = 0; i < nm; ++i) {
         auto key = r.str();
         require(!c.meta.contains(key) && !c.arrays.contains(key), "duplicate GGUF metadata");
@@ -202,8 +255,11 @@ void gguf(Reader& r, Container& c) {
         t.offset = r.read<u64>();
         require(t.offset % alignment == 0, "misaligned GGUF tensor");
     }
-    const auto base = (r.pos + alignment - 1) & ~(alignment - 1);
-    require(base <= r.limit, "truncated GGUF header");
+    r.limit = file_size;
+    r.bounded_header = false;
+    const auto padding = (alignment - r.pos % alignment) % alignment;
+    require(padding <= r.limit - r.pos, "truncated GGUF header");
+    const auto base = r.pos + padding;
     for (auto& t : c.tensors) {
         require(t.offset <= r.limit - base, "GGUF offset out of range");
         t.offset += base;
@@ -328,15 +384,19 @@ void safetensors(Reader& r, Container& c) {
     const auto header = r.text(r.read<u64>());
     Json j{header};
     bool metadata = false;
+    u64 descriptors = 0;
+    auto count = [&]{ count_descriptor(descriptors, "Safetensors header exceeds descriptor count limit"); };
     j.object([&](const string& name) {
         if (name == "__metadata__") {
             require(!metadata, "duplicate Safetensors metadata");
             metadata = true;
             j.object([&](const string& k) {
+                count();
                 require(c.meta.emplace(k, j.str()).second, "duplicate metadata key");
             });
             return;
         }
+        count();
         auto& t = c.tensors.emplace_back();
         t.name = name;
         bool shape = false, dtype = false, range = false;
@@ -378,7 +438,7 @@ void check_ranges(Container& c, u64 header, u64 size) {
     for (const auto& t : c.tensors) {
         require(names.insert(t.name).second, "duplicate tensor");
         require(end <= t.offset, "overlapping tensor range");
-        require(t.bytes <= size - t.offset, "truncated tensor data");
+        require(t.offset <= size && t.bytes <= size - t.offset, "truncated tensor data");
         if (packed) require(end == t.offset, "gap in Safetensors data");
         end = t.offset + t.bytes;
     }
@@ -416,8 +476,16 @@ std::vector<std::string> strings(const Container& file, std::string_view key) {
     Reader r(file.path, a.offset);
     require(a.bytes <= r.limit - r.pos, "truncated GGUF array");
     r.limit = r.pos + a.bytes;
+    const auto minimum = times(a.count, array_width(a.type));
+    require(minimum <= a.bytes && (a.type == 8 || minimum == a.bytes), "invalid GGUF array extent");
+    // Numeric values can expand into decimal strings. Bound logical vector
+    // entries and decoded text, even for a valid file range (not process RSS).
+    const auto entry = sizeof(std::string) + (a.type == 8 ? 0 : 48);
+    require(a.count <= max_array_materialization / entry &&
+            (a.type != 8 || a.bytes <= max_array_materialization - a.count * entry),
+            "GGUF array exceeds 256 MiB materialization limit");
     std::vector<std::string> values;
-    values.reserve(a.count);
+    values.reserve(static_cast<size_t>(a.count));
     for (u64 i = 0; i < a.count; ++i) values.push_back(scalar(r, a.type));
     require(r.pos == r.limit, "GGUF array extent changed");
     return values;
@@ -465,7 +533,7 @@ struct WeightMap {
             for (const auto& t : file.tensors) {
                 auto it = entries.find(t.name);
                 require(it != entries.end() && it->second == shard, "Safetensors index mismatch");
-                bytes += t.bytes;
+                bytes = sum(bytes, t.bytes);
                 ++tensors;
             }
         }
@@ -479,14 +547,22 @@ WeightMap read_index(const Path& index) {
     auto data = r.text(r.limit);
     Json j{data};
     WeightMap map;
+    bool metadata = false;
+    u64 descriptors = 0;
+    auto count = [&]{ count_descriptor(descriptors, "Safetensors index exceeds descriptor count limit"); };
     j.object([&](const string& key) {
-        if (key == "metadata") {
+        if (key == "metadata" && !metadata) {
+            metadata = true;
+            unordered_set<string> keys;
             j.object([&](const string& k){
+                count();
+                require(keys.insert(k).second, "duplicate Safetensors index metadata key");
                 const auto value = j.integer();
                 if (k == "total_size") map.total = value;
             });
         } else if (key == "weight_map" && map.entries.empty()) {
             j.object([&](const string& name){
+                count();
                 auto shard = j.str();
                 require(shard.ends_with(".safetensors") && shard.find_first_of("/\\:") == string::npos &&
                         shard.find('\0') == string::npos, "expected a sibling Safetensors filename");

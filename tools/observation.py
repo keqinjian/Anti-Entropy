@@ -6,7 +6,7 @@ from statistics import median
 
 
 FORMAT = "ae-observation-v1"
-ENGINE = "0.1.0-preview.6"
+ENGINE = "0.1.0-preview"
 LEGACY_ENGINE = "0.1.0-preview.5"
 EXPERIMENT = "ae-experiment-v1"
 INPUT_TOKENS = (1069, 1953)
@@ -198,7 +198,7 @@ def validate(report):
     require(type(report) is dict and report.get("kind") in ("hardware", "benchmark"), "kind")
     benchmark = report["kind"] == "benchmark"
     fields(report, "format kind engine platform cores gpus" + (" benchmark" if benchmark else ""))
-    require(report["format"] == FORMAT and report["engine"] in (ENGINE, LEGACY_ENGINE), "version")
+    require(report["format"] == FORMAT and report["engine"] in (ENGINE, "0.1.0-preview.6", LEGACY_ENGINE), "version")
     require(report["platform"] in ("windows", "linux"), "platform")
     integer(report["cores"], 1, 1024, "cores")
     cards = report["gpus"]

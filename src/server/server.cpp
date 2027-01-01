@@ -552,7 +552,7 @@ public:
         } catch (const std::exception& e) {
             throw failed(e.what());
         } catch (...) {
-            // Bonsai can signal an interrupted upload with a non-std exception.
+            // Keep the model unloaded even if a custom runtime throws a non-std exception.
             throw failed("Model transition interrupted.");
         }
         const auto elapsed = ms(Clock::now() - start);
@@ -638,7 +638,8 @@ Json describe(const Options& options) {
             {"flash_checkpoint_full_bytes", runtime.flash_checkpoint_full_bytes},
             {"flash_checkpoint_tokens", runtime.flash_checkpoint_tokens},
             {"kv_pool_tokens", options.kv_pool_tokens},
-            {"matmul", matmul_name(options.matmul)},
+            {"matmul", options.cpu_int8 ? std::string_view("cpu-int8") : matmul_name(options.matmul)},
+            {"cpu_int8", options.cpu_int8},
             {"codec_policy", codec_policy_name(options.codec_policy)},
             {"max_tokens", options.max_tokens},
             {"batch_decode", runtime.batch_decode}, {"batch_verify", runtime.batch_verify}, {"vision", vision},
@@ -890,6 +891,9 @@ void validate(const Options& options) {
 #ifndef _WIN32
     if (vision) throw std::invalid_argument("Vision reader integration currently requires Windows.");
 #endif
+    if (options.cpu_int8 && (options.features.id!="qwen3.8-flash-next-q8g" ||
+        options.matmul!=MatmulMode::strict || options.parallel!=1 || options.duet || options.run_replica))
+        throw std::invalid_argument("CPU INT8 requires a single CPU-only Flash Next runtime.");
     if (options.project_draft && (options.features.id != "qwen4-35b-a3b" || options.parallel != 1 ||
         options.matmul != MatmulMode::strict || options.duet || options.run_replica ||
         !options.runtime.mtp || !options.runtime.lookup))

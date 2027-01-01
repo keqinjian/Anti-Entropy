@@ -79,6 +79,74 @@ static void gguf_files(const fs::path& dir) {
     for (const auto& p : {a, b, other, dir}) fs::remove(p);
 }
 
+// Small ordinary records pin the header validation contract independently
+// of real weights. The invalid case is just a missing declared descriptor.
+static void gguf_metadata(const fs::path& path) {
+    auto write = [&](std::uint64_t tensors,std::uint32_t version=3) {
+        std::ofstream out(path, std::ios::binary);
+        auto put = [&](auto value){ out.write(reinterpret_cast<const char*>(&value),sizeof value); };
+        auto text = [&](std::string_view value){ put(std::uint64_t(value.size())); out << value; };
+        out << "GGUF";
+        put(version);
+        put(tensors);
+        put(std::uint64_t{5});
+        text("general.alignment");
+        put(std::uint32_t{4});
+        put(std::uint32_t{16});
+        text("labels");
+        put(std::uint32_t{9}); // array
+        put(std::uint32_t{8}); // string elements
+        put(std::uint64_t{2});
+        text("");
+        text("example");
+        text("indices");
+        put(std::uint32_t{9});
+        put(std::uint32_t{5}); // signed 32-bit integer elements
+        put(std::uint64_t{3});
+        for (std::int32_t i : {-17, 0, 42}) put(i);
+        text("scores");
+        put(std::uint32_t{9});
+        put(std::uint32_t{6}); // float elements
+        put(std::uint64_t{2});
+        put(1.25f);
+        put(-.5f);
+        text("empty");
+        put(std::uint32_t{9});
+        put(std::uint32_t{12}); // double elements, no data follows
+        put(std::uint64_t{0});
+        text("scalar");
+        put(std::uint32_t{1});
+        put(std::uint64_t{1});
+        put(std::uint32_t{0});
+        put(std::uint64_t{0});
+        out << std::string((16-std::uint64_t(out.tellp())%16)%16,'\0');
+        put(1.0f);
+        check(out.good());
+    };
+    write(1);
+    auto file=ae::inspect(path);
+    check(file.tensors.size()==1 && file.tensors.front().offset%16==0);
+    auto check_arrays = [](const ae::Container& file) {
+        check(ae::strings(file,"labels")==std::vector<std::string>{"","example"});
+        check(ae::strings(file,"indices")==std::vector<std::string>{"-17","0","42"});
+        check(ae::strings(file,"scores")==std::vector<std::string>{"1.25","-0.5"});
+        check(ae::strings(file,"empty").empty());
+    };
+    check_arrays(file);
+    check(file.arrays.at("indices").bytes==3*sizeof(std::int32_t));
+    auto& indices=file.arrays.at("indices");
+    --indices.count; // The fixed-width extent must match exactly, not just fit.
+    rejects([&]{ ae::strings(file,"indices"); },"invalid GGUF array extent");
+    auto& labels=file.arrays.at("labels");
+    labels.count=3;
+    rejects([&]{ ae::strings(file,"labels"); },"invalid GGUF array extent");
+    write(1,2);
+    check_arrays(ae::inspect(path));
+    write(16);
+    rejects([&]{ ae::inspect(path); },"GGUF header counts exceed metadata extent");
+    fs::remove(path);
+}
+
 static void iq4_rows(const fs::path& path) {
     // One row per head. The first straddles a page and the other fifteen
     // exercise both nibble lanes with distinct scales and row offsets.
@@ -141,6 +209,11 @@ static void fixtures() {
     check(t.offset + t.bytes == fs::file_size(path));
     ae::validate_shards(std::span(&single, 1));
 
+    write(path, R"({"scalar":{"dtype":"F32","shape":[],"data_offsets":[0,4]},)"
+                R"("empty":{"dtype":"I8","shape":[0],"data_offsets":[4,4]}})");
+    const auto edge=ae::inspect(path);
+    check(edge.at("scalar").dims.empty() && edge.at("scalar").bytes==4);
+    check(edge.at("empty").dims==std::vector<std::uint64_t>{0} && edge.at("empty").bytes==0);
     write(path, R"({"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}})");
     rejects([&]{ ae::inspect(path); });
     write(path, R"({"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},)"
@@ -149,6 +222,7 @@ static void fixtures() {
     fs::remove(path);
 
     fs::create_directory(path);
+    rejects([&]{ ae::inspect(path); },"expected a regular model file");
     const auto index = path / "model.safetensors.index.json";
     const auto a = path / "a.safetensors", b = path / "b.safetensors";
     write(a, R"({"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}})");
@@ -159,6 +233,12 @@ static void fixtures() {
     check(model.scope == "safetensors_index" && model.bytes == 8 && model.parts.size() == 2);
     check(ae::read_model(std::array{index}).count == 2);
     check(ae::read_model(std::array{a}).scope == "selected_files");
+    std::ofstream(index) << R"({"metadata":{"total_size":8},"weight_map":{"a":"a.safetensors","b":"b.safetensors"}})";
+    check(ae::read_model(std::array{index}).bytes==8);
+    std::ofstream(index) << R"({"metadata":{"total_size":8,"total_size":8},"weight_map":{"a":"a.safetensors","b":"b.safetensors"}})";
+    rejects([&]{ ae::read_model(std::array{index}); },"duplicate Safetensors index metadata key");
+    std::ofstream(index) << R"({"metadata":{},"metadata":{},"weight_map":{"a":"a.safetensors","b":"b.safetensors"}})";
+    rejects([&]{ ae::read_model(std::array{index}); },"unexpected Safetensors index key");
     std::ostringstream output;
     auto* previous = std::cout.rdbuf(output.rdbuf());
     bool missing = false;
@@ -172,6 +252,7 @@ static void fixtures() {
     rejects([&]{ ae::validate_index(index, std::span(&single, 1)); });
     for (const auto& p : {index, a, b, path / "other.safetensors", path}) fs::remove(p);
     gguf_files(path);
+    gguf_metadata(path);
     iq4_rows(path);
 
     std::array<ae::Container, 2> split;

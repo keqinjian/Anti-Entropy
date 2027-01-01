@@ -50,7 +50,7 @@ class QuickPolicyTest(unittest.TestCase):
         self.cards[0]["free_bytes"] = 8 << 30
         base = studio_recommend.recommend(self.host, self.cards, self.source)[0]["config"]
         args = self.trial(base)
-        self.assertEqual((args.matmul, args.vram_mib, args.pinned_mib), ("strict", 7168, 128))
+        self.assertEqual((args.matmul, args.vram_mib, args.pinned_mib), ("strict", 8 * 1024 - 256, 128))
         plan = dict(parallel=1, prefill_window=1024, codec_policy="baseline", max_expert_h2d_per_step=1,
                     lookup_max=0, bunny_capabilities=dict(codec=["elastic"], mtp=["0", "2"], lookup=[0]))
         self.assertIn("v2:codec=elastic", bunny.recipe.propose(plan, args.goal, None, ""))

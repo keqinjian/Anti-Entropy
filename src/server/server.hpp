@@ -48,6 +48,7 @@ struct Options {
     bool project_draft = false;
     double initial_load_ms = 0;
     bool http_keep_alive = false;
+    bool cpu_int8 = false; // Server-owned Flash CPU precision, never read from a request.
 };
 
 struct Request {

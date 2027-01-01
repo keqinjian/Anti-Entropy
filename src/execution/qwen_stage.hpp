@@ -473,7 +473,15 @@ class Stage {
             const bool joined=verify &&
                 a.qkvz.format==Encoding::Q8x4 && a.ba.format==Encoding::Q8_0 &&
                 verify_input::project({a.qkvz.data,a.ba.data},w.x,{q,k},n,s);
-            if (!joined && !distinct) a.qkvz(w.x,q,s,n);
+            if (!joined && !distinct) {
+                const auto& p=a.qkvz;
+                // PLE has finished. GDN scratch follows both QKVZ and attention
+                // in the arena and the recurrence reuses it on this stream.
+                if (iq_quartets_ && plan_.volta_decode(sm_) && n<=3 && p.format==Encoding::Q5_K &&
+                    p.cols==2048 && p.rows==12288 && !p.verify)
+                    volta_q5_qkvz(p.data,w.x,q,n,w.gdn,s);
+                else p(w.x,q,s,n);
+            }
             clock_.projection(a.qkvz,distinct ? distinct : n);
             if (!joined) a.ba(w.x,k,s,n);
             clock_.mark(s);
@@ -566,8 +574,8 @@ class Stage {
         else if (streamed) gather(l);
         auto path=expert_path(layer,bank[0].format,n);
         const bool iq_panel=plan_.mixed && bank[0].format==bank[1].format &&
-            (bank[0].format==Encoding::IQ3_S || bank[0].format==Encoding::IQ3_XXS) &&
-            (bank[2].format==Encoding::IQ3_S || bank[2].format==Encoding::IQ4_XS || bank[2].format==Encoding::Q4_K);
+            (bank[0].format==Encoding::IQ3_P || bank[0].format==Encoding::IQ3_S || bank[0].format==Encoding::IQ3_XXS) &&
+            (bank[2].format==Encoding::IQ3_P || bank[2].format==Encoding::IQ3_S || bank[2].format==Encoding::IQ4_XS || bank[2].format==Encoding::Q4_K);
         if (plan_.mixed && !iq_panel) path.math=RoutedMath::fp32;
         clock_.experts(path.math);
         auto* probe=n>1 && !cache_ && !streamed?OperatorProbe::active:nullptr;
@@ -614,6 +622,8 @@ class Stage {
             direct_iq(bank[0].format,cache?cache->projection(0):bank[0].data,
                       cache?cache->projection(1):bank[1].data,w.x,w.hidden,n,w.top,
                       cache?w.slots:nullptr,s,cache?cache->slot_bytes():0,iq_quartets_);
+        } else if (iq_panel && slots_mma && !packed && !cache && !streamed) {
+            path.iq_gate_up(bank[0].format,bank[0].data,bank[1].data,w.x,w.hidden,n,w.offsets,w.order,s);
         } else if (volta) {
             volta_q6x4(bank[0].data,bank[1].data,w.x,w.hidden,n,w.top,s);
         } else if (packed) {
@@ -795,9 +805,11 @@ public:
           rollback_(rollback_bytes(req,state_)),
           journal_(state_,verify_count_,req.batch_verify,req.batch_verify || solo_ ? rollback_.data() : nullptr),
           tape_(state_,replay_rows(req)),table(ple) {
-        if (req.matmul==MatmulMode::guarded && req.window==4096 && !req.prefill_helper &&
-            plan_.q6x4 && !plan_.slots && plan_.resident==blocks && !plan_.segment.begin && plan_.segment.end==blocks)
-            model_.enable_resident_tiles(dense_);
+        if (req.matmul==MatmulMode::guarded && req.window==4096 && !req.prefill_helper && plan_.q6x4 &&
+            !plan_.slots && plan_.resident==blocks && !plan_.segment.begin && plan_.segment.end==blocks) {
+            if (a.sm==70 && !plan_.mixed) dense_.enable_volta_tail();
+            else model_.enable_resident_tiles(dense_);
+        }
         if (req.prefill_helper) handoff_stream_=std::make_unique<Stream>();
         if (a.shared_branch) shared_fork_=std::make_unique<SharedFork>();
         if (plan_.slots) {

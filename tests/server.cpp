@@ -782,6 +782,77 @@ void duet_handoff() {
     server.stop();
 }
 
+void cpu_precision() {
+    using namespace ae;
+    server::Options invalid;
+    invalid.key = "precision-test";
+    invalid.cpu_int8 = true;
+    const auto rejected = [&] {
+        try { server::validate(invalid); }
+        catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    check(rejected(), "CPU INT8 advertised for Qwen4");
+    invalid.features = {"qwen3.8-flash-next-q8g", true, true, false, true, true};
+    invalid.parallel = 2;
+    check(rejected(), "CPU INT8 advertised for multiple lanes");
+    invalid.parallel = 1;
+    invalid.matmul = MatmulMode::flash_iq;
+    check(rejected(), "CPU INT8 advertised with another matrix mode");
+    invalid.matmul = MatmulMode::strict;
+    invalid.duet = [](const auto&, const auto&, const auto&) { return Completion{}; };
+    check(rejected(), "CPU INT8 advertised with duet");
+    invalid.duet = {};
+    invalid.run_replica = [](const auto&, const auto&, int&) { return Completion{}; };
+    check(rejected(), "CPU INT8 advertised with replicas");
+
+    for (bool enabled : {false, true}) {
+        server::Options options;
+        options.port = 0;
+        options.model = "flash-precision";
+        options.features = invalid.features;
+        options.key = "precision-owner";
+        options.control_key = "precision-admin";
+        options.cpu_int8 = enabled;
+        std::atomic<bool> loaded{true};
+        options.set_loaded = [&](bool load) { loaded = load; };
+        Loopback loopback(options, [&](const server::Request& req, const Callbacks& cb) {
+            check(loaded && !req.native().cpu_int8, "client altered loaded precision");
+            return generate(req, cb);
+        });
+        const auto port = loopback.ready.get_future().get();
+        httplib::Client client("127.0.0.1", port), admin("127.0.0.1", port);
+        client.set_bearer_token_auth(options.key);
+        admin.set_bearer_token_auth(options.control_key);
+        const auto discovery = [&] {
+            const auto model = Json::parse(body(client.Get("/v1/models")))["data"][0];
+            check(model["cpu_int8"] == enabled && model["matmul"] == (enabled ? "cpu-int8" : "strict"),
+                  "Flash CPU precision discovery");
+        };
+        Json chat{{"model", options.model}, {"messages", {{{"role", "user"}, {"content", "test"}}}}};
+        auto post = [&](const Json& request, int expected = 200) {
+            body(client.Post("/v1/chat/completions", request.dump(), "application/json"), expected);
+        };
+        discovery();
+        auto override = chat;
+        override["cpu_int8"] = !enabled;
+        post(override, 400);
+        override = chat;
+        override["matmul"] = enabled ? "strict" : "cpu-int8";
+        post(override, 400);
+        post(chat);
+        body(admin.Post("/v1/admin/unload"));
+        check(!loaded, "precision runtime was not unloaded");
+        discovery();
+        post(chat, 503);
+        body(admin.Post("/v1/admin/load"));
+        check(loaded, "precision runtime was not reloaded");
+        discovery();
+        post(chat);
+        loopback.stop();
+    }
+}
+
 int main(int argc, char** argv) try {
     observations();
     draft_cost();
@@ -792,6 +863,7 @@ int main(int argc, char** argv) try {
     verified_prefix();
     checkpoint_handoff();
     duet_handoff();
+    cpu_precision();
     ae::server::Options options;
     options.port = 0;
     options.parallel = 2;
@@ -814,6 +886,7 @@ int main(int argc, char** argv) try {
         ++transitions;
         if (load && transitions == 2) throw std::runtime_error("test load failure");
         if (load && transitions == 3) throw Interrupted{};
+        if (load && transitions == 4) throw ae::qwen::LoadCancelled{};
     };
     // Optional integration check: reader, projector, PNG and independent SVE1 reference.
     if (argc == 5) {
@@ -884,6 +957,9 @@ int main(int argc, char** argv) try {
     };
     Json chat = {{"model", model}, {"reasoning_effort", "high"},
                  {"messages", {{{"role", "user"}, {"content", "test"}}}}};
+    auto precision_override = chat;
+    precision_override["cpu_int8"] = true;
+    post(precision_override, 400); // Precision is selected by the service owner, not the client.
     auto response = Json::parse(post(chat));
     check(response["choices"][0]["message"]["content"] == "逆熵" &&
           response["choices"][0]["message"]["reasoning_content"] == "scratch", "reasoning boundary");
@@ -1099,6 +1175,24 @@ int main(int argc, char** argv) try {
                                        {"content", i ? "second" : "first"}});
     post(history);
     {
+        auto aliases = history;
+        auto& msg = aliases["messages"][1];
+        msg["reasoning"] = msg["reasoning_content"];
+        msg["reasoning_text"] = msg["reasoning_content"];
+        post(aliases);
+        msg["reasoning"] = "";
+        msg["reasoning_text"] = nullptr;
+        post(aliases);
+        msg["reasoning"] = "conflicting";
+        auto error = Json::parse(post(aliases, 400));
+        check(error["error"]["message"] == "Conflicting assistant reasoning fields.",
+              "conflicting reasoning aliases must be rejected");
+        msg["reasoning"] = 42;
+        error = Json::parse(post(aliases, 400));
+        check(error["error"]["message"] == "Conflicting assistant reasoning fields.",
+              "non-string reasoning alias must not replace the existing string");
+    }
+    {
         auto sdk = history;
         auto& msg = sdk["messages"][1];
         msg["parsed"] = nullptr;
@@ -1219,6 +1313,10 @@ int main(int argc, char** argv) try {
     const auto interrupted = Json::parse(body(admin.Post("/v1/admin/load"), 503));
     check(interrupted["error"]["code"] == "model_transition_failed" &&
           Json::parse(body(client.Get("/health")))["status"] == "unloaded", "interrupted reload stuck");
+    const auto cancelled_load = Json::parse(body(admin.Post("/v1/admin/load"), 503));
+    check(cancelled_load["error"]["code"] == "model_transition_failed" &&
+          cancelled_load["error"]["message"] == "weight loading cancelled" &&
+          Json::parse(body(client.Get("/health")))["status"] == "unloaded", "cancelled reload stuck");
     body(admin.Post("/v1/admin/load"));
     check(Json::parse(body(client.Get("/health")))["status"] == "ok", "model reload");
     const auto loads = [&] {
