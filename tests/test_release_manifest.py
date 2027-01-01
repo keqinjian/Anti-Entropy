@@ -35,7 +35,15 @@ class ReleaseManifestTest(unittest.TestCase):
         rm.verify_release(**(args | overrides))
 
     def test_gpg_invocation_pins_signer_and_checks_original_bytes(self):
-        with patch.object(rm.subprocess, "run") as run:
+        signed = self.signature.read_bytes()
+
+        def check_signature(args, **opts):
+            snapshot = Path(args[-2])
+            self.assertEqual(snapshot.parent, Path(opts["cwd"]))
+            self.assertNotEqual(snapshot, self.signature.resolve())
+            self.assertEqual(snapshot.read_bytes(), signed)
+
+        with patch.object(rm.subprocess, "run", side_effect=check_signature) as run:
             self.verify()
             args = run.call_args.args[0]
             opts = run.call_args.kwargs
@@ -44,10 +52,59 @@ class ReleaseManifestTest(unittest.TestCase):
             self.assertIn("--no-auto-key-retrieve", args)
             self.assertIn("--no-auto-key-import", args)
             self.assertEqual(args[args.index("--assert-signer") + 1], self.fingerprint.upper())
-            self.assertEqual(args[-3:], ["--verify", str(self.signature.resolve()), "-"])
+            self.assertEqual(args[-3], "--verify")
+            self.assertEqual(args[-1], "-")
             self.assertTrue(opts["check"])
             self.assertEqual(opts["input"], self.manifest.read_bytes())
             self.assertNotEqual(Path(opts["cwd"]), self.root)
+            self.assertFalse(Path(args[-2]).exists())
+
+    def test_signature_snapshot_survives_source_replacement(self):
+        signed = self.signature.read_bytes()
+
+        def replace_signature(args, **kwargs):
+            self.signature.write_bytes(b"Different signature fixture")
+            self.assertEqual(Path(args[-2]).read_bytes(), signed)
+
+        with patch.object(rm.subprocess, "run", side_effect=replace_signature):
+            self.verify()
+
+    def test_reject_wrong_archive_size_before_hashing(self):
+        with self.asset.open("ab") as stream:
+            stream.write(b"additional bytes")
+        with patch.object(rm.subprocess, "run"), patch.object(rm.hashlib, "sha256") as hash_asset:
+            with self.assertRaisesRegex(ValueError, "byte count"):
+                self.verify()
+            hash_asset.assert_not_called()
+
+    def test_reject_wrong_archive_name_before_hashing(self):
+        clone = self.root / "other.zip"
+        clone.write_bytes(self.asset.read_bytes())
+        with patch.object(rm.subprocess, "run"), patch.object(rm.hashlib, "sha256") as hash_asset:
+            with self.assertRaisesRegex(ValueError, "Expected the release file"):
+                self.verify(asset=clone)
+            hash_asset.assert_not_called()
+            self.manifest.write_text(json.dumps(self.record | {"asset": self.record["asset"] | {"name": clone.name}}),
+                                     encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Invalid archive record"):
+                self.verify()
+            hash_asset.assert_not_called()
+
+    def test_archive_growth_after_size_check_is_bounded(self):
+        # A benign append after the initial checks must not expand the
+        # amount of the downloaded file that we hash.
+        def append_after_open():
+            with self.asset.open("ab") as stream:
+                stream.write(b"Appended data")
+            return digest
+
+        with patch.object(rm.subprocess, "run"), patch.object(rm.hashlib, "sha256") as factory:
+            digest = factory.return_value
+            factory.side_effect = append_after_open
+            with self.assertRaisesRegex(ValueError, "byte count"):
+                self.verify()
+            factory.assert_called_once()
+            digest.update.assert_not_called()
 
     def test_reject_tampered_archive_after_signature_verification(self):
         self.asset.write_bytes(b"Archive fixture")  # Same size, different bytes.
@@ -71,6 +128,17 @@ class ReleaseManifestTest(unittest.TestCase):
             self.signature.touch()
             with self.assertRaisesRegex(ValueError, "Missing"):
                 self.verify()
+            run.assert_not_called()
+
+    def test_signature_bounds_and_regular_file_checks(self):
+        with patch.object(rm.subprocess, "run") as run:
+            self.signature.write_bytes(b"x" * (rm.SIGNATURE_LIMIT + 1))
+            with self.assertRaisesRegex(ValueError, "oversized"):
+                self.verify()
+            with self.assertRaisesRegex(ValueError, "Missing"):
+                self.verify(signature=self.root)
+            with self.assertRaisesRegex(ValueError, "file type"):
+                self.verify(manifest=self.root)
             run.assert_not_called()
 
     def test_bad_fingerprint_is_not_file_or_short_id(self):

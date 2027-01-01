@@ -89,7 +89,7 @@ static void gguf_metadata(const fs::path& path) {
         out << "GGUF";
         put(version);
         put(tensors);
-        put(std::uint64_t{2});
+        put(std::uint64_t{5});
         text("general.alignment");
         put(std::uint32_t{4});
         put(std::uint32_t{16});
@@ -99,6 +99,21 @@ static void gguf_metadata(const fs::path& path) {
         put(std::uint64_t{2});
         text("");
         text("example");
+        text("indices");
+        put(std::uint32_t{9});
+        put(std::uint32_t{5}); // signed 32-bit integer elements
+        put(std::uint64_t{3});
+        for (std::int32_t i : {-17, 0, 42}) put(i);
+        text("scores");
+        put(std::uint32_t{9});
+        put(std::uint32_t{6}); // float elements
+        put(std::uint64_t{2});
+        put(1.25f);
+        put(-.5f);
+        text("empty");
+        put(std::uint32_t{9});
+        put(std::uint32_t{12}); // double elements, no data follows
+        put(std::uint64_t{0});
         text("scalar");
         put(std::uint32_t{1});
         put(std::uint64_t{1});
@@ -111,13 +126,23 @@ static void gguf_metadata(const fs::path& path) {
     write(1);
     auto file=ae::inspect(path);
     check(file.tensors.size()==1 && file.tensors.front().offset%16==0);
-    check(ae::strings(file,"labels")==std::vector<std::string>{"","example"});
+    auto check_arrays = [](const ae::Container& file) {
+        check(ae::strings(file,"labels")==std::vector<std::string>{"","example"});
+        check(ae::strings(file,"indices")==std::vector<std::string>{"-17","0","42"});
+        check(ae::strings(file,"scores")==std::vector<std::string>{"1.25","-0.5"});
+        check(ae::strings(file,"empty").empty());
+    };
+    check_arrays(file);
+    check(file.arrays.at("indices").bytes==3*sizeof(std::int32_t));
+    auto& indices=file.arrays.at("indices");
+    --indices.count; // The fixed-width extent must match exactly, not just fit.
+    rejects([&]{ ae::strings(file,"indices"); },"invalid GGUF array extent");
     auto& labels=file.arrays.at("labels");
     labels.count=3;
     rejects([&]{ ae::strings(file,"labels"); },"invalid GGUF array extent");
     write(1,2);
-    check(ae::strings(ae::inspect(path),"labels")==std::vector<std::string>{"","example"});
-    write(8);
+    check_arrays(ae::inspect(path));
+    write(16);
     rejects([&]{ ae::inspect(path); },"GGUF header counts exceed metadata extent");
     fs::remove(path);
 }

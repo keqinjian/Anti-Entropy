@@ -41,8 +41,9 @@ if ($LASTEXITCODE -ne 0) { throw "Manifest preparation failed" }
 
 ```powershell
 $Fingerprint = '<已独立确认的完整发布主密钥指纹>'
+$Gpg = '<可信安装的 gpg.exe 绝对路径>'
 if ($Fingerprint -notmatch '^(?:[0-9A-Fa-f]{40}|[0-9A-Fa-f]{64})$') { throw "Set the approved signing-key fingerprint" }
-gpg --local-user $Fingerprint --armor --detach-sign --output "$Manifest.asc" $Manifest
+& $Gpg --no-options --local-user $Fingerprint --armor --detach-sign --output "$Manifest.asc" $Manifest
 if ($LASTEXITCODE -ne 0) { throw "Signing failed" }
 ```
 
@@ -70,7 +71,7 @@ python tools/release_manifest.py verify --gpg $Gpg --tag $Tag --commit $Commit -
 if ($LASTEXITCODE -ne 0) { throw "Do not install: verification failed" }
 ```
 
-验证程序先以 GnuPG 的 `--assert-signer` 验证清单原始字节与固定指纹的签名，不自动获取或导入公钥；然后核对签过的仓库/版本/commit、文件名、字节数和整个 ZIP 的 SHA-256。全部成功才退出 0，否则退出 2；不支持 `--assert-signer`、签名缺失、验证失败或内容不符都不退回仅校验摘要的方式。不要运行验证失败的包，也不要将刚验证的文件替换后再运行。
+验证程序先以 GnuPG 的 `--assert-signer` 验证清单原始字节与固定指纹的签名，不自动获取或导入公钥；清单和独立签名分别限制为 16 KiB 和 64 KiB，以本次读取的内容执行验证。随后核对签过的仓库/版本/commit、文件名和字节数，再计算整个 ZIP 的 SHA-256。全部成功才退出 0，否则退出 2；不支持 `--assert-signer`、签名缺失、验证失败或内容不符都不退回仅校验摘要的方式。不要运行验证失败的包，也不要将刚验证的文件替换后再运行。
 
 只有摘要匹配而没有可信签名，只能说明与所比较的摘要一致。签名成功也只意味着已确认的发布者对这些文件和声明签名，不能排除恶意提交、遭污染的可信构建机器/工具链、被盗私钥或未及时获得的撤销信息，更不代表模型权重或后续下载组件已被此次 ZIP 签名覆盖。
 

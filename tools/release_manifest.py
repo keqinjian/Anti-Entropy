@@ -2,7 +2,9 @@
 import argparse
 import hashlib
 import json
+import os
 import re
+import stat
 import subprocess
 import tempfile
 from pathlib import Path
@@ -11,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = "ae.release/1"
 REPOSITORY = "keqinjian/Anti-Entropy"
 MANIFEST_LIMIT = 16 * 1024
+SIGNATURE_LIMIT = 64 * 1024
 
 
 def release_name(tag):
@@ -45,16 +48,35 @@ def release_commit(root, tag):
     return head
 
 
-def asset_record(asset, tag):
+def asset_record(asset, tag, expected_size=None):
     name = release_name(tag)
     if asset.name != name or not asset.is_file():
         raise ValueError(f"Expected the release file {name}")
-    sha = hashlib.sha256()
+    if expected_size is not None and asset.stat().st_size != expected_size:
+        raise ValueError("Archive byte count disagrees with signed manifest")
     size = 0
-    with asset.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            sha.update(block)
+    with asset.open("rb", buffering=0) as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"Expected the release file {name}")
+        if expected_size is not None and info.st_size != expected_size:
+            raise ValueError("Archive byte count disagrees with signed manifest")
+        sha = hashlib.sha256()
+        while True:
+            chunk = 1024 * 1024
+            if expected_size is not None:
+                # Read at most one byte beyond the signed size, even if
+                # the file grows after opening.
+                chunk = min(chunk, expected_size - size + 1)
+            block = stream.read(chunk)
+            if not block:
+                break
             size += len(block)
+            if expected_size is not None and size > expected_size:
+                raise ValueError("Archive byte count disagrees with signed manifest")
+            sha.update(block)
+    if expected_size is not None and size != expected_size:
+        raise ValueError("Archive byte count disagrees with signed manifest")
     if not size:
         raise ValueError("Release archive is empty")
     return {"name": name, "bytes": size, "sha256": sha.hexdigest()}
@@ -82,12 +104,20 @@ def write_manifest(path, manifest):
         stream.write(payload)
 
 
-def read_manifest(path):
+def read_bounded_file(path, limit, message):
+    if not path.is_file():
+        raise ValueError(message)
     with path.open("rb") as stream:
-        payload = stream.read(MANIFEST_LIMIT + 1)
-    if not payload or len(payload) > MANIFEST_LIMIT:
-        raise ValueError("Invalid manifest length")
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError(message)
+        payload = stream.read(limit + 1)
+    if not payload or len(payload) > limit:
+        raise ValueError(message)
     return payload
+
+
+def read_manifest(path):
+    return read_bounded_file(path, MANIFEST_LIMIT, "Invalid manifest length or file type")
 
 
 def unique_fields(items):
@@ -106,17 +136,20 @@ def verify_signature(payload, signature, fingerprint, gpg):
     fingerprint = fingerprint_id(fingerprint)
     if not gpg.is_absolute() or not gpg.is_file():
         raise ValueError("Set --gpg to an absolute path to the trusted GnuPG executable")
-    if not signature.is_file() or not 0 < signature.stat().st_size <= 64 * 1024:
-        raise ValueError("Missing or oversized detached release signature")
+    signed = read_bounded_file(signature, SIGNATURE_LIMIT, "Missing or oversized detached release signature")
     with tempfile.TemporaryDirectory(prefix="ae-release-verify-") as work:
+        # Verify a private snapshot so the detached signature is bounded
+        # and not re-read from the original download path.
+        snapshot = Path(work) / "release.sig"
+        snapshot.write_bytes(signed)
         subprocess.run([str(gpg.resolve()), "--no-options", "--batch", "--no-auto-key-retrieve",
                         "--no-auto-key-import", "--no-auto-key-locate", "--disable-signer-uid",
-                        "--assert-signer", fingerprint, "--verify", str(signature.resolve()), "-"],
+                        "--assert-signer", fingerprint, "--verify", str(snapshot), "-"],
                        cwd=work, input=payload, capture_output=True, check=True, timeout=60)
 
 
 def verify_manifest(payload, asset, tag, commit):
-    release_name(tag)
+    name = release_name(tag)
     commit_id(commit)
     manifest = json.loads(payload.decode("utf-8"), object_pairs_hook=unique_fields)
     if not isinstance(manifest, dict) or set(manifest) != {
@@ -128,11 +161,12 @@ def verify_manifest(payload, asset, tag, commit):
     build_text(manifest["build"])
     record = manifest["asset"]
     if (not isinstance(record, dict) or set(record) != {"name", "bytes", "sha256"}
+            or record["name"] != name
             or type(record["bytes"]) is not int or record["bytes"] <= 0
             or not isinstance(record["sha256"], str)
             or not re.fullmatch(r"[0-9a-f]{64}", record["sha256"])):
         raise ValueError("Invalid archive record")
-    if record != asset_record(asset, tag):
+    if record != asset_record(asset, tag, expected_size=record["bytes"]):
         raise ValueError("Archive filename, byte count or SHA-256 disagrees with signed manifest")
 
 
