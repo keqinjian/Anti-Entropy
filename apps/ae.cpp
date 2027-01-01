@@ -177,9 +177,11 @@ void report_plan(const qwen::Plan& p,const qwen::Request& r,const Selection& sel
               << ",\"matmul\":" << quote(p.cpu_int8 ? "cpu-int8" : matmul_name(p.matmul))
               << ",\"boost_matmul\":" << (boost ? quote(matmul_name(*boost)) : "null")
               << ",\"codec_policy\":" << quote(codec_policy_name(p.codec_policy))
-              << ",\"handoff\":" << quote(codec::transfer_name(p.handoff))
-              << (model_id=="qwen4-35b-a3b" ? (p.mixed ? ",\"variant\":\"iq3_xxs\"" : ",\"variant\":\"q6_k_xl\"") : "")
-              << ",\"codec_decision\":" << quote(p.codec_decision)
+              << ",\"handoff\":" << quote(codec::transfer_name(p.handoff));
+    if (model_id=="qwen4-35b-a3b")
+        out << ",\"variant\":" << quote(p.variant)
+            << ",\"weight_profile\":" << quote(p.mixed ? "mixed_iq" : "uniform_q6");
+    out << ",\"codec_decision\":" << quote(p.codec_decision)
               << ",\"sgemm\":" << (p.sgemm?"true":"false") << ",\"prefill_slice\":" << r.prefill_slice
               << ",\"context_per_lane\":" << p.context << ",\"per_lane_bytes\":" << p.per_lane_bytes
               << ",\"kv_format\":" << quote(p.kv_description())

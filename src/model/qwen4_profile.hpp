@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ae {
@@ -33,6 +34,8 @@ struct WeightIssue {
 
 struct Qwen4WeightProfile {
     WeightProfile profile=WeightProfile::unsupported;
+    // Recognized quantization schedule, independent of execution eligibility.
+    std::string_view variant="custom";
     WeightCompatibility compatibility=WeightCompatibility::unsupported;
     std::string ple_type;
     bool qwen4_architecture=false;

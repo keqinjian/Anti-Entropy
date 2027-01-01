@@ -501,6 +501,7 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
         result.reduction_device=limits.gpus.front();
         auto& p=result.summary;
         p.mixed=index.mixed;
+        p.variant=index.variant;
         p.graph=true;
         p.window=req.window;
         p.sgemm=req.sgemm;
