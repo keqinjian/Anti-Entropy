@@ -945,6 +945,11 @@ size_t Runtime::input_tokens(const Request& r) const {
     return encode(impl_->tokenizer,r).size();
 }
 
+size_t count_input_tokens(const Model& m,const Request& r) {
+    if (!r.ids.empty()) return r.ids.size();
+    return encode(Tokenizer(m.parts.front()),r).size();
+}
+
 Completion Runtime::run(const Request& r,const Callbacks& cb) {
     if (r.cpu_int8) throw std::invalid_argument("CPU INT8 requires Flash Next");
     return impl_->run(r,cb);

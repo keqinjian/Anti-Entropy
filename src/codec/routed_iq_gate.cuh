@@ -96,6 +96,14 @@ __global__ __launch_bounds__(256,2) void pair(const Bank* gate,const Bank* up,
     if constexpr (N==64) if (count>32) return tile(std::integral_constant<int,64>{});
     if (count<=16) tile(std::integral_constant<int,16>{});
     else tile(std::integral_constant<int,32>{});
+#elif __CUDA_ARCH__ == 750
+    __shared__ turing::Panel<limbs,N> panel;
+    static_assert(sizeof(panel)<=48*1024);
+    const int row=8*(4*blockIdx.x+warp%4);
+    float2 sum[N/8]={};
+    turing::product<2048>(w+row*8,x,scales,order,0,count,panel,sum);
+    auto token=[&](int j) { return 8*j+lane/4; };
+    finish(reinterpret_cast<float2*>(panel.codes),sum,token,y,order,count,row+2*(lane%4));
 #elif __CUDA_ARCH__ >= 800
     __shared__ int4 codes[limbs][N][16];
     __shared__ Factors<N,8> factors;

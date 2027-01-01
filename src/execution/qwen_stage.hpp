@@ -118,7 +118,7 @@ class Stage {
     uint64_t rows_revision_=0;
     Dense dense_;
     const PrefillSchedule schedule_;
-    const bool slot_mma_,iq_quartets_;
+    const bool slot_mma_,iq_quartets_,turing_q5_dp4a_;
     const bool volta_decode_,direct_slots_;
     const bool tiled_attention_;
     const int first_sparse_mma_;
@@ -477,7 +477,8 @@ class Stage {
                 const auto& p=a.qkvz;
                 // PLE has finished. GDN scratch follows both QKVZ and attention
                 // in the arena and the recurrence reuses it on this stream.
-                if (iq_quartets_ && plan_.volta_decode(sm_) && n<=3 && p.format==Encoding::Q5_K &&
+                if (iq_quartets_ && (plan_.volta_decode(sm_) || turing_q5_dp4a_) &&
+                    n<=3 && p.format==Encoding::Q5_K &&
                     p.cols==2048 && p.rows==12288 && !p.verify)
                     volta_q5_qkvz(p.data,w.x,q,n,w.gdn,s);
                 else p(w.x,q,s,n);
@@ -769,6 +770,10 @@ public:
           schedule_(prefill_schedule(req.matmul)),
           slot_mma_(stream_boost(req.matmul,"AE_Q6_STREAM_MMA")),
           iq_quartets_(plan_.mixed && stream_boost(req.matmul)),
+          turing_q5_dp4a_(a.sm==75 && iq_quartets_ && [] {
+              const char* value=std::getenv("AE_TURING_Q5_DP4A");
+              return value && std::strcmp(value,"1")==0;
+          }()),
           volta_decode_(plan_.volta_decode(a.sm) || plan_.volta_stream(a.sm,req.matmul,"AE_VOLTA_STREAM_HEAD")),
           direct_slots_(plan_.volta_stream(a.sm,req.matmul,"AE_VOLTA_STREAM_DIRECT")),
           tiled_attention_(req.matmul==MatmulMode::tiled && gdn_block_supported()),

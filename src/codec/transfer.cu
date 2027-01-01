@@ -121,7 +121,7 @@ Transfer transfer_fp32(float* dst,const float* src,std::size_t count,Endpoint to
     const auto limit=std::min<std::size_t>(capacity,1ull<<30);
     const bool pipeline=mode!=TransferMode::serial && capacity>=256;
     constexpr unsigned tile_pages=4*MiB/(page*4);
-    const auto stride=pipeline ? (limit/2&~127ull) : limit;
+    const std::size_t stride=pipeline ? (limit/2&~std::size_t{127}) : limit;
     // A full packet directory must fit after aligning both halves.
     const auto fit=std::min<std::size_t>(tile_pages,stride/(page*4+header));
     const auto chunk=fit && pipeline ? fit*page : stride/4;

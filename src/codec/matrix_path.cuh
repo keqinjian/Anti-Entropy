@@ -2,6 +2,7 @@
 #include "codec/matvec.cuh"
 #include "codec/policy.hpp"
 #include <cstdint>
+#include <string_view>
 
 namespace ae::cuda {
 
@@ -33,12 +34,30 @@ struct MatrixProfile {
     Q8Kernel q8=Q8Kernel::automatic;
 };
 
+// SM75 alone is insufficient: TU116/TU117 GTX devices lack tensor cores.
+// CUDA exposes no general physical tensor-core count. Until a reliable
+// device qualification exists, only accept known tensor-equipped names;
+// unknown models and GTX devices retain the FP32 route.
+constexpr bool turing_tensor_device(std::string_view name) {
+    if (name.substr(0,7)=="NVIDIA ") name.remove_prefix(7);
+    const auto matches=[&](std::string_view model) {
+        return name.substr(0,model.size())==model &&
+               (name.size()==model.size() || name[model.size()]==' ');
+    };
+    return matches("Tesla T4") || matches("T4") || matches("TITAN RTX") ||
+           matches("GeForce RTX 2060") || matches("GeForce RTX 2070") ||
+           matches("GeForce RTX 2080") || matches("Quadro RTX 3000") ||
+           matches("Quadro RTX 4000") || matches("Quadro RTX 5000") ||
+           matches("Quadro RTX 6000") || matches("Quadro RTX 8000");
+}
+
 struct ExpertPolicy {
     int sm=0;
     bool integer_mma=false;
     bool compensated_tail=false;
     int volta_min_rows=0;
     int volta_panel_rows=0;
+    bool turing_mma=false;
 
     constexpr RoutedMath select(RoutedMath request,Encoding bank,int n) const {
         // Eight routes per row over 256 experts. At eight routes per expert
@@ -50,9 +69,10 @@ struct ExpertPolicy {
         // A resident Volta Q6 tile can use the IQ panel threshold, but
         // keeps all three digits until the normal 1024-row path takes over.
         const bool iq=bank==Encoding::IQ3_S || bank==Encoding::IQ3_P || bank==Encoding::IQ3_XXS;
+        const bool turing_iq=sm==75 && turing_mma && n>=512;
         const bool volta_tail=sm==70 && compensated_tail && bank==Encoding::Q6x4 && n<1024;
         if ((iq || volta_tail) && n<=4096 &&
-            ((integer_mma && n>=256) || (sm==70 && volta_panel_rows && n>=volta_panel_rows)) &&
+            ((integer_mma && n>=256) || turing_iq || (sm==70 && volta_panel_rows && n>=volta_panel_rows)) &&
             (request==RoutedMath::i8x2 || request==RoutedMath::i8x3))
             return n<=1024 ? RoutedMath::i8x3 : request;
         if (n>4096 || n<512) return RoutedMath::fp32;

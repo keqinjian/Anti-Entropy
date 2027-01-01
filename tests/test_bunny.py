@@ -1,6 +1,7 @@
 """Offline checks for the real trial controller. Never starts a model."""
 import io
 import json
+import os
 import tempfile
 import unittest
 from contextlib import redirect_stderr
@@ -12,6 +13,16 @@ from tools import bunny
 
 
 class BunnyTest(unittest.TestCase):
+    def test_cli_only_experiments_do_not_leak_to_bunny(self):
+        flags = ("AE_TURING_MMA", "AE_TURING_Q5_DP4A", "AE_QWEN_PROMPT_WINDOW", "AE_TEST_EXPECT_TURING")
+        with patch.dict(os.environ, {**{key: "1" for key in flags}, "AE_BUNNY_OPS": "keep"}):
+            env = bunny.benchmark_environment([2, 0], 4)
+            self.assertTrue(all(key not in env for key in flags))
+            self.assertTrue(all(os.environ[key] == "1" for key in flags))
+            self.assertEqual(env["AE_BUNNY_OPS"], "keep")
+            self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "2,0")
+            self.assertEqual(env["OMP_NUM_THREADS"], "4")
+
     def test_snapshot_reader(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "pending.json"

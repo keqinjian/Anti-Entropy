@@ -725,8 +725,14 @@ int run(const std::vector<std::string>& args) {
     const bool bench=args.size()>1 && args[0]=="bench" && args[1]=="ple";
     const bool flash_bench=args.size()>1 && args[0]=="bench" && args[1]=="flash";
     const bool serve=args[0]=="serve";
+    if (serve) {
+        for (const char* name:{"AE_TURING_MMA","AE_TURING_Q5_DP4A","AE_QWEN_PROMPT_WINDOW"})
+            if (const char* value=std::getenv(name);value && std::string_view(value)=="1")
+                throw std::invalid_argument(std::string(name)+" is experimental; use ae run, or unset it before serving");
+    }
     const bool execute=args[0]=="run" || serve;
     bool cpu=false;
+    bool cores_explicit=false;
     qwen::Request request;
     Selection selection;
     int port=8080;
@@ -804,7 +810,7 @@ int run(const std::vector<std::string>& args) {
         else if (key=="--ram-mib") limits.ram=mib();
         else if (key=="--pinned-mib") limits.pinned=mib();
         else if (key=="--disk-mib") limits.disk=mib();
-        else if (key=="--cores") limits.cores=number(value());
+        else if (key=="--cores") { limits.cores=number(value()); cores_explicit=true; }
         else if (key=="--goal" && execute) selection.goal=value();
         else if (key=="--matmul" && execute) {
             if (!selection.matrix.empty()) throw std::invalid_argument("choose one --matmul mode");
@@ -903,6 +909,10 @@ int run(const std::vector<std::string>& args) {
         load_progress::prepare();
     }
 #endif
+    if (!cores_explicit) {
+        limits.cores=std::min(limits.cores,probe({}).cores);
+        if (!limits.cores) throw std::runtime_error("no available physical CPU cores");
+    }
     auto host=probe_limited(limits.gpus,limits.cores);
     if (flash_bench) {
         if (limits.cores>host.cores || std::min(limits.ram,host.free_ram)<128*MiB)
