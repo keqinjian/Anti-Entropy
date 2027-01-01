@@ -30,13 +30,24 @@ C++20 / CUDA 本地推理引擎。可以混用不同型号的显卡，分别设�
 
 手动下载时，请把 [Unsloth UD-Q6_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c/UD-Q6_K_XL) 的两片 GGUF 放在同一目录，共 48.63 GiB，已含 Q8_0 嵌入表。在「部署」页选择目录，或将目录拖到 `Install.cmd`。
 
-选好显卡和资源上限，点「测量并推荐」。首次部署 Qwen4 优先采用 Boost，可切回严格计算。预览通过后点「启动服务」，在「运行」页按 Ctrl+Enter 发送问题。常用部署可以保存到「配置库」。
+选好显卡和资源上限，点「测量并推荐」。预览通过后点「启动服务」，在「运行」页按 Ctrl+Enter 发送问题。常用部署可以保存到「配置库」。
 
 想先检查环境，运行 `.\Install.cmd -Doctor`。已有 Q6 权重可用 `.\Install.cmd -QuickTune -Weights D:\models\Qwen4` 做[首次实测调优](docs/preview.md#tune)。想看自己的显卡在不同预算下如何取舍，可以[对照实测](docs/field.md)。
 
 在[逆熵观测站](https://keqinjian.github.io/Anti-Entropy-Observatory/)查找相近配置的实测结果。也可以在 Studio 的「调优」页，[测一测自己的机器](docs/preview.md#observatory)，自愿分享结果。
 
 [安装与排错](docs/preview.md) · [Qwen4 实测](docs/performance.md) · [HTTP 接入](docs/server.md) · [自动调优](tools/README-bunny.md)
+
+## Qwen4 怎么选
+
+| 选项 | 原理与建议 |
+|---|---|
+| 权重 | **Q6** 保留更多权重细节，建议先用。**IQ3** 体积更小，显存有限时能让更多权重留在显卡上。 |
+| 计算档 | **Boost** 在读取提示词时用混合精度加速，适合日常使用。**Strict** 用更高精度做矩阵计算，适合对照结果。切档沿用同一份权重，回答可能变化。 |
+| 显存 | 每个词元只用到部分专家。放不下全部权重时，逆熵会按需从主存取用。主存宽裕可试 **GPU 直读**，先看预览中需要锁定多少内存。 |
+| 投机解码 | **MTP** 先猜后续词元，再由主模型一起验证。先选自动。如果显存吃紧、生成反而慢了，试试关闭，把空间留给专家。 |
+
+Studio 首次部署优先用 Boost。命令行默认用 Strict，加 `--matmul boost` 切换。
 
 ## 运行 Qwen4
 

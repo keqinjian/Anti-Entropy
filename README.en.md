@@ -30,13 +30,24 @@ Start with **Qwen4 35B A3B**. On first launch, use the setup guide to download w
 
 For a manual download, put both [Unsloth UD-Q6_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c/UD-Q6_K_XL) GGUF shards in one directory. Together they occupy 48.63 GiB, including the Q8_0 embedding table. Select the directory under **Deploy** (部署) or drag it onto `Install.cmd`.
 
-Select your GPUs and resource limits, then click **Measure and recommend** (测量并推荐). Studio prefers Boost for the initial deployment. Strict arithmetic is also available. Once the preview passes, click **Start service** (启动服务). On the **Run** (运行) page, press Ctrl+Enter to send a prompt. Save frequently used setups in the configuration library (配置库).
+Select your GPUs and resource limits, then click **Measure and recommend** (测量并推荐). Once the preview passes, click **Start service** (启动服务). On the **Run** (运行) page, press Ctrl+Enter to send a prompt. Save frequently used setups in the configuration library (配置库).
 
 Run `.\Install.cmd -Doctor` to check your environment. If you already have Q6 weights, run `.\Install.cmd -QuickTune -Weights D:\models\Qwen4` for a [first tuning pass](docs/preview.md#tune). You can also [compare different VRAM budgets](docs/field.md).
 
 Browse results for similar hardware in the [Anti-Entropy Observatory](https://keqinjian.github.io/Anti-Entropy-Observatory/). To [benchmark your machine](docs/preview.md#observatory), open **Tuning** (调优) in Studio. Sharing your results is optional.
 
 [Setup and troubleshooting](docs/preview.md) · [Qwen4 performance](docs/performance.md) · [HTTP API](docs/server.md) · [Automatic tuning](tools/README-bunny.md)
+
+## Choosing Qwen4 settings
+
+| Setting | How to choose |
+|---|---|
+| Weights | Start with **Q6** for finer weight precision. **IQ3** is smaller, so more of the model can stay on a GPU with limited VRAM. |
+| Compute | **Boost** speeds up prompt processing with mixed precision. Use **Strict** for higher-precision matrix math when comparing results. Both use the same weights, but answers can differ. |
+| VRAM | Each token uses only a subset of experts. When the model exceeds VRAM, the engine fetches experts from system RAM as needed. If you have RAM to spare, try **direct GPU reads** after checking the pinned memory estimate. |
+| Speculative decoding | **MTP** drafts upcoming tokens for the main model to verify together. Start with Auto. If VRAM is tight and generation slows down, try turning it off to free space for experts. |
+
+Studio prefers Boost on first deployment. The CLI defaults to Strict. Pass `--matmul boost` to switch.
 
 ## Run Qwen4
 
