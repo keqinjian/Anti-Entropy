@@ -19,6 +19,8 @@
 
 **使用 V100 或 TITAN V**　Windows 包内含 SM70 原生代码。源码编译请选择 CUDA 12.8 或 12.9。[NVIDIA 从 CUDA 13 开始移除了 Volta 的离线编译支持](https://developer.nvidia.com/blog/navigating-gpu-architecture-support-a-guide-for-nvidia-cuda-developers)。多版本共存时可在本次 PowerShell 窗口设置 `$env:CUDACXX = "$env:CUDA_PATH_V12_8\bin\nvcc.exe"`。
 
+**使用 H100 / H200 / GH200**　默认 CUDA 12+ 的 nvcc 构建包含通用 SM90；旧包可能仅依赖 PTX。请先核对 [Hopper 原生编译与验收](hopper.md)。真实运行、精度和性能尚待实卡验证；Grace Arm64 主机另需系统兼容性验收。
+
 **使用 RTX 50 / RTX PRO Blackwell、B200/B300 或 GB10**　默认 CUDA 12.8 构建加入 SM100/120；12.9 及更新版还加入 SM103/121。带 V100 与 Blackwell 的混卡主机优先选择同时支持其设备架构的 CUDA 12.8/12.9；CUDA 13 不含 SM70 原生目标。旧版预编译包可能依赖 PTX 兼容，不能视为原生支持。请先用 `ae devices`、[Blackwell 编译与验收指南](blackwell.md)核对目标，并预览具体预算。Blackwell 实卡端到端性能、精度和 RT 等专用路径仍待验收。
 
 在「部署」中选中单张 V100 后，可按卡容量试算 Qwen4。16 GiB 档流式读取专家，32 GiB 档优先让全部专家留在显存。预算较紧的 32 GiB 卡同样可以走流式路径。先用常规锁页额度，主存宽裕时再确认是否启用 GPU 直读。[两档的上限和复测命令](field.md#v100)。
