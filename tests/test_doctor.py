@@ -132,6 +132,102 @@ class DoctorTest(unittest.TestCase):
         (self.engine.parent / "cublas64_12.dll").touch()
         self.assertEqual(doctor.libraries(self.engine, env)["cublas12"], "present")
 
+    def test_legacy_cublas11_is_reported_only_without_supported_runtime(self):
+        env = {"PATH": str(self.root)}
+        (self.root / "cublas64_11.dll").touch()
+        (self.root / "cublasLt64_11.dll").touch()
+        row = doctor.libraries(self.engine, env)
+        self.assertEqual(row["status"], "warning")
+        self.assertEqual(row["cublas11"], "present")
+        self.assertIn("cuBLAS 11", row["message"])
+        (self.engine.parent / "cublas64_12.dll").touch()
+        (self.engine.parent / "cublasLt64_12.dll").touch()
+        row = doctor.libraries(self.engine, env)
+        self.assertEqual(row["status"], "ok")
+        self.assertNotIn("cublas11", row)
+
+    def test_source_checkout_reports_build_tools_without_subprocesses_or_paths(self):
+        self.engine.unlink()
+        (self.root / "CMakeLists.txt").touch()
+        (self.root / "src").mkdir()
+        cuda_dir = self.root / "v11.6"
+        nvcc_name = "nvcc.exe" if os.name == "nt" else "nvcc"
+        (cuda_dir / "bin").mkdir(parents=True)
+        (cuda_dir / "bin" / nvcc_name).write_text("", encoding="utf-8")
+        (cuda_dir / "version.json").write_text(json.dumps({"cuda": {"version": "11.6.0"}}), encoding="utf-8")
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        env_base = {"PATH": "", "CUDA_PATH": str(cuda_dir), "ProgramFiles(x86)": str(self.root / "empty-pf")}
+        with patch.dict(os.environ, env_base, clear=True):
+            report = doctor.diagnose()
+        self.assertEqual(report["status"], "blocked")
+        self.assertNotIn(PRIVATE, json.dumps(report))
+        rows = {row["name"]: row for row in report["checks"]}
+        self.assertIn("源码目录", rows["engine"]["message"])
+        self.assertEqual(rows["build_tools"]["status"], "warning")
+        self.assertEqual(rows["build_tools"]["cuda_toolkit"], "11.6.0")
+        self.assertEqual(rows["build_tools"]["cmake"], "missing")
+        self.assertEqual(rows["build_tools"]["ninja"], "missing")
+
+        # Corrupt/oversized version.json falls back cleanly to directory version without leaking paths.
+        (cuda_dir / "version.json").write_text("{" + " " * 70000, encoding="utf-8")
+        with patch.dict(os.environ, env_base, clear=True):
+            self.assertEqual(doctor.build_tools(env_base)["cuda_toolkit"], "11.6")
+
+        # Explicit missing CUDACXX must not silently fall back to CUDA_PATH or V12_8.
+        bad_env = dict(env_base, CUDACXX=str(self.root / "missing/nvcc.exe"))
+        self.assertEqual(doctor.build_tools(bad_env)["cuda_toolkit"], "missing")
+
+        # Linux-style cuda-11.6 directory fallback and bare nvcc on PATH work cleanly.
+        linux_cuda = self.root / "cuda-11.6"
+        (linux_cuda / "bin").mkdir(parents=True)
+        nvcc_file = linux_cuda / "bin" / nvcc_name
+        nvcc_file.write_text("", encoding="utf-8")
+        nvcc_file.chmod(0o755)
+        self.assertEqual(doctor.build_tools({"PATH": str(linux_cuda / "bin")})["cuda_toolkit"], "11.6")
+        self.assertEqual(doctor.build_tools({"PATH": str(linux_cuda / "bin"), "CUDACXX": nvcc_name})["cuda_toolkit"], "11.6")
+
+        # Leftover CUDA 12.8 directory with version.json but NO nvcc must NOT report ok.
+        for tool in (("cmake.exe", "ninja.exe", "cl.exe") if os.name == "nt" else ("cmake", "ninja")):
+            target = bin_dir / tool
+            target.write_text("", encoding="utf-8")
+            target.chmod(0o755)
+        cuda12 = self.root / "v12.8"
+        cuda12.mkdir()
+        (cuda12 / "version.json").write_text(json.dumps({"cuda": {"version": "12.8.1"}}), encoding="utf-8")
+        incomplete_env = {"PATH": str(bin_dir), "CUDA_PATH": str(cuda12)}
+        incomplete = doctor.build_tools(incomplete_env)
+        self.assertEqual(incomplete["status"], "warning")
+        self.assertEqual(incomplete["cuda_toolkit"], "incomplete")
+        # An incomplete V12_8 must not shadow a real CUDA 11.6 nvcc.
+        shadow_env = {"PATH": str(bin_dir), "CUDA_PATH": str(cuda_dir), "CUDA_PATH_V12_8": str(cuda12)}
+        self.assertEqual(doctor.build_tools(shadow_env)["cuda_toolkit"], "11.6")
+
+        # Complete CUDA 12.8 (with nvcc) reports ok, and skips legacy CUDA 11.6 via V12_8 or PATH.
+        (cuda12 / "bin").mkdir()
+        (cuda12 / "bin" / nvcc_name).write_text("", encoding="utf-8")
+        ok_env = {"PATH": str(bin_dir), "CUDA_PATH": str(cuda12)}
+        self.assertEqual(doctor.build_tools(ok_env)["status"], "ok")
+        fallback_env = {"PATH": str(bin_dir), "CUDA_PATH": str(cuda_dir), "CUDA_PATH_V12_8": str(cuda12)}
+        fallback = doctor.build_tools(fallback_env)
+        self.assertEqual(fallback["status"], "ok")
+        self.assertEqual(fallback["cuda_toolkit"], "12.8.1")
+        self.assertEqual(fallback["skipped_legacy_cuda"], "11.6")
+        self.assertIn("跳过旧版 CUDA 11.6", fallback["message"])
+        path_fallback_env = {"PATH": os.pathsep.join([str(bin_dir), str(cuda_dir / "bin"), str(cuda12 / "bin")])}
+        path_fallback = doctor.build_tools(path_fallback_env)
+        self.assertEqual(path_fallback["status"], "ok")
+        self.assertEqual(path_fallback["cuda_toolkit"], "12.8.1")
+        self.assertEqual(path_fallback["skipped_legacy_cuda"], "11.6")
+
+        # Explicit --ae missing keeps the prebuilt message and omits build_tools.
+        with patch.dict(os.environ, env_base, clear=True):
+            explicit = doctor.diagnose(ae=self.root / "missing")
+        explicit_rows = {row["name"]: row for row in explicit["checks"]}
+        self.assertNotIn("build_tools", explicit_rows)
+        self.assertNotIn("源码目录", explicit_rows["engine"]["message"])
+        self.run.assert_not_called()
+
     def test_shard_expansion_and_header_errors_hide_names(self):
         self.model.write_bytes(GGUF)
         for path in (self.root, self.model):

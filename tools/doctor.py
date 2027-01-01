@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -77,8 +78,146 @@ def libraries(engine, env):
     if cuda12 == "mixed":
         return check("libraries", "warning", "两份 cuBLAS 12 来自不同目录。请在 bin 中使用同一套运行库。", **details)
     if "present" not in (cuda12, cuda13):
+        cuda11 = pair(11)
+        if cuda11 != "missing":
+            details["cublas11"] = cuda11
+            return check("libraries", "warning",
+                         "未找到成套 cuBLAS 12/13（检测到旧版 cuBLAS 11，不支持）。Windows 预览包可用 Install.cmd -InstallCuBLAS 补齐。",
+                         **details)
         return check("libraries", "warning", "未找到成套 cuBLAS。Windows 预览包可用 Install.cmd -InstallCuBLAS 补齐。", **details)
     return check("libraries", "ok", "已找到成套 cuBLAS。静态链接的引擎无需额外的 MSVC 运行库。", **details)
+
+
+def _is_source_checkout():
+    return (ROOT / "CMakeLists.txt").is_file() and (ROOT / "src").is_dir()
+
+
+def _cuda_version_from_root(root):
+    version_file = root / "version.json"
+    if version_file.is_file():
+        try:
+            with version_file.open("rb") as stream:
+                raw = stream.read(65537)
+            if len(raw) <= 65536:
+                version = json.loads(raw).get("cuda", {}).get("version")
+                if isinstance(version, str) and re.fullmatch(r"\d{1,3}\.\d{1,3}(?:\.\d{1,3})?", version):
+                    return version
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+    if match := re.fullmatch(r"(?:v|cuda-)(\d{1,3}\.\d{1,3}(?:\.\d{1,3})?)", root.name, re.IGNORECASE):
+        return match.group(1)
+    return "unknown"
+
+
+def _cuda_major(version):
+    return int(version.split(".", 1)[0]) if version and version[0:1].isdigit() else None
+
+
+def _discover_cuda_toolkit(env):
+    """Match install.ps1/start-studio.ps1 candidate order without subprocesses."""
+    nvcc_name = "nvcc.exe" if os.name == "nt" else "nvcc"
+    search_path = env.get("PATH", "")
+    explicit_cxx = env.get("CUDACXX")
+    if explicit_cxx:
+        if explicit_cxx.startswith(("\\\\", "//")):
+            return "missing", None
+        candidate = Path(explicit_cxx)
+        if not candidate.is_absolute():
+            resolved = shutil.which(explicit_cxx, path=search_path)
+            candidate = Path(resolved) if resolved else None
+        if candidate and candidate.is_file():
+            return _cuda_version_from_root(candidate.parent.parent), None
+        return "missing", None
+
+    candidates = []
+    for var in ("CUDA_PATH",):
+        raw = env.get(var)
+        if raw and not raw.startswith(("\\\\", "//")) and Path(raw).is_absolute():
+            candidates.append((Path(raw) / "bin" / nvcc_name, True))
+    for entry in search_path.split(os.pathsep):
+        if entry and not entry.startswith(("\\\\", "//")) and Path(entry).is_absolute():
+            candidates.append((Path(entry) / nvcc_name, False))
+    for var in ("CUDA_PATH_V12_9", "CUDA_PATH_V12_8"):
+        raw = env.get(var)
+        if raw and not raw.startswith(("\\\\", "//")) and Path(raw).is_absolute():
+            candidates.append((Path(raw) / "bin" / nvcc_name, True))
+
+    seen = set()
+    legacy = None
+    saw_unknown = False
+    saw_incomplete = False
+    for nvcc, check_incomplete in candidates:
+        key = os.path.normcase(os.path.abspath(str(nvcc)))
+        if key in seen:
+            continue
+        seen.add(key)
+        if not nvcc.is_file():
+            if check_incomplete and (nvcc.parent.parent / "version.json").is_file():
+                saw_incomplete = True
+            continue
+        version = _cuda_version_from_root(nvcc.parent.parent)
+        major = _cuda_major(version)
+        if major is None:
+            saw_unknown = True
+            continue
+        if major >= 12:
+            return version, legacy
+        if legacy is None:
+            legacy = version
+    if legacy is not None:
+        return legacy, None
+    if saw_unknown:
+        return "unknown", None
+    if saw_incomplete:
+        return "incomplete", None
+    return "missing", None
+
+
+def build_tools(env):
+    """Filesystem-only source build readiness check. Never invoke subprocesses or leak paths."""
+    search_path = env.get("PATH", "")
+
+    def on_path(name):
+        return shutil.which(name, path=search_path) is not None
+
+    cuda_version, skipped_legacy = _discover_cuda_toolkit(env)
+    tools_dir = ROOT / ".local/tools"
+    cmake_glob = "cmake-*/*/bin/cmake.exe" if os.name == "nt" else "cmake-*/*/bin/cmake"
+    ninja_glob = "ninja-*/ninja.exe" if os.name == "nt" else "ninja-*/ninja"
+    cmake_present = on_path("cmake") or (tools_dir.is_dir() and any(p.is_file() for p in tools_dir.glob(cmake_glob)))
+    ninja_present = on_path("ninja") or (tools_dir.is_dir() and any(p.is_file() for p in tools_dir.glob(ninja_glob)))
+    details = dict(cuda_toolkit=cuda_version,
+                   cmake="present" if cmake_present else "missing",
+                   ninja="present" if ninja_present else "missing")
+    if skipped_legacy is not None:
+        details["skipped_legacy_cuda"] = skipped_legacy
+    if os.name == "nt":
+        if on_path("cl"):
+            details["msvc"] = "present"
+        else:
+            pf86 = env.get("ProgramFiles(x86)") or env.get("PROGRAMFILES(X86)")
+            vswhere = Path(pf86) / "Microsoft Visual Studio/Installer/vswhere.exe" if pf86 and not pf86.startswith(("\\\\", "//")) else None
+            details["msvc"] = "vs_installer" if vswhere and vswhere.is_file() else "missing"
+    major = _cuda_major(cuda_version)
+    if cuda_version == "incomplete":
+        message = "检测到 CUDA 目录或版本文件，但缺少 nvcc，无法用于源码构建；请重新安装 CUDA 12.0+（已验证 12.8）。"
+        status = "warning"
+    elif major is not None and major < 12:
+        message = f"检测到旧版 CUDA {cuda_version}，源码构建最低需要 CUDA 12.0（12.0–12.7 未逐一实测，已验证 12.8）；可运行 Install.cmd -CheckOnly 查看全部缺项。"
+        status = "warning"
+    elif cuda_version in ("missing", "unknown") or details["cmake"] != "present" or details["ninja"] != "present" or details.get("msvc") == "missing":
+        message = "源码构建工具链未就绪。Windows 可运行 Install.cmd -CheckOnly 查看缺项（libraries.missing_msvc 仅检查运行库 DLL）。"
+        status = "warning"
+    elif details.get("msvc") == "vs_installer":
+        message = "检测到 Visual Studio 安装器，未在 PATH 中找到 cl.exe；请确认已安装 C++ 桌面开发工具。"
+        status = "warning"
+    elif skipped_legacy is not None:
+        message = f"跳过旧版 CUDA {skipped_legacy}，检测到可用 CUDA {cuda_version}。可运行 Install.cmd 或 tools/start-studio.ps1 编译。"
+        status = "ok"
+    else:
+        message = "未发现明显的构建工具缺项。可运行 Install.cmd 或 tools/start-studio.ps1 编译。"
+        status = "ok"
+    return check("build_tools", status, message, **details)
 
 
 def native(engine, command, env):
@@ -140,7 +279,7 @@ def inventory(raw, *, variant="q6_k_xl"):
     return check("devices", advice["status"], advice["message"], **details)
 
 
-def engine_checks(engine, *, variant="q6_k_xl"):
+def engine_checks(engine, *, variant="q6_k_xl", explicit_ae=False):
     if local_service is None:
         yield check("engine", "blocked", "缺少主机检查模块。请完整解压工具目录，已跳过原生命令。")
         return
@@ -149,7 +288,13 @@ def engine_checks(engine, *, variant="q6_k_xl"):
     if os.name == "nt":
         yield libraries(engine, env)
     if not engine.is_file():
-        yield check("engine", "blocked", "未找到引擎。请完整解压 Windows 包，或用 Install.cmd -Doctor -Exe 指定程序。")
+        if not explicit_ae and _is_source_checkout():
+            yield check("engine", "blocked",
+                        "未找到引擎。当前为源码目录，可运行 Install.cmd 或 tools/start-studio.ps1 构建；"
+                        "使用预编译包时请完整解压，或用 Install.cmd -Doctor -Exe 指定程序。")
+            yield build_tools(env)
+        else:
+            yield check("engine", "blocked", "未找到引擎。请完整解压 Windows 包，或用 Install.cmd -Doctor -Exe 指定程序。")
         return
     stage = "engine"
     try:
@@ -254,7 +399,8 @@ def diagnose(ae=None, weights=None):
     ]
     weight = weights_check(weights) if weights is not None else {}
     try:
-        checks.extend(engine_checks(ae or find_engine(), variant=weight.get("variant", "q6_k_xl")))
+        checks.extend(engine_checks(ae or find_engine(), variant=weight.get("variant", "q6_k_xl"),
+                                    explicit_ae=ae is not None))
     except OSError:
         checks.append(check("engine", "blocked", "无法检查引擎或运行库。请确认文件位置和读取权限。"))
     if os.name == "nt" and not any("ram_mib" in row for row in checks):
