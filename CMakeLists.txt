@@ -37,6 +37,7 @@ add_library(ae_core STATIC
   src/backends/cpu_experts.cpp
   src/backends/cpu_experts_avx2.cpp
   src/codec/ple.cpp
+  src/codec/k_lowbit.cpp
   src/flash/experts.cpp
   src/flash/draft_pack.cpp
   src/flash/matrix_avx2.cpp
@@ -220,6 +221,9 @@ if(BUILD_TESTING)
   add_executable(ae_qwen4_profile_test tests/qwen4_profile.cpp)
   target_link_libraries(ae_qwen4_profile_test PRIVATE ae_core)
   add_test(NAME qwen4_profile COMMAND ae_qwen4_profile_test)
+  add_executable(ae_k_lowbit_test tests/k_lowbit.cpp)
+  target_link_libraries(ae_k_lowbit_test PRIVATE ae_core)
+  add_test(NAME k_lowbit_reference COMMAND ae_k_lowbit_test)
   find_package(Python3 3.10 QUIET COMPONENTS Interpreter)
   if(Python3_Interpreter_FOUND)
     add_test(NAME qwen4_compat_cli COMMAND "${Python3_EXECUTABLE}"

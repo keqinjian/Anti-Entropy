@@ -1,6 +1,7 @@
 #include "model/qwen4_profile.hpp"
 #include "planner/inspect.hpp"
 #include "codec/ple.hpp"
+#include "codec/k_lowbit.hpp"
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -248,8 +249,13 @@ Qwen4WeightProfile inspect_weight_profile(const Model& model) {
         all_q6&=q6;
         all_iq&=iq;
         iq3_schedule&=tensor->type==(i==2 ? down[layer/8] : layer<8 ? "IQ3_XXS" : "IQ3_S");
-        if (!q6 && !iq)
-            issue(unsupported,"unsupported_expert_encoding",tensor->name,"unsupported Qwen4 routed expert encoding: "+tensor->type);
+        if (!q6 && !iq) {
+            // CPU reference decoding does not admit an execution layout.
+            auto detail="unsupported Qwen4 routed expert encoding: "+tensor->type;
+            if (kquant::lowbit_format(tensor->type))
+                detail+=" (CPU reference decoder available; runtime execution not admitted)";
+            issue(unsupported,"unsupported_expert_encoding",tensor->name,std::move(detail));
+        }
     }
     // Detect the expert execution layout from all routed descriptors, never
     // from the n-gram table or nominal quantization name. Keep the old pairings

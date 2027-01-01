@@ -168,6 +168,19 @@ void invalid_and_unsupported(const MetadataFile& file) {
     p=inspect_weight_profile(m);
     check(p.compatibility==invalid && severity(p).compatibility==invalid && contains(p,"invalid_head_shape"),
           "invalid status does not take precedence over unsupported encoding");
+    m=model(file,"IQ4_NL","IQ3_S");
+    tensor(m,"blk.0.ffn_gate_exps.weight").type="Q2_K";
+    tensor(m,"blk.39.ffn_down_exps.weight").type="Q3_K";
+    p=inspect_weight_profile(m);
+    check(!p.supported() && p.geometry_valid && p.profile==WeightProfile::unsupported &&
+          p.compatibility==unsupported && p.issue_count==2,
+          "reference-only mixed expert layout silently admitted");
+    for (const auto& issue:p.issues) {
+        check(issue.code=="unsupported_expert_encoding" && issue.compatibility==unsupported &&
+              issue.detail.find("CPU reference decoder available")!=std::string::npos &&
+              issue.detail.find("runtime execution not admitted")!=std::string::npos,
+              "reference-only expert diagnostic lost its execution limitation");
+    }
     m=model(file);
     tensor(m,"blk.1.ffn_down_exps.weight").dims={width,512,256}; // identical product, wrong orientation
     p=inspect_weight_profile(m);

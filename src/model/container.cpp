@@ -1,4 +1,5 @@
 #include "container.hpp"
+#include "codec/k_lowbit.hpp"
 
 #include <algorithm>
 #include <array>
@@ -182,8 +183,8 @@ Layout layout(u32 id) {
     case 7:  return {"Q5_1", 32, 24};
     case 8:  return {"Q8_0", 32, 34};
     case 9:  return {"Q8_1", 32, 36};
-    case 10: return {"Q2_K", 256, 84};
-    case 11: return {"Q3_K", 256, 110};
+    case 10: return {"Q2_K", kquant::block_width, kquant::block_bytes(kquant::LowBit::Q2_K)};
+    case 11: return {"Q3_K", kquant::block_width, kquant::block_bytes(kquant::LowBit::Q3_K)};
     case 12: return {"Q4_K", 256, 144};
     case 13: return {"Q5_K", 256, 176};
     case 14: return {"Q6_K", 256, 210};

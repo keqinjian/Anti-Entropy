@@ -331,6 +331,38 @@ class CompatCli(unittest.TestCase):
         self.assertTrue(any(i.get("tensor") == name for i in report["issues"]), report["issues"])
         self.assert_partition(report, layout, size)
 
+    def test_lowbit_reference_only_projection_mix(self):
+        # Independently known GGUF block geometry remains valid. Neither
+        # reference decoder may broaden the legacy execution layout contract.
+        types = {"blk.0.ffn_gate_exps.weight": 10, "blk.13.ffn_up_exps.weight": 11,
+                 "blk.39.ffn_down_exps.weight": 22}
+        def alternate_experts(layout):
+            for name, kind in types.items():
+                layout[name] = (kind, *layout[name][1:])
+        first, _, layout, size = self.make_model("iq3_xxs", change=alternate_experts)
+        report = self.report(first, expected="unsupported")
+        self.assertEqual(report["profile"], "unsupported")
+        self.assertIsNone(report["variant"])
+        self.assertTrue(report["legacy_geometry_valid"])
+        self.assertEqual(report["ple_type"], "IQ4_NL")
+        self.assertEqual(report["routed_projection_count"], 120)
+        self.assertEqual(len(report["routed_projections"]), 120)
+        selected = {x["tensor"]: x for x in report["routed_projections"] if x["tensor"] in types}
+        self.assertEqual(set(selected), set(types))
+        for name, kind in types.items():
+            _, *dims = layout[name]
+            self.assertEqual(selected[name]["type"], NAMES[kind])
+            self.assertEqual(selected[name]["dims_fastest_first"], dims)
+            self.assertEqual(selected[name]["bytes"], payload(kind, dims))
+        issues = {i["tensor"]: i["detail"] for i in report["issues"]
+                  if i["code"] == "unsupported_expert_encoding"}
+        self.assertEqual(set(issues), set(types))
+        for name in types:
+            self.assertEqual("CPU reference decoder available" in issues[name], types[name] in (10, 11))
+            self.assertEqual("runtime execution not admitted" in issues[name], types[name] in (10, 11))
+        raw = self.assert_partition(report, layout, size)
+        self.assert_budgets(report, raw)
+
     def test_missing_projection_and_wrong_shape(self):
         name = "blk.0.ffn_gate_exps.weight"
         for label, change in (("missing", lambda layout: layout.pop(name)),
