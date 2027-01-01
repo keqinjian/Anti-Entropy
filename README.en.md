@@ -51,6 +51,8 @@ Browse results for similar hardware in the [Anti-Entropy Observatory](https://ke
 | VRAM | Each token uses only a subset of experts. When the model exceeds VRAM, the engine fetches experts from system RAM as needed. If you have RAM to spare, try **direct GPU reads** after checking the pinned memory estimate. |
 | Speculative decoding | **MTP** drafts upcoming tokens for the main model to verify together. Start with Auto. If VRAM is tight and generation slows down, try turning it off to free space for experts. |
 
+For other Qwen4 GGUF quantizations, use `ae inspect model DIR --compat --json` to [inspect the weight layout](docs/preview.md#quant-compat) without starting inference. Structural compatibility does not establish VRAM fit or verified inference.
+
 Studio prefers Boost on first deployment. The CLI defaults to Strict. Pass `--matmul boost` to switch.
 
 ## Run Qwen4

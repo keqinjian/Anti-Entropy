@@ -508,55 +508,34 @@ std::string Layout::select_codec(const Model& model,const Request& req,int sm,ui
 }
 
 WeightIndex::WeightIndex(const Model& m,bool use_index):indexed(use_index) {
-    const auto& meta=m.parts.front().meta;
-    if (!meta.contains("general.architecture") || meta.at("general.architecture")!="qwen4exp"
-        || meta.at("qwen4exp.block_count")!="41" || meta.at("qwen4exp.expert_used_count")!="8"
-        || meta.at("qwen4exp.full_attention_interval")!="4"
-        || meta.at("qwen4exp.attention.indexer.top_k")!="2048")
-        throw std::runtime_error("expected Qwen4 35B A3B with 40 backbone blocks and one MTP head");
-
-    auto& first=m.parts.front();
-    auto recurrent=strings(first,"qwen4exp.attention.recurrent_layers");
-    if (recurrent.size()!=41 || strings(first,"qwen4exp.ple.layers")!=std::vector<std::string>{"1"}
-        || meta.at("qwen4exp.ple.ngram_size")!="3" || meta.at("qwen4exp.rope.dimension_count")!="64"
-        || std::stof(meta.at("qwen4exp.rope.freq_base"))!=1e7f
-        || std::stof(meta.at("qwen4exp.attention.layer_norm_rms_epsilon"))!=1e-6f)
-        throw std::runtime_error("unsupported Qwen4 recurrence, rotary or PLE metadata");
-    for (int i=0;i<blocks;++i)
-        if (recurrent[i]!=(i%4==3 ? "0" : "1"))
-            throw std::runtime_error("unexpected recurrent layer sequence");
+    const auto profile=inspect_weight_profile(m);
+    if (!profile.supported()) {
+        const auto rejected=std::find_if(profile.issues.begin(),profile.issues.end(),[&](const auto& item) {
+            return item.compatibility==profile.compatibility;
+        });
+        if (rejected==profile.issues.end()) throw std::runtime_error("unsupported Qwen4 weight profile");
+        throw std::runtime_error(rejected->tensor.empty() ? rejected->detail : rejected->detail+": "+rejected->tensor);
+    }
+    mixed=profile.profile==WeightProfile::mixed_iq;
     Layout all;
     all.input=true;
     all.indexed=indexed;
-    // Vocabulary panels are packed during upload, before Matrix binding.
-    const auto& head=m.find("output.weight");
-    if (head.dims.size()!=2 || head.dims[0]!=width || head.dims[1]!=vocab)
-        throw std::runtime_error("unexpected Qwen4 vocabulary shape");
-    mixed=m.find("per_layer_token_embd.weight").type=="IQ4_NL";
-    std::array<int,blocks> expert_sets{};
-    for (const auto& p:m.parts) for (const auto& t:p.tensors) {
+    for (const auto& fact:profile.facts) {
+        const auto& t=*fact.tensor;
         if (!needed(t.name,all)) continue;
         const auto n=bytes(t);
-        if (t.name=="token_embd.weight") embedding+=n;
+        if (fact.role==WeightRole::embedding) embedding+=n;
         else if (!t.name.starts_with("blk.")) tail+=n;
         else {
-            const int i=std::stoi(t.name.substr(4));
+            const int i=fact.layer;
             prefix[i+1]+=n;
-            if (t.name.ends_with("_exps.weight")) {
-                const bool supported=mixed ? (t.type=="IQ3_S" || t.type=="IQ3_XXS" ||
-                                               t.type=="IQ4_XS" || t.type=="Q4_K") : t.type=="Q6_K";
-                if (!supported || t.dims.size()!=3 || t.dims[2]!=256 || t.dims[0]*t.dims[1]!=2048*512)
-                    throw std::runtime_error("unexpected Qwen4 expert projection: "+t.name);
+            if (fact.role==WeightRole::routed) {
                 expert_layers[i]+=n;
                 max_projection[i]=std::max(max_projection[i],t.bytes/256);
-                ++expert_sets[i];
             }
         }
     }
-    for (int i=0;i<blocks;++i) {
-        if (expert_sets[i]!=3) throw std::runtime_error("incomplete Qwen4 expert set at layer "+std::to_string(i));
-        prefix[i+1]+=prefix[i];
-    }
+    for (int i=0;i<blocks;++i) prefix[i+1]+=prefix[i];
 }
 
 // The token embedding is sparse, unlike the vocabulary output projection.

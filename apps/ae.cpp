@@ -707,7 +707,8 @@ int run(const std::vector<std::string>& args) {
                      "ae bench ple DIR [--prompt TEXT] [--gpu ID]\n"
                      "ae inspect model DIR|SHARDS... [--tensor NAME] [--rows 16] [--json]\n"
                      "  [--gpu ID [--vram-mib N]]... [--reserve-mib 512] [--ram-mib 8192]\n"
-                     "  [--cores 4] [--pinned-mib 64] [--disk-mib 0]\n";
+                     "  [--cores 4] [--pinned-mib 64] [--disk-mib 0]\n"
+                     "ae inspect model DIR|SHARDS... --compat [--json] (Qwen4 metadata only; no GPU probe)\n";
         return 0;
     }
 #ifdef AE_SERVER
@@ -751,6 +752,7 @@ int run(const std::vector<std::string>& args) {
         request.prefix_cache=true;
     }
     bool trace=false,trace_ids=false,trace_output=false;
+    bool compat=false,inspect_plan_options=false;
     if (!devices && !execute && !bench && !flash_bench && !inspect_model)
         throw std::runtime_error("unknown command; see ae --help");
     Limits limits;
@@ -759,6 +761,8 @@ int run(const std::vector<std::string>& args) {
     unsigned rows=flash_bench?1:16, layer=0;
     for (size_t i=(execute || devices)?1:2;i<args.size();++i) {
         const auto& key=args[i];
+        if (inspect_model && key.starts_with("--") && key!="--compat" && key!="--json")
+            inspect_plan_options=true;
         if (devices && key!="--gpu") throw std::invalid_argument("devices accepts only --gpu N");
         auto value=[&]() -> const std::string& {
             if (++i==args.size()) throw std::runtime_error("missing value for "+key);
@@ -877,6 +881,7 @@ int run(const std::vector<std::string>& args) {
         else if (key=="--tensor" && inspect_model) tensor=value();
         else if (key=="--rows" && (inspect_model || flash_bench)) rows=number(value());
         else if (key=="--layer" && flash_bench) layer=number(value());
+        else if (key=="--compat" && inspect_model) compat=true;
         else if (key=="--json" && inspect_model) continue;
         else if (key.starts_with("--") && execute) {
             if (key=="--codec-policy") selection.explicit_codec=true;
@@ -887,6 +892,12 @@ int run(const std::vector<std::string>& args) {
         }
         else if (key.starts_with("-")) throw std::runtime_error("unknown option: "+key);
         else paths.emplace_back(std::filesystem::u8path(key));
+    }
+    if (compat) {
+        if (inspect_plan_options)
+            throw std::invalid_argument("--compat accepts only model paths and --json, not hardware or row options");
+        print_compat(read_model(paths));
+        return 0;
     }
     if (request.cpu_int8 && (!cpu || !limits.gpus.empty()))
         throw std::invalid_argument("--cpu-int8 requires --cpu and no GPUs");
