@@ -77,6 +77,11 @@ ae::qwen::Completion generate(const ae::server::Request& req, const ae::qwen::Ca
         throw std::runtime_error("private diagnostics");
     }
     if (prompt == "overflow") ae::qwen::check_context(8190, req.max_tokens, 8192);
+    if (prompt == "continue stored") {
+        check(req.messages.size() == 4 && req.messages[0].content == "new instruction" &&
+              req.messages[1].content == "original" && req.messages[2].role == "assistant" &&
+              req.messages[2].content == "逆熵", "stored turn or instruction replay");
+    }
     if (prompt == "profile") {
         check(req.messages.front().role == "developer" && req.max_tokens == 2048 &&
               req.sampling.temperature == .6f && req.sampling.top_k == 20 && req.sampling.top_p == .95f,
@@ -115,14 +120,19 @@ ae::qwen::Completion generate(const ae::server::Request& req, const ae::qwen::Ca
             token("</tool_call>");
             token("\n");
         }
-        if (prompt == "single") token("done");
+        if (prompt == "single") {
+            token("  ");
+            token("done");
+            token("\n  ");
+            token("now");
+        }
         result.reason = "stop";
         return result;
     }
     if (req.messages.back().role == "tool") {
         auto history = ae::qwen::ordered_history(req.messages);
         if (history.front()->content == "single")
-            check(history.size() == 3 && history[1]->content == "done" && history[2]->content == "first",
+            check(history.size() == 3 && history[1]->content == "  done\n  now" && history[2]->content == "first",
                   "tool replay lost trailing text");
         else check(history.size() == 4 && history[1]->reasoning == "scratch" && history[2]->content == "first",
                    "history replay");
@@ -172,8 +182,9 @@ void tool_choices(const auto& post, Json chat, Json responses) {
     chat["tool_choice"] = {{"type", "function"}, {"function", {{"name", "write"}}}};
     check(Json::parse(post(chat, 502))["error"]["code"] == "unexpected_tool_call", "extra named call");
     prompt = "single";
-    auto calls = Json::parse(post(chat))["choices"][0]["message"]["tool_calls"];
-    check(calls.size() == 1 && calls[0]["function"]["name"] == "write", "Chat named function");
+    auto named = Json::parse(post(chat))["choices"][0]["message"];
+    check(named["tool_calls"].size() == 1 && named["tool_calls"][0]["function"]["name"] == "write" &&
+          named["content"] == "  done\n  now", "Chat named function and text");
     chat["tool_choice"]["function"]["name"] = "missing";
     post(chat, 400);
     chat["tool_choice"] = {{"type", "function"}, {"name", "write"}};
@@ -194,8 +205,12 @@ void tool_choices(const auto& post, Json chat, Json responses) {
           wrong.find("response.output_item.added") == wrong.npos, "stream exposed a disallowed function");
     responses["stream"] = false;
     responses["tool_choice"]["name"] = "write";
-    const auto output = Json::parse(post(responses))["output"];
-    check(output.size() == 2 && output[0]["type"] == "function_call" && output[1]["type"] == "message",
+    const auto result = Json::parse(post(responses));
+    check(result.at("tools") == responses["tools"] && result.at("tool_choice") == responses["tool_choice"] &&
+          result.at("parallel_tool_calls") == false, "Responses tool options");
+    const auto& output = result.at("output");
+    check(output.size() == 2 && output[0]["type"] == "function_call" && output[1]["type"] == "message" &&
+          output[1]["content"][0]["text"] == "  done\n  now",
           "Responses text after function call");
     auto& items = responses["input"];
     items = {{{"role", "user"}, {"content", "single"}}};
@@ -923,7 +938,8 @@ int main(int argc, char** argv) try {
     const auto model = listed["id"];
     check(model == options.model && listed["context_length"] == options.context &&
           listed["model_id"] == std::string(options.features.id) &&
-          listed["response_formats"] == Json::array({"text", "json_object", "json_array"}) &&
+          listed["response_formats"] == Json::array({"text", "json_object", "json_array", "json_schema"}) &&
+          listed["previous_response_id"] == true && listed["response_storage"] == "memory" &&
           listed["json_with_reasoning"] == true &&
           listed["mtp_max"] == options.runtime.mtp &&
           listed["max_tokens"] == options.max_tokens &&
@@ -983,6 +999,7 @@ int main(int argc, char** argv) try {
         auto e = Json::parse(line.substr(6));
         check(e["sequence_number"] == seq++, "SSE sequence");
         last = e["type"];
+        if (last == "response.output_text.delta") check(e.at("logprobs") == Json::array(), "text delta fields");
     }
     check(last == "response.incomplete", "Responses SSE termination");
     input["input"] = "fail";
@@ -1110,8 +1127,10 @@ int main(int argc, char** argv) try {
         typical["messages"].insert(typical["messages"].end()-1, Json::parse(R"({
             "role":"assistant", "content":"ok", "tool_calls":null, "refusal":null,
             "function_call":null, "audio":null, "annotations":[], "parsed":null})"));
-        typical["reasoning_effort"] = nullptr;
-        typical["chat_template_kwargs"] = {{"reasoning_effort", "low"}};
+        for (auto key : {"reasoning_effort", "stream", "stream_options", "seed", "max_tokens", "store"})
+            typical[key] = nullptr;
+        typical["chat_template_kwargs"] = {{"reasoning_effort", "low"}, {"enable_thinking", nullptr},
+                                            {"preserve_thinking", nullptr}};
         check(Json::parse(post(typical))["choices"][0]["message"]["content"] == "low",
               "nullable request fields overrode explicit effort");
         typical["messages"][1]["refusal"] = "unsupported";
@@ -1165,9 +1184,32 @@ int main(int argc, char** argv) try {
     auto choice = Json::parse(post(tool_chat))["choices"][0];
     auto assistant = choice["message"];
     check(discarded_tools == 0, "valid tool calls lost their prefix");
+    {
+        auto checked = tool_chat;
+        auto& fn = checked["tools"][0]["function"];
+        fn["strict"] = true;
+        fn["parameters"]["additionalProperties"] = false;
+        post(checked);
+        fn["parameters"]["properties"]["n"]["enum"] = Json::array({0});
+        const auto fail = Json::parse(post(checked,502));
+        check(fail["error"]["code"] == "invalid_tool_call", "invalid strict tool arguments published");
+        check(discarded_tools == 1, "invalid strict call retained its prefix");
+    }
     auto calls = assistant["tool_calls"];
     check(choice["finish_reason"] == "tool_calls" && calls.size() == 2 &&
           calls[0]["id"] != calls[1]["id"] && assistant["content"].is_null(), "parallel tool calls");
+    {
+        auto sdk = tool_chat;
+        sdk["tool_choice"] = sdk["parallel_tool_calls"] = nullptr;
+        auto& def = sdk["tools"][0]["function"];
+        def["strict"] = nullptr;
+        auto& props = def["parameters"]["properties"];
+        props["n"] = Json::parse(R"({"anyOf":[{"type":"integer"},{"type":"null"}]})");
+        props["logs"] = Json::parse(R"({"type":["boolean","null"]})");
+        const auto arg = Json::parse(post(sdk))["choices"][0]["message"]["tool_calls"][1]["function"]["arguments"];
+        const auto decoded = Json::parse(arg.get<std::string>());
+        check(decoded.at("n") == 1 && decoded.at("logs") == false, "optional tool values changed type");
+    }
     auto history = tool_chat;
     history["messages"].push_back(assistant);
     for (int i : {1, 0})
@@ -1213,7 +1255,7 @@ int main(int argc, char** argv) try {
     post(history, 400);
     tool_chat["parallel_tool_calls"] = false;
     post(tool_chat, 502);
-    check(discarded_tools == 1, "invalid tool calls retained their prefix");
+    check(discarded_tools == 2, "invalid tool calls retained their prefix");
     tool_chat.erase("parallel_tool_calls");
     auto wrong_type = tool_chat;
     wrong_type["tools"][0]["function"]["parameters"]["properties"]["logs"]["type"] = "integer";
@@ -1242,9 +1284,44 @@ int main(int argc, char** argv) try {
     check(output.size() == 3 && output[0]["type"] == "reasoning" && output[1]["type"] == "function_call",
           "Responses typed output");
     tools["stream"] = true;
-    stream = post(tools);
-    check(stream.find("response.reasoning_text.delta") != stream.npos &&
-          stream.find("response.function_call_arguments.done") != stream.npos, "Responses tool SSE");
+    {
+        std::istringstream events(post(tools));
+        Json streamed_items = Json::array();
+        std::string streamed_args;
+        bool completed = false, thought = false;
+        unsigned finished_calls = 0;
+        while (std::getline(events, line)) if (line.starts_with("data: {")) {
+            const auto e = Json::parse(line.substr(6));
+            const auto& type = e.at("type");
+            if (type == "response.output_item.added") {
+                check(e.at("output_index") == streamed_items.size(), "Responses item order");
+                streamed_items.push_back(e.at("item"));
+                streamed_args.clear();
+            } else if (type == "response.reasoning_text.delta") {
+                thought = e.at("item_id") == streamed_items.back().at("id");
+            } else if (type == "response.function_call_arguments.delta") {
+                check(e.at("item_id") == streamed_items.back().at("id"), "Responses function delta ID");
+                streamed_args += e.at("delta").get<std::string>();
+            } else if (type == "response.function_call_arguments.done") {
+                ++finished_calls;
+                check(e.at("arguments") == streamed_args && e.at("item_id") == streamed_items.back().at("id"),
+                      "Responses function argument reconstruction");
+            } else if (type == "response.output_item.done") {
+                auto& item = streamed_items.back();
+                const auto& done = e.at("item");
+                check(item.at("id") == done.at("id"), "Responses item ID");
+                if (item.at("type") == "function_call")
+                    check(item.at("call_id") == done.at("call_id") && done.at("arguments") == streamed_args,
+                          "Responses function replay");
+                item = done;
+            } else if (type == "response.completed") {
+                completed = streamed_items == e.at("response").at("output");
+            }
+        }
+        check(completed && thought && finished_calls == 2 && streamed_items.size() == 3 &&
+              streamed_items[0].at("type") == "reasoning" &&
+              streamed_items[1].at("call_id") != streamed_items[2].at("call_id"), "Responses tool SSE");
+    }
     {
         auto cut = tools;
         cut["input"] = "truncated";
@@ -1293,6 +1370,39 @@ int main(int argc, char** argv) try {
         post(sdk);
         sdk["input"][1]["content"][0]["parsed"] = true;
         post(sdk, 400);
+    }
+    {
+        Json multi{{"model",model},{"n",2},{"reasoning_effort","high"},
+                   {"messages", {{{"role","user"},{"content","test"}}}}};
+        const auto both = Json::parse(post(multi));
+        check(both["choices"].size() == 2 && both["choices"][1]["index"] == 1 &&
+              both["usage"]["completion_tokens"] == 10 && both["usage"]["total_tokens"] == 29 &&
+              both["usage"]["completion_tokens_details"]["reasoning_tokens"] == 2, "multi choice accounting");
+        multi["stream"] = true;
+        multi["stream_options"] = {{"include_usage", true}};
+        const auto stream = post(multi);
+        check(stream.find("\"index\":1") != stream.npos && stream.find("\"completion_tokens\":10") != stream.npos &&
+              stream.find("[DONE]") != stream.npos && stream.find("[DONE]") == stream.rfind("[DONE]"),
+              "multi choice SSE terminal event");
+        multi["n"] = 9;
+        post(multi,400);
+    }
+    {
+        const auto stored = Json::parse(post({{"model",model},{"store",true},{"instructions","old instruction"},
+                                              {"input","original"}}));
+        const auto id = stored.at("id").get<std::string>();
+        const auto path = "/v1/responses/" + id;
+        check(stored.at("store") && Json::parse(body(client.Get(path))) == stored, "stored response");
+        body(guest.Get(path),404);
+        body(guest.Delete(path),404);
+        Json next{{"model",model},{"previous_response_id",id},{"instructions","new instruction"},
+                  {"input","continue stored"}};
+        body(guest.Post("/v1/responses", next.dump(), "application/json"),404);
+        const auto child = Json::parse(post(next));
+        check(child["previous_response_id"] == id && child["store"] == false, "implicit storage");
+        body(client.Get("/v1/responses/" + child.at("id").get<std::string>()),404);
+        check(Json::parse(body(client.Delete(path)))["deleted"] == true, "delete stored response");
+        post(next,404);
     }
     if (argc == 5) {
         std::ifstream png(argv[3], std::ios::binary);

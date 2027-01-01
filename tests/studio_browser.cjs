@@ -18,6 +18,16 @@ async function check(browser) {
     };
     const entry = pathToFileURL(join(__dirname, '..', 'studio', 'index.html'));
     await page.goto(entry.href + '?demo#runtime');
+    await click('#rt-api');
+    assert.match(await find('#api-client').innerText(), /OpenAI Chat Completions/);
+    assert.equal(await find('#api-client [data-key-action]').count(), 0);
+    await click('[data-guide="1"]');
+    const mapping = await find('#api-client [aria-label="复制 YAML 字段"]').getAttribute('data-copy');
+    assert.deepEqual(JSON.parse(mapping.slice('reasoningEfforts: '.length)), {off:'off', low:'low', high:'high', xhigh:'xhigh'});
+    assert.ok(await find('#api-client').evaluate(n => n.scrollWidth <= n.clientWidth));
+    await click('[data-guide="2"]');
+    assert.match(await find('.api-receipt').innerText(), /等待新请求/);
+    await click('#nx-modal-close');
     await click('#rt-sampling');
     const temp = find('#rt-sampling-form [name=temperature]');
     await temp.fill('0.65');
@@ -49,6 +59,9 @@ async function check(browser) {
     await click('[data-svc=stop]');
     await click('#nx-modal-actions .dan');
     await find('[data-rt-start]').waitFor();
+    await click('#rt-standby [data-api-open]');
+    assert.equal(await find('#api-connection [data-copy]').count(), 0);
+    await click('#nx-modal-close');
     await go('deploy');
     await find('#dp-context').fill('16384');
     await go('overview');

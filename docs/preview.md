@@ -150,4 +150,4 @@ $weights = Read-Host '输入 Qwen4 分片目录的完整路径'
 
 两个测速报告可用 `python tools/compare_preview.py first.json second.json` 对照。工具会核对七笔输入、输出与草稿计数，标明无法直接配对的原因。首轮和同一进程里重复材料的结果分开统计。
 
-接入外部客户端时，先按[本地服务说明](server.md#启动)设置 `AE_API_KEY`。要保留 Studio 的部署选项，用 `.\Install.cmd -UseApiKey` 启动工作台，从「运行」页复制推理地址。直接用测速配置启动服务时，把上例的 `-Benchmark` 换成 `-Serve`。客户端使用同一密钥和 `GET /v1/models` 返回的模型 ID。
+接入外部客户端时，在「运行 → API 接入」创建密钥，复制推理地址和模型 ID。[本地服务说明](server.md#启动)也提供自备密钥的启动方式。直接用测速配置启动服务时，把上例的 `-Benchmark` 换成 `-Serve`。

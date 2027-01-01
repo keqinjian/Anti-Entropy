@@ -1,4 +1,5 @@
 #include "protocol.hpp"
+#include "response_store.hpp"
 #include "duet.hpp"
 #include "usage.hpp"
 #include "model/qwen_vision.hpp"
@@ -185,6 +186,7 @@ public:
         require_ready();
         call.input.id = (call.api == Api::chat ? "chatcmpl-" : "resp_")
                       + std::to_string(Clock::now().time_since_epoch().count()) + "_" + std::to_string(next++);
+        if (call.choices && !call.index) call.choices->id = call.input.id;
         auto& account = accounts[call.input.principal];
         line.push_back(std::make_shared<Job>(std::move(call), account, times));
         return line.back();
@@ -326,7 +328,10 @@ public:
 
     bool cancel(std::string_view id, std::string_view user) {
         std::lock_guard lock(mutex);
-        for (auto& job : line) if (job->call.input.id == id && job->call.input.principal == user) {
+        for (auto& job : line) {
+            const auto& call = job->call;
+            if (call.input.principal != user ||
+                (call.input.id != id && (!call.choices || call.choices->id != id))) continue;
             job->cancelled = true;
             change.notify_all();
             return true;
@@ -615,7 +620,7 @@ Json describe(const Options& options) {
     const bool vision = !options.vision_reader.empty();
     const auto f = options.features;
     const auto runtime = options.active_features ? options.active_features() : options.runtime;
-    Json formats = Json::array({"text","json_object","json_array"});
+    Json formats = Json::array({"text","json_object","json_array","json_schema"});
     Json efforts = f.graded_reasoning ? Json(levels) : Json::array({"off","high"});
     Json aliases{{"none","off"},{"medium","high"}};
     if (f.graded_reasoning) aliases["max"]="xhigh";
@@ -629,6 +634,8 @@ Json describe(const Options& options) {
             {"flash_duet_streaming_lead", bool(options.duet)},
             {"model_id", f.id}, {"response_formats", formats},
             {"json_with_reasoning", true},
+            {"response_storage", "memory"}, {"previous_response_id", true},
+            {"max_chat_choices", 8}, {"strict_function_arguments", f.tools},
             {"mtp_max", runtime.mtp}, {"lookup_max", runtime.lookup},
             {"adaptive_mtp", runtime.adaptive_mtp}, {"mtp_cost", runtime.mtp_cost},
             {"project_draft", options.project_draft},
@@ -655,6 +662,7 @@ struct Service {
     Generate generate;
     std::stop_token stop;
     Queue queue;
+    ResponseStore records;
 
     Completion infer(const Ticket& owner, const Callbacks& cb, const auto& finish) {
         if (cb.cancelled()) return {};
@@ -668,8 +676,18 @@ struct Service {
 
     // Non-streaming and streaming use the same admission and completion path.
     // The chunk provider is synchronous: a slow reader applies backpressure.
-    bool execute(const Ticket& job, const std::function<bool()>& disconnected,
+    bool execute(Ticket job, const std::function<bool()>& disconnected,
                  Out* response, httplib::DataSink* sink) {
+        for (;;) {
+            Ticket next;
+            const bool ok = execute_one(job, disconnected, response, sink, next);
+            if (!next) return ok;
+            job = std::move(next);
+        }
+    }
+
+    bool execute_one(const Ticket& job, const std::function<bool()>& disconnected,
+                     Out* response, httplib::DataSink* sink, Ticket& next) {
         auto last_write = Clock::now();
         bool writable = true;
         Output::Write send;
@@ -753,8 +771,14 @@ struct Service {
             const bool committed = result.reason == "stop" || result.reason == "length";
             if (result.reason == "cancelled") error.reset();
             attempt([&] {
-                auto body = output->finish(result, n);
-                if (response) reply(*response, body);
+                auto body = output->finish(result, n, &records);
+                if (job->call.more() && writable) {
+                    auto candidate = job->call;
+                    ++candidate.index;
+                    ++candidate.input.sampling.seed;
+                    const auto now = Clock::now();
+                    next = queue.admit(std::move(candidate), {now, now, now});
+                } else if (response) reply(*response, body);
             });
             if (error) {
                 if (response) reject(*response, *error);
@@ -762,7 +786,7 @@ struct Service {
             }
             output.reset();
             if (job->peer) job->call.input.messages.clear();
-            if (sink && writable) {
+            if (sink && writable && !next) {
                 try { sink->done(); }
                 catch (...) { writable = false; }
             }
@@ -818,7 +842,7 @@ struct Service {
                 invalid("Project drafts are unavailable on this endpoint.");
             project = queue.open_project(principal(out), project_id(req));
         }
-        auto call = parse(api, req.body, options, std::move(project));
+        auto call = parse(api, req.body, options, std::move(project), &records, principal(out));
         call.input.principal = principal(out);
         if (count) {
             if (!call.images.empty())
@@ -970,6 +994,20 @@ void serve(const Options& options, Generate generate, std::stop_token stop) {
     });
     http.Get("/v1/stats", [&](const In&, Out& out) { reply(out, service.queue.stats(principal(out))); });
     http.Get("/v1/requests", [&](const In&, Out& out) { reply(out, service.queue.requests(principal(out))); });
+    constexpr auto stored = R"(/v1/responses/(resp_[A-Za-z0-9_-]+))";
+    http.Get(stored, [&](const In& req, Out& out) {
+        try {
+            auto entry = service.records.get(principal(out), req.matches[1].str());
+            out.set_content(entry->response, "application/json; charset=utf-8");
+        } catch (const Error& e) { reject(out, e); }
+    });
+    http.Delete(stored, [&](const In& req, Out& out) {
+        try {
+            auto id = req.matches[1].str();
+            service.records.erase(principal(out), id);
+            reply(out, {{"id", id}, {"object", "response.deleted"}, {"deleted", true}});
+        } catch (const Error& e) { reject(out, e); }
+    });
     http.Post(R"(/v1/(requests|responses)/([A-Za-z0-9_-]+)/cancel)", [&](const In& req, Out& out) {
         auto id = req.matches[2].str();
         if (service.queue.cancel(id, principal(out))) reply(out, {{"id", id}, {"status", "cancelling"}}, 202);

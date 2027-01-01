@@ -10,27 +10,62 @@ namespace ae {
 Sampler::Sampler(Sampling config, TokenFilter* filter) : config_(config), filter_(filter), random_(config.seed) {
     if (config.format != OutputFormat::text && !filter)
         throw std::invalid_argument("JSON sampling requires a token filter");
-    if (!std::isfinite(config.temperature) || config.temperature < 0)
+    config.validate();
+}
+
+void Sampling::validate() const {
+    if (!std::isfinite(temperature) || temperature < 0)
         throw std::invalid_argument("temperature must be finite and nonnegative");
-    if (!(config.top_p > 0 && config.top_p <= 1))
+    if (!(top_p > 0 && top_p <= 1))
         throw std::invalid_argument("top_p must be in (0, 1]");
+    if (!(min_p >= 0 && min_p <= 1))
+        throw std::invalid_argument("min_p must be in [0, 1]");
+    if (!(std::abs(presence_penalty) <= 2 && std::abs(frequency_penalty) <= 2))
+        throw std::invalid_argument("presence_penalty and frequency_penalty must be in [-2, 2]");
+    if (!(repetition_penalty > 0 && std::isfinite(repetition_penalty)))
+        throw std::invalid_argument("repetition_penalty must be finite and positive");
+    if (penalty_last_n < -1)
+        throw std::invalid_argument("penalty_last_n must be -1 or nonnegative");
+}
+
+float Sampler::adjust(float logit, unsigned id) const {
+    if (id >= counts_.size() || !counts_[id]) return logit;
+    const auto factor = config_.repetition_penalty;
+    const float scaled = logit > 0 ? logit / factor : logit * factor;
+    return scaled - config_.presence_penalty - config_.frequency_penalty * counts_[id];
+}
+
+// Only accepted target draws reach this point. Neither the prompt nor any
+// unverified speculative suffix contributes to the repetition history.
+int Sampler::commit(int id) {
+    if (filter_) filter_->commit(id);
+    if (!config_.penalizes()) return id;
+    const auto token = unsigned(id);
+    if (token >= counts_.size()) counts_.resize(token + 1);
+    ++counts_[token];
+    if (config_.penalty_last_n > 0) {
+        if (window_.size() < unsigned(config_.penalty_last_n)) window_.push_back(token);
+        else {
+            --counts_[window_[oldest_]];
+            window_[oldest_] = token;
+            if (++oldest_ == window_.size()) oldest_ = 0;
+        }
+    }
+    return id;
 }
 
 int Sampler::sample(std::span<const float> logits) {
     const bool greedy = config_.temperature == 0 || config_.top_k == 1;
     pool_.clear();
-    const std::size_t k = !greedy && filter_ ? config_.top_k : 0;
+    const std::size_t k = !greedy && (filter_ || config_.host_selection()) ? config_.top_k : 0;
     if (!greedy) pool_.reserve(k ? std::min(k, logits.size()) : logits.size());
-    auto higher = [](const Candidate& a, const Candidate& b) {
-        return a.logit != b.logit ? a.logit > b.logit : a.id < b.id;
-    };
     bool heap = false;
 
     float peak = -std::numeric_limits<float>::infinity();
     int best = -1;
     for (std::size_t i = 0; i < logits.size(); ++i) {
-        const float x = logits[i];
-        if (x == -std::numeric_limits<float>::infinity()) continue;
+        if (logits[i] == -std::numeric_limits<float>::infinity()) continue;
+        const float x = adjust(logits[i], unsigned(i));
         if (!std::isfinite(x)) throw std::domain_error("invalid logit");
         // IDs arrive in ascending order. A tie cannot displace a retained token.
         if (heap && x <= pool_.front().logit) continue;
@@ -55,10 +90,7 @@ int Sampler::sample(std::span<const float> logits) {
         if (!greedy) pool_.push_back({int(i), x, 0});
     }
     if (best < 0) throw std::domain_error("no unmasked tokens");
-    if (greedy) {
-        if (filter_) filter_->commit(best);
-        return best;
-    }
+    if (greedy) return commit(best);
 
     // The heap contains the exact filtered top-k in arbitrary order.
     const bool truncate = config_.top_k && config_.top_k < pool_.size();
@@ -66,13 +98,41 @@ int Sampler::sample(std::span<const float> logits) {
         std::nth_element(pool_.begin(), pool_.begin() + config_.top_k, pool_.end(), higher);
         pool_.resize(config_.top_k);
     }
-    if (heap || truncate || config_.top_p < 1)
-        std::sort(pool_.begin(), pool_.end(), higher);
-    return draw(peak);
+    return draw(peak, heap || truncate || config_.top_p < 1);
 }
 
 std::optional<int> Sampler::try_ranked(std::span<const RankedToken> prefix) {
     const auto k = config_.top_k;
+    if (config_.host_selection()) {
+        if (!config_.can_rank() || prefix.empty()) return {};
+        // All adjustments are nonpositive. The last unadjusted score
+        // bounds every omitted candidate, even after a draft rejection.
+        pool_.clear();
+        const auto tail = prefix.back().logit;
+        for (auto [x, id] : prefix) {
+            if (x == -std::numeric_limits<float>::infinity()) break;
+            if (!std::isfinite(x)) throw std::domain_error("invalid logit");
+            if (!filter_ || filter_->allows(id)) pool_.push_back({id, adjust(x, id), 0});
+        }
+        if (pool_.empty()) return {};
+        std::sort(pool_.begin(), pool_.end(), higher);
+        const auto peak = pool_.front().logit;
+        if (!config_.temperature || k == 1) {
+            if (peak <= tail) return {};
+            return commit(pool_.front().id);
+        }
+        const bool truncate = k && pool_.size() > k;
+        if (truncate) {
+            if (pool_[k-1].logit <= tail) return {};
+            pool_.resize(k);
+        } else {
+            // Without a proved truncation, ID-order draws must account for
+            // all legal tokens. A min-p cutoff can prove completeness at k=0.
+            if (std::isfinite(tail) && (k || !config_.min_p || tail >= min_logit(peak))) return {};
+            if (config_.top_p == 1) std::ranges::sort(pool_, {}, &Candidate::id);
+        }
+        return draw(peak);
+    }
     if (!config_.temperature || k < 2 || k > rank_limit) return {};
     pool_.clear();
     for (auto [x, id] : prefix) {
@@ -93,7 +153,17 @@ std::optional<int> Sampler::try_ranked(std::span<const RankedToken> prefix) {
     return {};
 }
 
-int Sampler::draw(float peak) {
+double Sampler::min_logit(float peak) const {
+    // p(token) >= min_p * p(best), evaluated in log space before top-p.
+    return peak + std::log(double(config_.min_p)) * config_.temperature;
+}
+
+int Sampler::draw(float peak, bool sort) {
+    if (config_.min_p) {
+        const auto floor = min_logit(peak);
+        std::erase_if(pool_, [floor](const Candidate& c) { return c.logit < floor; });
+    }
+    if (sort) std::sort(pool_.begin(), pool_.end(), higher);
     double sum = 0;
     for (auto& c : pool_) {
         sum += std::exp((double(c.logit) - peak) / config_.temperature);
@@ -105,8 +175,7 @@ int Sampler::draw(float peak) {
     // Fixed conversion to [0, 1) avoids library-specific RNG distributions.
     const double draw = uniform(random_) * sum;
     const auto id = std::ranges::upper_bound(pool_, draw, {}, &Candidate::cumulative)->id;
-    if (filter_) filter_->commit(id);
-    return id;
+    return commit(id);
 }
 
 } // namespace ae

@@ -69,7 +69,7 @@ public:
 
 inline bool duet_text(const Call& call) {
     const auto& input = call.input;
-    if (!call.images.empty() || input.max_tokens <= 1 || !input.tools.empty() ||
+    if (call.choices || !call.images.empty() || input.max_tokens <= 1 || !input.tools.empty() ||
         input.sampling.format != OutputFormat::text || input.messages.empty() ||
         input.messages.back().role != "user") return false;
     return std::all_of(input.messages.begin(), input.messages.end(), [](const auto& m) {

@@ -274,18 +274,6 @@ nx.register('runtime', (() => {
         render(nx.state);
         root.querySelector('#rt-prompt').focus();
     }
-    function apiInfo() {
-        const svc = nx.state.service, external = nx.state.capabilities.api_key === 'external';
-        nx.modal({title:'接入本机 API', sec:'CLIENT', body:html`<dl class="kv">
-                <dt>API 地址</dt><dd><code>http://127.0.0.1:${svc.port}/v1</code></dd>
-                <dt>模型 ID</dt><dd><code>${svc.model || '等待服务就绪'}</code></dd>
-                <dt>对话接口</dt><dd><code>POST /v1/chat/completions</code></dd></dl>
-            <p class="note">本页只发送文本，不上传图片或调用工具。其他客户端可按模型能力接入。</p>
-            ${svc.plan?.batch_verify ? html`<p class="note">本页一次发送一笔。多个 API 请求同时生成时，引擎可联合验证各路候选，实际批次见请求详情。</p>` : ''}
-            <p class="note">${external ? '请在客户端使用启动 Studio 前提供的凭据。' :
-                '本次使用临时凭据。需要外部接入时，在终端设置 AE_API_KEY，并用 Install.cmd -UseApiKey 重启 Studio。'}</p>`,
-            actions:[{label:'复制地址', run:() => nx.copy(`http://127.0.0.1:${svc.port}/v1`)}, {label:'完成', cls:'pri'}]});
-    }
     function stopService() {
         if (!nx.state || nx.busy() || noProcess(nx.state)) return;
         const svc = nx.state.service, key = serviceKey;
@@ -411,8 +399,8 @@ nx.register('runtime', (() => {
                 ${tier ? html`<span class="tag" style="vertical-align:3px" data-tone="${tier.includes('实验') || plan.variant === 'iq3_xxs' ? 'warn' : ''}">${[nxOpt.weightLabel(plan), tier].filter(Boolean).join(' · ')}</span>` : ''}
                 ${pilot ? html`<span class="tag" data-tone="warn" style="vertical-align:3px">${pilot}</span>` : ''}</h2>
                 <div class="row" style="margin-top:6px">${svc.port ? html`<div class="endpoint" style="margin:0"><code>http://127.0.0.1:${svc.port}/v1</code>
-                    <button data-copy="http://127.0.0.1:${svc.port}/v1" title="复制 API 地址" aria-label="复制 API 地址">${ic('copy')}</button></div>
-                    <button class="b sm ghost" id="rt-api">${s.capabilities.api_key === 'external' ? '客户端接入' : '临时凭据 · 接入说明'}</button>` : ''}
+                    <button data-copy="http://127.0.0.1:${svc.port}/v1" title="复制 API 地址" aria-label="复制 API 地址">${ic('copy')}</button></div>` : ''}
+                    <button class="b sm" id="rt-api" data-api-open aria-haspopup="dialog">API 接入 · DSH</button>
                     <span class="small muted">${info[st] || ''}</span>
                     ${s.optimization?.armed ? html`<a href="#tuning" class="small warn">${s.optimization.mode === 'reload' ?
                         '已预约 · 空闲 90 秒后重载实测' : '已预约 · 卸载后实测'} ${ic('arrow')}</a>` : ''}</div></div>
@@ -454,7 +442,8 @@ nx.register('runtime', (() => {
             <p class="muted">${s.service.status === 'error' ? s.diagnostics.find(d => d.level === 'error')?.message || '上次启动失败。' :
                 ready ? '部署方案已锁定，一键即可上线。' : '在部署页选定权重、显卡与上限，预览预算后即可上线。'}</p>
             <div class="row" style="margin-top:16px">${ready ? html`<button class="b pri" data-rt-start ${attr('disabled',nx.busy())}>${ic('play')} 启动服务</button>` : ''}
-                <a class="b ${ready ? '' : 'pri'}" href="#deploy">${ic('deploy')} 部署设置</a></div>
+                <a class="b ${ready ? '' : 'pri'}" href="#deploy">${ic('deploy')} 部署设置</a>
+                <button class="b" data-api-open aria-haspopup="dialog">API 接入 · 密钥</button></div>
             ${ready ? html`<div class="kpis">${[['模型', nxFacts.modelOf(s) || '—', ''], ['计划显存', fmt.gib(s.plan.vram_bytes), 'GiB'],
                 ['单路上下文', fmt.tokens(s.plan.context_per_lane ?? s.config.context), 'token'], ['并发', fmt.num(s.plan.parallel ?? s.config.parallel), '路']]
                 .map(([k, v, u]) => html`<div><span class="lab">${k}</span><b>${v}${u ? html`<small>${u}</small>` : ''}</b></div>`)}</div>` : ''}</div>
@@ -587,7 +576,7 @@ nx.register('runtime', (() => {
             if (b.id === 'rt-doc-remove') setMaterial(null);
             if (b.id === 'rt-send') send();
             if (b.dataset.recent) nxXray.detail(s.recent.find(r => r.id === b.dataset.recent));
-            if (b.id === 'rt-api') apiInfo();
+            if (b.hasAttribute('data-api-open')) nxApi.open();
             if (b.id === 'rt-plan-check') nx.act('plan', {config:s.config});
         });
     }
@@ -711,6 +700,7 @@ nx.register('runtime', (() => {
     }
 
     return {mount, render, observe, commands:s => !s ? [] : [
+        {label:'API 接入与密钥', hint:'API', keys:'dsh deepseek harness openai client key 客户端 思考等级', run:nxApi.open},
         {label:'发送请求', hint:'CHAT', keys:'chat send prompt', run:() => { location.hash = 'runtime'; setTimeout(() => root?.querySelector('#rt-prompt')?.focus(), 60); }, off:!online(s)},
         {label:'新话题', hint:'TOPIC', keys:'new topic clear', run:() => { clearTopic('新话题'); render(nx.state); }, off:nx.busy() || !hasTopic()},
         {label:'排空请求', hint:'DRAIN', keys:'drain', run:() => nx.act('drain'), off:s.service.status !== 'ok' || nx.busy()},

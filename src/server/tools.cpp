@@ -1,4 +1,7 @@
 #include "protocol.hpp"
+#include "execution/json_schema_compile.hpp"
+
+#include <algorithm>
 
 namespace ae::server::detail {
 namespace {
@@ -24,23 +27,26 @@ std::string selected_function(const Json& choice, bool chat) {
     throw Error{502, "invalid_tool_call", "The model returned an incomplete or invalid tool call."};
 }
 
-// Qwen4 emits strings literally and most typed arguments as JSON.
-// Without a type, never guess that a numeric-looking path, SKU or ID is an integer.
+// SDK-generated optional fields frequently use anyOf: [T, null]. Preserve
+// literal strings (including numeric IDs) whenever the type is ambiguous.
+bool accepts(const Json& schema, const char* name) {
+    if (auto type = schema.find("type"); type != schema.end())
+        return *type == name || (type->is_array() && std::find(type->begin(), type->end(), name) != type->end());
+    for (auto key : {"anyOf", "oneOf"})
+        if (auto options = schema.find(key); options != schema.end() && options->is_array())
+            return std::any_of(options->begin(), options->end(), [&](const Json& s) { return accepts(s, name); });
+    return name == "string";
+}
+
 Json argument(const Json& schema, std::string_view raw) {
-    if (!schema.contains("type")) return std::string(raw);
-    const auto& type = schema.at("type");
-    const auto accepts = [&](const char* name) {
-        return type == name || (type.is_array() && std::find(type.begin(), type.end(), name) != type.end());
-    };
-    if (accepts("string")) return std::string(raw);
     // XML parameter values may use Python boolean literals. Normalize only
     // explicitly typed booleans, never arbitrary text or embedded JSON.
-    if (accepts("boolean") && (raw == "True" || raw == "False")) return raw == "True";
+    if (accepts(schema, "boolean") && (raw == "True" || raw == "False")) return raw == "True";
     try {
         auto value = read_json(raw);
-        if ((accepts("integer") && value.is_number_integer()) || (accepts("number") && value.is_number()) ||
-            (accepts("boolean") && value.is_boolean()) || (accepts("array") && value.is_array()) ||
-            (accepts("object") && value.is_object()) || (accepts("null") && value.is_null()))
+        if ((value.is_number_integer() && accepts(schema, "integer")) || (value.is_number() && accepts(schema, "number")) ||
+            (value.is_boolean() && accepts(schema, "boolean")) || (value.is_array() && accepts(schema, "array")) ||
+            (value.is_object() && accepts(schema, "object")) || (value.is_null() && accepts(schema, "null")))
             return value;
     } catch (const Json::exception&) {
     } catch (const Error&) {}
@@ -73,11 +79,14 @@ void append_string(std::string& out, std::string_view text) {
 
 void configure_tools(Call& call, const Json& body) {
     const bool chat = call.api == Api::chat;
-    const auto choice = body.value("tool_choice", Json("auto"));
+    if (body.contains("tool_choice") && !body.at("tool_choice").is_null()) call.tool_choice = body.at("tool_choice");
+    const auto& choice = call.tool_choice;
     const auto selected = selected_function(choice, chat);
     call.require_tool = choice == "required" || !selected.empty();
-    call.parallel = body.value("parallel_tool_calls", true) && selected.empty();
-    if (!body.contains("tools")) {
+    if (body.contains("parallel_tool_calls") && !body.at("parallel_tool_calls").is_null())
+        call.parallel = body.at("parallel_tool_calls").get<bool>();
+    if (!selected.empty()) call.parallel = false;
+    if (!body.contains("tools") || body.at("tools").is_null()) {
         if (call.require_tool) invalid("tool_choice requires a nonempty tools array.");
         return;
     }
@@ -89,8 +98,11 @@ void configure_tools(Call& call, const Json& body) {
         if (chat) fields(tool, {"type", "function"});
         auto definition = chat ? tool.at("function") : tool;
         if (!chat) definition.erase("type");
+        // The Python SDK serializes unused FunctionTool fields as null on replay.
+        for (auto key : {"description", "parameters", "strict", "allowed_callers", "async", "async_",
+                         "defer_loading", "output_schema"})
+            if (definition.contains(key) && definition.at(key).is_null()) definition.erase(key);
         fields(definition, {"name", "description", "parameters", "strict"});
-        if (definition.value("strict", false)) invalid("Strict schema-constrained generation is unavailable.");
         const auto name = definition.at("name").get<std::string>();
         if (!valid_name(name) || !names.insert(name).second) invalid("Invalid or duplicate tool name.");
         auto schema = definition.value("parameters", Json::object());
@@ -102,11 +114,17 @@ void configure_tools(Call& call, const Json& body) {
             for (const auto& key : schema.at("required"))
                 if (!key.is_string() || !valid_name(key.get_ref<const std::string&>()))
                     invalid("Expected a parameter name in required.");
+        if (definition.value("strict", false)) {
+            if (!schema.contains("type")) schema["type"] = "object";
+            if (!schema.contains("properties")) schema["properties"] = Json::object();
+            call.strict_tools.emplace(name, std::make_shared<JsonSchema>(compile_json_schema(schema)));
+        }
         // Validate every definition, then give the prompt and decoder the same allowed set.
         if (choice == "none" || (!selected.empty() && name != selected)) continue;
         call.schemas[name] = std::move(schema);
         call.input.tools.push_back(encode({{"type", "function"}, {"function", definition}}));
     }
+    if (!chat) call.response_tools = tools;
     if (call.require_tool) {
         if (call.schemas.empty()) invalid("tool_choice must select a function declared in tools.");
         call.input.messages.push_back({"system", call.parallel
@@ -223,9 +241,20 @@ void ToolDecoder::push(std::string_view bytes, const Json& schemas) {
             property = nullptr;
             if (schema->contains("properties") && schema->at("properties").contains(key))
                 property = &schema->at("properties").at(key);
-            else if (schema->contains("additionalProperties") && schema->at("additionalProperties") == false)
-                malformed();
-            literal = !property || !property->contains("type") || property->at("type") == "string";
+            else if (auto extra = schema->find("additionalProperties"); extra != schema->end()) {
+                if (*extra == false) malformed();
+                if (extra->is_object()) property = &*extra;
+            }
+            if (property && property->contains("$ref") && schema->contains("$defs")) {
+                const auto& ref = property->at("$ref");
+                if (ref.is_string()) {
+                    const auto& path = ref.get_ref<const std::string&>();
+                    auto& defs = schema->at("$defs");
+                    if (path.starts_with("#/$defs/") && defs.contains(path.substr(8)))
+                        property = &defs.at(path.substr(8));
+                }
+            }
+            literal = !property || accepts(*property, "string");
             if (keys.size() > 1) arguments += ',';
             arguments += Json(key).dump() + ":";
             if (literal) arguments += '"';

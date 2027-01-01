@@ -32,6 +32,8 @@ public:
     }
 
 private:
+    friend class JsonSchemaConstraint;
+
     // A nested container always returns to Separator. Only its kind must
     // be stacked. First permits an empty container, unlike the post-comma state.
     enum class Want : std::uint8_t { Object, Array, First, Key, Colon, Value, Separator, Done };

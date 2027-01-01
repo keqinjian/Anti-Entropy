@@ -104,6 +104,39 @@ def responses(client, model):
     usage('responses.json', final)
 
 
+def structured(client, model):
+    from pydantic import BaseModel
+
+    class Reading(BaseModel):
+        temperature: float
+        sensor: str
+
+    class Report(BaseModel):
+        reading: Reading
+
+    api = client.responses
+    opts = dict(model=model, temperature=0, reasoning={'effort':'off'}, max_output_tokens=128)
+    with api.stream(input=ASK, store=True, tools=[dict(type='function', strict=True, **SENSOR)],
+                    tool_choice='required', **opts) as stream:
+        first = stream.get_final_response()
+    try:
+        call = next(t for t in api.retrieve(first.id).output if t.type == 'function_call')
+        sensor(call)
+        answer = api.parse(previous_response_id=first.id, store=False, text_format=Report,
+                           instructions='Return a report with reading.sensor and reading.temperature.',
+                           input=[dict(type='function_call_output', call_id=call.call_id, output=VALUE)], **opts)
+        check(answer.output_parsed == Report(reading=Reading(temperature=float(VALUE), sensor='bay3')),
+              'Stored tool result or nested schema mismatch')
+        usage('responses.stored.schema', answer)
+    finally:
+        api.delete(first.id)
+    try:
+        api.retrieve(first.id)
+    except openai.NotFoundError:
+        return
+    raise RuntimeError('Deleted response still accessible')
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--base-url', required=True, help='http://127.0.0.1:PORT/v1')
@@ -122,6 +155,7 @@ def main():
         check(any(m.id == args.model for m in client.models.list().data), 'Model not advertised by ae serve')
         chat(client, args.model)
         responses(client, args.model)
+        structured(client, args.model)
     print('SDK smoke passed')
 
 

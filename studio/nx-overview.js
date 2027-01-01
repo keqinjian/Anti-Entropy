@@ -80,6 +80,7 @@ nx.register('overview', (() => {
             const b = event.target.closest('[data-ov]');
             if (b?.dataset.ov === 'start') nxDeploy.start();
             if (b?.dataset.ov === 'download') nxDownload.open();
+            if (b?.dataset.ov === 'api') nxApi.open();
             if (event.target.closest('#ov-probe')) nx.act('refresh');
             const row = event.target.closest('tr[data-id]');
             if (row) nxXray.detail(nx.state?.recent.find(r => r.id === row.dataset.id));
@@ -120,7 +121,8 @@ nx.register('overview', (() => {
             title = st === 'ok' ? '服务运行中' : '正在排空请求';
             text = html`<span class="model"><b>${svc.model || model}</b> · ${svc.active} 运行 · ${svc.queued} 排队</span>`;
             actions = st === 'draining' ? html`<a class="b pri" href="#runtime">管理接单</a>` :
-                html`<a class="b pri" href="#runtime">${ic('send')} 发送请求</a><a class="b" href="#runtime">管理服务</a>`;
+                html`<a class="b pri" href="#runtime">${ic('send')} 发送请求</a><a class="b" href="#runtime">管理服务</a>
+                    <button class="b" data-ov="api" aria-haspopup="dialog">API 接入</button>`;
         } else if (st === 'loading' || st === 'unloading') {
             title = st === 'loading' ? '正在装载模型' : '正在释放资源';
             text = html`<span class="model">${model || fmt.base(svc.config?.weights)}</span>`;

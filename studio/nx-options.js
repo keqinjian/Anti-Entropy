@@ -485,7 +485,7 @@ const nxOpt = (() => {
                 <p class="note">首卡利用等待时间提前计算下一批，可能增加功耗。适合单流长答，支持贪心和概率采样。需要至少两个 CPU 核心、双卡全驻留和 RT 自动或双步，勾选后采用分阶段驻留。</p>` : ''}
             ${paired && caps.flash_duet_option ? html`<label class="check"><input type="checkbox" id="op-duet"> 允许双流交错 · 实验</label>
                 <p class="note">双卡 RT、FP32 历史预览通过后可选。流式回答时可接入第二笔文本请求，需额外主存，首路可能短暂停顿。</p>
-                ${caps.api_key === 'temporary' ? html`<p class="note">当前使用临时凭据。接入另一客户端需设置 <code>AE_API_KEY</code> 并用 <code>Install.cmd -UseApiKey</code> 重启 Studio。</p>` : ''}` : ''}
+                ${caps.api_key === 'temporary' ? html`<p class="note">可在「运行 → API 接入」创建本机密钥，供其他客户端使用。</p>` : ''}` : ''}
             <p class="note warn" id="op-flash-err" role="alert"></p></div>`,
             actions:[{label:'取消'}, {label:'重新核算', cls:'pri', run:() => quote(settings(c, read()))}]});
         const turn = $('op-turn'), duet = $('op-duet'), chain = $('op-chain'), ahead = $('op-ahead');
