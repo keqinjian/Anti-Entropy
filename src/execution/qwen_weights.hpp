@@ -136,6 +136,7 @@ class WeightIndex {
     bool indexed;
 public:
     WeightIndex(const Model&,bool indexed);
+    std::string_view variant;
     bool mixed=false;
     unsigned map_input(Layout&,const Request&,uint64_t cap,uint64_t ram,uint64_t pinned,uint64_t table) const;
     uint64_t size(Segment seg,const Request& req) const {

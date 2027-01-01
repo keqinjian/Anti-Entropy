@@ -376,6 +376,7 @@ void print_compat(const Model& m) {
          << ",\"payload_bytes\":" << total.bytes << ",\"file_bytes\":" << file_bytes
          << ",\"status\":" << compat_quote(compatibility_name(profile.compatibility))
          << ",\"profile\":" << compat_quote(profile_name(profile.profile))
+         << ",\"variant\":" << (profile.supported()?compat_quote(profile.variant):"null")
          << ",\"role_scope\":" << compat_quote(profile.qwen4_role_scope ? "qwen4_41_layer_names" : "unclassified")
          << ",\"legacy_geometry_valid\":" << boolean(profile.geometry_valid)
          << ",\"ple_type\":" << compat_quote(profile.ple_type)

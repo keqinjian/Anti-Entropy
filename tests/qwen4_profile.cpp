@@ -107,6 +107,7 @@ void legacy_pairings(const MetadataFile& file) {
         auto iq=model(file,"IQ4_NL",type);
         p=inspect_weight_profile(iq);
         check(p.supported() && p.profile==mixed_iq,"legacy IQ family rejected");
+        check(p.variant=="custom","generic IQ layout mislabeled as UD-IQ3_XXS");
         tensor(iq,"blk.0.ffn_gate_exps.weight").type="IQ3_XXS";
         tensor(iq,"blk.2.ffn_down_exps.weight").type="Q4_K";
         check(inspect_weight_profile(iq).supported(),"legacy mixed IQ projection contract changed");

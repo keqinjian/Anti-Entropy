@@ -208,6 +208,7 @@ struct Completion {
 
 using ::ae::StageInfo;
 struct Plan {
+    std::string_view variant="custom";
     bool mixed=false;
     int resident;
     bool graph;

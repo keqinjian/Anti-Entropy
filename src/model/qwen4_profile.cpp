@@ -196,6 +196,7 @@ Qwen4WeightProfile inspect_weight_profile(const Model& model) {
 
     using Projections=std::array<const Tensor*,projections.size()>;
     std::array<Projections,blocks> routed{};
+    const Tensor* embedding=nullptr;
     const Tensor* head=nullptr;
     const Tensor* ple=nullptr;
     for (const auto& fact:result.facts) {
@@ -204,7 +205,8 @@ Qwen4WeightProfile inspect_weight_profile(const Model& model) {
             geometry_issue(invalid,"invalid_layer_name",tensor.name,"invalid Qwen4 tensor layer index");
             continue;
         }
-        if (fact.role==WeightRole::head) head=&tensor;
+        if (fact.role==WeightRole::embedding) embedding=&tensor;
+        else if (fact.role==WeightRole::head) head=&tensor;
         else if (fact.role==WeightRole::ple) ple=&tensor;
         else if (fact.role==WeightRole::routed) {
             const auto name=std::string_view(tensor.name);
@@ -229,7 +231,10 @@ Qwen4WeightProfile inspect_weight_profile(const Model& model) {
     else if (!PleTable::source_stride(*ple))
         issue(unsupported,"unsupported_ple_encoding",ple_name,"expected Q8_0 or IQ4_NL PLE rows: "+ple->type);
 
-    bool all_q6=true,all_iq=true,complete=true;
+    // UD-IQ3_XXS changes its gate/up and down encoding in groups of eight.
+    // A different mix may run on the same kernels without sharing this name.
+    constexpr std::array<std::string_view,5> down={"IQ3_S","IQ4_XS","Q4_K","IQ4_XS","IQ3_S"};
+    bool all_q6=true,all_iq=true,complete=true,iq3_schedule=true;
     for (int layer=0;layer<blocks;++layer) for (size_t i=0;i<projections.size();++i) {
         const auto* tensor=routed[layer][i];
         if (!tensor) {
@@ -242,6 +247,7 @@ Qwen4WeightProfile inspect_weight_profile(const Model& model) {
         const bool q6=tensor->type=="Q6_K",iq=iq_expert(tensor->type);
         all_q6&=q6;
         all_iq&=iq;
+        iq3_schedule&=tensor->type==(i==2 ? down[layer/8] : layer<8 ? "IQ3_XXS" : "IQ3_S");
         if (!q6 && !iq)
             issue(unsupported,"unsupported_expert_encoding",tensor->name,"unsupported Qwen4 routed expert encoding: "+tensor->type);
     }
@@ -257,6 +263,12 @@ Qwen4WeightProfile inspect_weight_profile(const Model& model) {
                 (result.profile==WeightProfile::mixed_iq && ple->type!="IQ4_NL")))
         issue(unsupported,"unsupported_profile_combination",ple_name,
               "expert execution layout and PLE encoding are not an admitted legacy combination");
+    if (result.supported() && embedding) {
+        if (all_q6 && embedding->type=="Q8_0" && head->type=="Q8_0")
+            result.variant="q6_k_xl";
+        if (iq3_schedule && embedding->type=="Q5_K" && head->type=="Q6_K")
+            result.variant="iq3_xxs";
+    }
     return result;
 }
 

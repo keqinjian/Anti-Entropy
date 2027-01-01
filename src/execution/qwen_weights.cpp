@@ -517,6 +517,7 @@ WeightIndex::WeightIndex(const Model& m,bool use_index):indexed(use_index) {
         throw std::runtime_error(rejected->tensor.empty() ? rejected->detail : rejected->detail+": "+rejected->tensor);
     }
     mixed=profile.profile==WeightProfile::mixed_iq;
+    variant=profile.variant;
     Layout all;
     all.input=true;
     all.indexed=indexed;
