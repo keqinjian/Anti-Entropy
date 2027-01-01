@@ -115,6 +115,35 @@ class DoctorTest(unittest.TestCase):
         self.assertIn("锁页", advice["message"])
         self.assertIn("IQ3_XXS", doctor.inventory(json.dumps(host), variant="iq3_xxs")["message"])
 
+    def test_blackwell_inventory_reports_configured_targets_not_execution(self):
+        host = dict(physical_cores=8, ram_bytes=128 << 30, available_bytes=100 << 30,
+                    devices=[dict(gpu=i, sm=sm, vram_bytes=32 << 30)
+                             for i, sm in enumerate((89, 100, 103, 120, 121))])
+        for targets, expected in (
+            ("70,75,80,86,89,100,103-real,120,121", ["configured"] * 4),
+            ("70,75,80,86,89,100,120-virtual,121a-real", ["configured", "not_listed", "not_listed", "not_listed"]),
+            ("89", ["not_listed"] * 4),
+            ("native", ["unknown"] * 4),
+            (None, ["unknown"] * 4),
+            (PRIVATE, ["unknown"] * 4),
+        ):
+            with self.subTest(targets=targets):
+                report = doctor.inventory(json.dumps(dict(host, cuda_targets=targets)))
+                self.assertEqual(report["status"], "warning")
+                self.assertIn("Blackwell", report["message"])
+                self.assertNotIn("native_target", report["devices"][0])
+                self.assertEqual([card["native_target"] for card in report["devices"][1:]], expected)
+                self.assertNotIn(PRIVATE, json.dumps(report))
+                self.assertNotIn("GPU 实测通过", report["message"])
+
+        flash = doctor.inventory(json.dumps(dict(host, cuda_targets="120")), model_id="qwen3.8-flash-next-q8g")
+        self.assertIn("Flash Next", flash["message"])
+        self.assertIn("Blackwell", flash["message"])
+        self.assertEqual(flash["devices"][3]["native_target"], "configured")
+        host["devices"] = host["devices"][:1]
+        legacy = doctor.inventory(json.dumps(dict(host, cuda_targets="70,75,80,86,89")))
+        self.assertNotIn("blackwell_build", legacy)
+
     def test_missing_gpu_and_invalid_inventory_are_blocked_without_driver_output(self):
         host = dict(physical_cores=4, ram_bytes=32 << 30, available_bytes=16 << 30, cuda=PRIVATE, devices=[])
         for raw in (json.dumps(host).encode(), PRIVATE.encode()):

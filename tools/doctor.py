@@ -251,6 +251,47 @@ def windows_memory():
     return {}
 
 
+def blackwell_build(host, cards):
+    """Configured architecture coverage, not proof of CUDA execution.
+
+    Only expose numeric targets (or documented CMake selectors), never raw
+    strings from another executable. Old binaries lack this optional field.
+    """
+    targets = host.get("cuda_targets")
+    if not isinstance(targets, str) or len(targets) > 256 or not re.fullmatch(
+            r"(?:[0-9]{2,3}(?:a|f)?(?:-real|-virtual)?)(?:,[0-9]{2,3}(?:a|f)?(?:-real|-virtual)?)*|native|all|all-major|OFF",
+            targets):
+        targets = None
+    blackwell = [card for card in cards if card["sm"] in (100, 103, 120, 121)]
+    if not blackwell:
+        return None
+    exact = set(targets.split(",")) if targets else set()
+    known = targets is not None and targets not in ("native", "all", "all-major", "OFF")
+    for card in blackwell:
+        sm = str(card["sm"])
+        # PTX-only targets and architecture-specific a/f code do not prove
+        # that this generic architecture's native cubin was built.
+        card["native_target"] = ("configured" if sm in exact or sm + "-real" in exact else
+                                 "not_listed" if known else "unknown")
+    if any(card["native_target"] == "not_listed" for card in blackwell):
+        message = ("Blackwell 原生编译目标未全部显式列出，可能依赖兼容代码或 PTX 即时编译。"
+                   "推荐 CUDA 12.8+（SM100/120）或 12.9+（SM103/121），重新构建并核对 cubin。")
+    elif any(card["native_target"] == "unknown" for card in blackwell):
+        message = ("检测到 Blackwell，但无法从当前引擎确认原生编译目标。"
+                   "请核对构建配置及 cuobjdump 的 cubin 列表。")
+    else:
+        message = "Blackwell 对应原生构建目标已配置；这不代表实卡运行或性能验收通过。"
+    return dict(status="warning", message=message, targets=targets)
+
+
+def device_advice(host, cards, details, advice):
+    if blackwell := blackwell_build(host, cards):
+        details["blackwell_build"] = blackwell
+        advice = dict(status="warning" if advice["status"] == "ok" else advice["status"],
+                      message=advice["message"] + " " + blackwell["message"])
+    return check("devices", advice["status"], advice["message"], **details)
+
+
 def inventory(raw, *, variant="q6_k_xl", model_id="qwen4-35b-a3b"):
     host = json.loads(raw)
     cards = []
@@ -273,7 +314,7 @@ def inventory(raw, *, variant="q6_k_xl", model_id="qwen4-35b-a3b"):
         except ImportError:
             return check("devices", "warning", "未找到 Flash Next 推荐模块，请完整解压工具目录。", **details)
         advice = flash_readiness(host, host["devices"])
-        return check("devices", advice["status"], advice["message"], **details)
+        return device_advice(host, cards, details, advice)
     if not cards:
         if host.get("cuda") == "cpu_build":
             return check("devices", "blocked", "当前为 CPU 构建。请使用启用 CUDA 的 Windows 预览包。", **details)
@@ -286,7 +327,7 @@ def inventory(raw, *, variant="q6_k_xl", model_id="qwen4-35b-a3b"):
     except ImportError:
         return check("devices", "warning", "未找到本机推荐模块，请完整解压工具目录。", **details)
     advice = qwen4_readiness(host, host["devices"], variant=variant)
-    return check("devices", advice["status"], advice["message"], **details)
+    return device_advice(host, cards, details, advice)
 
 
 def engine_checks(engine, *, variant="q6_k_xl", model_id="qwen4-35b-a3b", explicit_ae=False):

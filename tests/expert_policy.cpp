@@ -9,6 +9,10 @@ constexpr bool mixed_panel_policy() {
     constexpr ExpertPolicy ampere{86,true};
     constexpr ExpertPolicy turing{75,false,false,0,0,true};
     constexpr ExpertPolicy fallback{75,false};
+    // Generic SM80+ arithmetic eligibility is also used by Blackwell.
+    // The actual compiled instruction capability is a separate runtime gate.
+    constexpr ExpertPolicy bw100{100,true},bw103{103,true},bw120{120,true},bw121{121,true};
+    constexpr ExpertPolicy bw_fallback{120,false};
     for (auto gate:formats) for (auto up:formats) for (auto down:formats) {
         // Do not infer Down eligibility from Gate; IQ3_XXS is supported
         // by the Gate/Up kernels but not by the mixed Down digit kernels.
@@ -16,7 +20,7 @@ constexpr bool mixed_panel_policy() {
             (gate==Encoding::IQ3_S || gate==Encoding::IQ3_XXS || gate==Encoding::IQ3_P) &&
             down!=Encoding::IQ3_XXS;
         if (mixed_iq_panel(gate,up,down)!=eligible) return false;
-        for (auto device:{ampere,turing,fallback}) for (int n:{1,255,256,511,512,1024,2048,4096,4097}) {
+        for (auto device:{ampere,turing,fallback,bw100,bw103,bw120,bw121,bw_fallback}) for (int n:{1,255,256,511,512,1024,2048,4096,4097}) {
             for (auto requested:{RoutedMath::fp32,RoutedMath::i8x2,RoutedMath::i8x3}) {
                 const auto selected=device.select(requested,gate,n);
                 const auto effective=effective_expert_math(selected,true,gate,up,down);
@@ -26,6 +30,12 @@ constexpr bool mixed_panel_policy() {
             }
         }
     }
+    for (auto device:{bw100,bw103,bw120,bw121}) {
+        if (device.select(RoutedMath::i8x2,Encoding::IQ3_S,512)!=RoutedMath::i8x3 ||
+            device.select(RoutedMath::i8x3,Encoding::Q6_K,2048)!=RoutedMath::i8x3 ||
+            device.select(RoutedMath::fp32,Encoding::Q6_K,2048)!=RoutedMath::fp32) return false;
+    }
+    if (bw_fallback.select(RoutedMath::i8x2,Encoding::IQ3_S,2048)!=RoutedMath::fp32) return false;
     // Positive controls: the incompatible triples really were eligible
     // for digit arithmetic on Gate alone before the whole-bank check.
     const auto selected=turing.select(RoutedMath::i8x2,Encoding::IQ3_S,2048);
