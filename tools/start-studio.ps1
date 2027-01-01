@@ -53,33 +53,130 @@ function Set-StudioEnvironment($name, $value) {
     Set-Item -LiteralPath "Env:$name" -Value $value
 }
 
-function Find-StudioTool($name) {
+function Find-StudioTools($name) {
     Get-Command $name -CommandType Application -All -ErrorAction SilentlyContinue |
         Where-Object { $_.Source -notmatch '\\Microsoft\\WindowsApps\\' } |
-        Select-Object -First 1 -ExpandProperty Source
+        Select-Object -ExpandProperty Source
+}
+
+function Find-StudioTool($name) {
+    Find-StudioTools $name | Select-Object -First 1
+}
+
+function Get-CudaToolkitVersion([string] $compiler) {
+    $prev = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $output = @(& $compiler --version)
+        if ($LASTEXITCODE -ne 0) { return $null }
+        $text = $output -join "`n"
+        if ($text -match '\brelease\s+(\d+\.\d+)') { return [version]$Matches[1] }
+    } catch { return $null }
+    finally { $ErrorActionPreference = $prev }
+    return $null
+}
+
+function Test-StudioNvccVolta([string] $compiler) {
+    $prev = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $codes = @(& $compiler --list-gpu-code)
+        return $LASTEXITCODE -eq 0 -and ($codes -contains 'sm_70')
+    } catch { return $false }
+    finally { $ErrorActionPreference = $prev }
+}
+
+function Test-StudioPython([string] $file, [string[]] $extra = @()) {
+    if (-not $file -or -not [IO.File]::Exists($file)) { return $false }
+    try { & $file @extra -B -I -S -c 'import sys; sys.exit(sys.version_info < (3, 10))' *> $null }
+    catch { return $false }
+    return $LASTEXITCODE -eq 0
+}
+
+function Find-StudioPython([string] $explicit) {
+    if ($explicit) {
+        $resolved = $paths.GetUnresolvedProviderPathFromPSPath($explicit)
+        if (-not (Test-StudioPython $resolved)) {
+            throw "需要 Python 3.10+。请检查 $explicit 或用 -Python 指定其他版本。"
+        }
+        return @{ Exe = $resolved; Args = @() }
+    }
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $candidates = @(
+        Find-StudioTools python.exe
+        foreach ($key in Get-ChildItem 'HKCU:\Software\Python\PythonCore','HKLM:\Software\Python\PythonCore' -ErrorAction SilentlyContinue) {
+            [Microsoft.Win32.Registry]::GetValue("$($key.Name)\InstallPath", 'ExecutablePath', $null)
+        }
+    )
+    foreach ($file in $candidates) {
+        if (-not $file -or -not [IO.File]::Exists($file)) { continue }
+        $full = [IO.Path]::GetFullPath($file)
+        if (-not $seen.Add($full)) { continue }
+        if (Test-StudioPython $full) { return @{ Exe = $full; Args = @() } }
+    }
+    $pyLauncher = Find-StudioTool py.exe
+    if ($pyLauncher -and (Test-StudioPython $pyLauncher @('-3'))) {
+        return @{ Exe = $pyLauncher; Args = @('-3') }
+    }
+    throw '需要 Python 3.10+。请用 -Python 指定 python.exe 路径。'
+}
+
+function Test-StudioNeedsVolta($compiler, $targets) {
+    if ($targets -match '(^|;)70(-real|-virtual)?(;|$)') { return $true }
+    if ($targets -ne 'native') { return $false }
+    if ($compiler -and (Test-StudioNvccVolta $compiler)) { return $false }
+    $smi = Find-StudioTool nvidia-smi.exe
+    if (-not $smi) { return $false }
+    $prev = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $caps = @(& $smi --query-gpu=compute_cap '--format=csv,noheader')
+        return $LASTEXITCODE -eq 0 -and ($caps -contains '7.0')
+    } catch { return $false }
+    finally { $ErrorActionPreference = $prev }
 }
 
 function Resolve-StudioNvcc($compiler, $targets) {
-    # CUDA 13 still runs older binaries but cannot emit Volta device code.
-    # Only inspect the host for a native build when this compiler lacks SM70.
-    if ($targets -ne 'native' -and $targets -notmatch '(^|;)70(-real|-virtual)?(;|$)') { return $compiler }
-    if (@(& $compiler --list-gpu-code) -contains 'sm_70') { return $compiler }
-    if ($targets -eq 'native') {
-        $smi = Find-StudioTool nvidia-smi.exe
-        if (-not $smi -or @(& $smi --query-gpu=compute_cap '--format=csv,noheader') -notcontains '7.0') {
-            return $compiler
-        }
+    $version = Get-CudaToolkitVersion $compiler
+    $tooOld = -not $version -or $version -lt [version]'12.0'
+    # Never silently override an explicit CUDACXX choice.
+    if ($env:CUDACXX -and $tooOld) {
+        if (-not $version) { throw "无法识别 CUDACXX 指向的 CUDA 编译器版本。$compiler" }
+        throw "CUDACXX 指向的 CUDA $($version.ToString(2)) 版本过旧。构建需要 CUDA 12.0 或更新版本（已验证 12.8）。"
     }
-    if (-not $env:CUDACXX) {
-        foreach ($toolkit in @($env:CUDA_PATH_V12_8, $env:CUDA_PATH_V12_9)) {
-            if (-not $toolkit) { continue }
-            $other = "$toolkit\bin\nvcc.exe"
-            if ([IO.File]::Exists($other) -and @(& $other --list-gpu-code) -contains 'sm_70') {
-                Write-Host "为 Volta 选择支持 sm_70 的编译器  $other"
-                return $other
-            }
-        }
+    $voltaProbe = if ($tooOld) { $null } else { $compiler }
+    $needsVolta = Test-StudioNeedsVolta $voltaProbe $targets
+    $missingVolta = $needsVolta -and ($tooOld -or -not (Test-StudioNvccVolta $compiler))
+    if (-not $tooOld -and -not $missingVolta) { return $compiler }
+    if ($env:CUDACXX) {
+        throw "当前 nvcc 无法编译 Volta。请用 CUDACXX 指定 CUDA 12.8 或 12.9 的 nvcc.exe，或使用 Windows 预编译包。"
     }
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    if ([IO.File]::Exists($compiler)) { [void]$seen.Add([IO.Path]::GetFullPath($compiler)) }
+    else { [void]$seen.Add($compiler) }
+    $fallbacks = @(
+        Find-StudioTools nvcc.exe
+        foreach ($toolkit in @($env:CUDA_PATH_V12_9, $env:CUDA_PATH_V12_8)) {
+            if ($toolkit) { "$toolkit\bin\nvcc.exe" }
+        }
+    )
+    foreach ($other in $fallbacks) {
+        if (-not $other -or -not [IO.File]::Exists($other)) { continue }
+        $full = [IO.Path]::GetFullPath($other)
+        if (-not $seen.Add($full)) { continue }
+        $otherVersion = Get-CudaToolkitVersion $full
+        if (-not $otherVersion -or $otherVersion -lt [version]'12.0') { continue }
+        if ($needsVolta -and -not (Test-StudioNvccVolta $full)) { continue }
+        if ($tooOld) {
+            $reason = if ($version) { "CUDA $($version.ToString(2))" } else { '不可用 nvcc' }
+            Write-Host "跳过 $reason，改用 CUDA $($otherVersion.ToString(2))  $full"
+        } else {
+            Write-Host "为 Volta 选择支持 sm_70 的编译器  $full"
+        }
+        return $full
+    }
+    if (-not $version) { throw "无法识别当前 nvcc 版本。请设置 CUDA_PATH 或 CUDACXX 指向 CUDA 12.0+（已验证 12.8）。$compiler" }
+    if ($tooOld) { throw "当前 nvcc 为 CUDA $($version.ToString(2))，构建需要 CUDA 12.0 或更新版本（已验证 12.8）。请用 CUDACXX 指定 CUDA 12.8+ 的 nvcc.exe，或设置 CUDA_PATH。" }
     throw "当前 nvcc 无法编译 Volta。请用 CUDACXX 指定 CUDA 12.8 或 12.9 的 nvcc.exe，或使用 Windows 预编译包。"
 }
 
@@ -246,15 +343,10 @@ try {
 
     $pyArgs = @()
     if (-not $BuildOnly) {
-        if (-not $Python) { $Python = Find-StudioTool python.exe }
-        if (-not $Python) {
-            $Python = Find-StudioTool py.exe
-            $pyArgs += '-3'
-        }
-        if (-not $Python) { throw '需要 Python 3.10+。请用 -Python 指定 python.exe 路径。' }
         Set-StudioEnvironment PYTHON_MANAGER_AUTOMATIC_INSTALL 'false'
-        & $Python @pyArgs -B -c 'import sys; sys.exit(sys.version_info < (3, 10))'
-        if ($LASTEXITCODE) { throw "需要 Python 3.10+。请检查 $Python 或用 -Python 指定其他版本。" }
+        $resolvedPython = Find-StudioPython $Python
+        $Python = $resolvedPython.Exe
+        $pyArgs = $resolvedPython.Args
     }
 
     if (-not $Exe) {

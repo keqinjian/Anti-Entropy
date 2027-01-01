@@ -117,6 +117,114 @@ class HostTests(unittest.TestCase):
             record.write_text("../归档", encoding="utf-8")
             probe("BLOCKED")
 
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell is required")
+    def test_windows_powershell_cuda_and_python_helpers(self):
+        repo = Path(__file__).resolve().parents[1]
+        powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        script = r"""
+$ErrorActionPreference = 'Stop'
+$base = [IO.Path]::GetFullPath($env:AE_TEST_BASE)
+$paths = $ExecutionContext.SessionState.Path
+function Get-FunctionSources([string] $file, [string[]] $names) {
+    $tokens = $null; $errors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($file, [ref]$tokens, [ref]$errors)
+    if ($errors) { throw ($errors -join "`n") }
+    foreach ($name in $names) {
+        $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
+        if (-not $fn) { throw "Missing function $name in $file" }
+        $fn.Extent.Text
+    }
+}
+function Assert-Eq($actual, $expected, $label) {
+    if ($actual -ne $expected) { throw "$label : expected <$expected>, got <$actual>" }
+}
+function Assert-Throws([scriptblock] $action, [string] $pattern, $label) {
+    try { & $action } catch {
+        if ($_.Exception.Message -match $pattern) { return }
+        throw "$label : unexpected error <$($_.Exception.Message)>"
+    }
+    throw "$label : expected error matching <$pattern>"
+}
+
+# 1. Verify Get-CudaToolkitVersion parses real stub output safely.
+foreach ($code in Get-FunctionSources (Join-Path $env:AE_TEST_REPO 'tools\install.ps1') @('Find-Applications','Get-CudaToolkitVersion','Find-CudaCompiler')) {
+    . ([scriptblock]::Create($code))
+}
+$stub11 = Join-Path $base 'stub11.cmd'
+$stub12 = Join-Path $base 'stub12.cmd'
+$stubBad = Join-Path $base 'stubBad.cmd'
+[IO.File]::WriteAllText($stub11, "@echo off`r`necho Cuda compilation tools, release 11.6, V11.6.55`r`n")
+[IO.File]::WriteAllText($stub12, "@echo off`r`necho Cuda compilation tools, release 12.8, V12.8.61`r`n")
+[IO.File]::WriteAllText($stubBad, "@echo off`r`nexit /b 1`r`n")
+Assert-Eq ((Get-CudaToolkitVersion $stub11).ToString(2)) '11.6' 'parse-11.6'
+Assert-Eq ((Get-CudaToolkitVersion $stub12).ToString(2)) '12.8' 'parse-12.8'
+Assert-Eq (Get-CudaToolkitVersion $stubBad) $null 'parse-fail'
+
+# 2. Verify Find-CudaCompiler rejects 11.6, upgrades to V12_8, and never overrides CUDACXX.
+$nvcc11 = Join-Path $base 'v11.6\bin\nvcc.exe'
+$nvcc12 = Join-Path $base 'v12.8\bin\nvcc.exe'
+$nvcc13 = Join-Path $base 'v13.0\bin\nvcc.exe'
+foreach ($p in @($nvcc11, $nvcc12, $nvcc13)) {
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $p))
+    [IO.File]::WriteAllBytes($p, [byte[]]@())
+}
+$versions = @{ $nvcc11 = [version]'11.6'; $nvcc12 = [version]'12.8'; $nvcc13 = [version]'13.0' }
+function Get-CudaToolkitVersion([string] $Nvcc) { return $versions[$Nvcc] }
+function Find-Applications($name) { return @() }
+$env:CUDACXX = $null
+$env:CUDA_PATH = (Join-Path $base 'v11.6') + '\'
+$env:CUDA_PATH_V12_8 = $null
+$env:CUDA_PATH_V12_9 = $null
+Assert-Eq (Find-CudaCompiler) $null 'install-reject-11.6'
+Assert-Eq $script:legacyCuda '11.6' 'install-record-legacy'
+$env:CUDA_PATH_V12_8 = Join-Path $base 'v12.8'
+Assert-Eq (Find-CudaCompiler) $nvcc12 'install-upgrade-12.8'
+$env:CUDACXX = $nvcc11
+Assert-Throws { Find-CudaCompiler } '11\.6' 'install-explicit-cudacxx-11.6'
+
+# 3. Verify start-studio Resolve-StudioNvcc and Find-StudioPython.
+foreach ($code in Get-FunctionSources (Join-Path $env:AE_TEST_REPO 'tools\start-studio.ps1') @('Find-StudioTools','Find-StudioTool','Test-StudioPython','Find-StudioPython','Resolve-StudioNvcc')) {
+    . ([scriptblock]::Create($code))
+}
+function Test-StudioNvccVolta([string] $compiler) { return $compiler -ne $nvcc13 }
+function Test-StudioNeedsVolta($compiler, $targets) { return ($targets -match '(^|;)70(-real|-virtual)?(;|$)') -or ($env:AE_FAKE_VOLTA -eq '1') }
+$env:CUDACXX = $null
+$env:AE_FAKE_VOLTA = '0'
+$env:CUDA_PATH_V12_8 = $null
+$env:CUDA_PATH_V12_9 = $null
+Assert-Throws { Resolve-StudioNvcc $nvcc11 'native' } '11\.6' 'studio-reject-11.6'
+$env:CUDA_PATH_V12_8 = Join-Path $base 'v12.8'
+Assert-Eq (Resolve-StudioNvcc $nvcc11 'native') $nvcc12 'studio-upgrade-12.8'
+$env:AE_FAKE_VOLTA = '1'
+Assert-Eq (Resolve-StudioNvcc $nvcc13 'native') $nvcc12 'studio-volta-13-to-12.8'
+$env:CUDACXX = $nvcc11
+Assert-Throws { Resolve-StudioNvcc $nvcc11 'native' } '11\.6' 'studio-explicit-cudacxx-11.6'
+$env:CUDACXX = $null
+$pyOld = Join-Path $base 'old-python.exe'
+$pyNew = Join-Path $base 'new-python.exe'
+$pyLauncher = Join-Path $base 'py.exe'
+foreach ($p in @($pyOld, $pyNew, $pyLauncher)) { [IO.File]::WriteAllBytes($p, [byte[]]@()) }
+function Find-StudioTools($name) { if ($name -eq 'python.exe') { return @($pyOld, $pyNew) }; return @() }
+function Test-StudioPython([string] $file, [string[]] $extra = @()) { return $file -eq $pyNew }
+Assert-Eq (Find-StudioPython '').Exe $pyNew 'studio-skip-old-python'
+function Find-StudioTools($name) { if ($name -eq 'py.exe') { return @($pyLauncher) }; return @() }
+function Test-StudioPython([string] $file, [string[]] $extra = @()) { return ($file -eq $pyLauncher) -and ($extra -join ' ') -eq '-3' }
+$fallback = Find-StudioPython ''
+Assert-Eq $fallback.Exe $pyLauncher 'studio-py-launcher-fallback'
+Assert-Eq ($fallback.Args -join ' ') '-3' 'studio-py-launcher-args'
+function Test-StudioPython([string] $file, [string[]] $extra = @()) { return $false }
+Assert-Throws { Find-StudioPython $pyOld } '3\.10' 'studio-explicit-old-python'
+Write-Output 'OK'
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            env = dict(os.environ, AE_TEST_REPO=str(repo), AE_TEST_BASE=folder)
+            completed = subprocess.run([str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive",
+                                        "-ExecutionPolicy", "Bypass", "-Command", script],
+                                       env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                       timeout=20)
+            self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+            self.assertEqual(completed.stdout.strip().splitlines()[-1], "OK")
+
     def test_inherited_mask(self):
         with (patch.object(local_service, "os", SimpleNamespace(name="nt")),
               patch.object(local_service, "_checkout_roots", return_value=[]),

@@ -132,6 +132,79 @@ class DoctorTest(unittest.TestCase):
         (self.engine.parent / "cublas64_12.dll").touch()
         self.assertEqual(doctor.libraries(self.engine, env)["cublas12"], "present")
 
+    def test_legacy_cublas11_is_reported_only_without_supported_runtime(self):
+        env = {"PATH": str(self.root)}
+        (self.root / "cublas64_11.dll").touch()
+        (self.root / "cublasLt64_11.dll").touch()
+        row = doctor.libraries(self.engine, env)
+        self.assertEqual(row["status"], "warning")
+        self.assertEqual(row["cublas11"], "present")
+        self.assertIn("cuBLAS 11", row["message"])
+        (self.engine.parent / "cublas64_12.dll").touch()
+        (self.engine.parent / "cublasLt64_12.dll").touch()
+        row = doctor.libraries(self.engine, env)
+        self.assertEqual(row["status"], "ok")
+        self.assertNotIn("cublas11", row)
+
+    def test_source_checkout_reports_build_tools_without_subprocesses_or_paths(self):
+        self.engine.unlink()
+        (self.root / "CMakeLists.txt").touch()
+        (self.root / "src").mkdir()
+        cuda_dir = self.root / "v11.6"
+        (cuda_dir / "bin").mkdir(parents=True)
+        (cuda_dir / "version.json").write_text(json.dumps({"cuda": {"version": "11.6.0"}}), encoding="utf-8")
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        env_base = {"PATH": "", "CUDA_PATH": str(cuda_dir), "ProgramFiles(x86)": str(self.root / "empty-pf")}
+        with patch.dict(os.environ, env_base, clear=True):
+            report = doctor.diagnose()
+        self.assertEqual(report["status"], "blocked")
+        self.assertNotIn(PRIVATE, json.dumps(report))
+        rows = {row["name"]: row for row in report["checks"]}
+        self.assertIn("源码目录", rows["engine"]["message"])
+        self.assertEqual(rows["build_tools"]["status"], "warning")
+        self.assertEqual(rows["build_tools"]["cuda_toolkit"], "11.6.0")
+        self.assertEqual(rows["build_tools"]["cmake"], "missing")
+        self.assertEqual(rows["build_tools"]["ninja"], "missing")
+
+        # Corrupt/oversized version.json falls back cleanly to directory version without leaking paths.
+        (cuda_dir / "version.json").write_text("{" + " " * 70000, encoding="utf-8")
+        with patch.dict(os.environ, env_base, clear=True):
+            self.assertEqual(doctor.build_tools(env_base)["cuda_toolkit"], "11.6")
+
+        # Explicit missing CUDACXX must not silently fall back to CUDA_PATH.
+        bad_env = dict(env_base, CUDACXX=str(self.root / "missing/nvcc.exe"))
+        self.assertEqual(doctor.build_tools(bad_env)["cuda_toolkit"], "missing")
+
+        # Linux-style cuda-11.6 directory fallback and bare nvcc on PATH work cleanly.
+        linux_cuda = self.root / "cuda-11.6"
+        (linux_cuda / "bin").mkdir(parents=True)
+        nvcc_name = "nvcc.exe" if os.name == "nt" else "nvcc"
+        nvcc_file = linux_cuda / "bin" / nvcc_name
+        nvcc_file.write_text("", encoding="utf-8")
+        nvcc_file.chmod(0o755)
+        self.assertEqual(doctor.build_tools({"PATH": str(linux_cuda / "bin")})["cuda_toolkit"], "11.6")
+        self.assertEqual(doctor.build_tools({"PATH": str(linux_cuda / "bin"), "CUDACXX": nvcc_name})["cuda_toolkit"], "11.6")
+
+        # Valid CUDA 12.8+ and tools on PATH report ok.
+        cuda12 = self.root / "v12.8"
+        cuda12.mkdir()
+        (cuda12 / "version.json").write_text(json.dumps({"cuda": {"version": "12.8.1"}}), encoding="utf-8")
+        for tool in (("cmake.exe", "ninja.exe", "cl.exe") if os.name == "nt" else ("cmake", "ninja")):
+            target = bin_dir / tool
+            target.write_text("", encoding="utf-8")
+            target.chmod(0o755)
+        ok_env = {"PATH": str(bin_dir), "CUDA_PATH": str(cuda12)}
+        self.assertEqual(doctor.build_tools(ok_env)["status"], "ok")
+
+        # Explicit --ae missing keeps the prebuilt message and omits build_tools.
+        with patch.dict(os.environ, env_base, clear=True):
+            explicit = doctor.diagnose(ae=self.root / "missing")
+        explicit_rows = {row["name"]: row for row in explicit["checks"]}
+        self.assertNotIn("build_tools", explicit_rows)
+        self.assertNotIn("源码目录", explicit_rows["engine"]["message"])
+        self.run.assert_not_called()
+
     def test_shard_expansion_and_header_errors_hide_names(self):
         self.model.write_bytes(GGUF)
         for path in (self.root, self.model):

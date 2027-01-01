@@ -14,6 +14,11 @@ macro(ae_select_cuda_architectures)
 endmacro()
 
 macro(ae_finalize_cuda_architectures)
+  if(CUDAToolkit_VERSION AND CUDAToolkit_VERSION VERSION_LESS "12.0")
+    message(FATAL_ERROR
+      "Anti-Entropy requires CUDA Toolkit 12.0 or newer (found ${CUDAToolkit_VERSION}). "
+      "Use CUDA 12.8 or 12.9 for Volta (SM70) compatibility.")
+  endif()
   if(ae_default_architectures AND CUDAToolkit_VERSION VERSION_LESS "13.0")
     set(CMAKE_CUDA_ARCHITECTURES 70 75 80 86 89)
   endif()

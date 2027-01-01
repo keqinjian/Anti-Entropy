@@ -68,6 +68,7 @@ $paths = $ExecutionContext.SessionState.Path
 $oldPath = $env:Path
 $oldCuda = $env:CUDA_PATH
 $oldManager = $env:PYTHON_MANAGER_AUTOMATIC_INSTALL
+$script:legacyCuda = $null
 
 # SHA-256 from python.org release files, Scoop Main/cmake and WinGet Ninja-build.Ninja.
 $py = @{
@@ -210,13 +211,46 @@ function Find-VisualStudio {
     }
 }
 
+function Get-CudaToolkitVersion([string] $Nvcc) {
+    $prev = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $output = @(& $Nvcc --version)
+        if ($LASTEXITCODE -ne 0) { return $null }
+        $text = $output -join "`n"
+        if ($text -match '\brelease\s+(\d+\.\d+)') { return [version]$Matches[1] }
+    } catch { return $null }
+    finally { $ErrorActionPreference = $prev }
+    return $null
+}
+
 function Find-CudaCompiler {
+    $script:legacyCuda = $null
     if ($env:CUDACXX) {
         if (-not [IO.File]::Exists($env:CUDACXX)) { throw "请检查 CUDACXX 指向的编译器。$env:CUDACXX" }
+        $version = Get-CudaToolkitVersion $env:CUDACXX
+        if (-not $version) { throw "无法识别 CUDACXX 指向的 CUDA 编译器版本。$env:CUDACXX" }
+        if ($version -lt [version]'12.0') {
+            throw "CUDACXX 指向的 CUDA $($version.ToString(2)) 版本过旧；构建需要 CUDA 12.0+（已验证 12.8）。$env:CUDACXX"
+        }
         return $env:CUDACXX
     }
-    if ([IO.File]::Exists("$env:CUDA_PATH\bin\nvcc.exe")) { return "$env:CUDA_PATH\bin\nvcc.exe" }
-    Find-Applications nvcc.exe | Select-Object -First 1
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $candidates = @(
+        if ($env:CUDA_PATH) { "$env:CUDA_PATH\bin\nvcc.exe" }
+        Find-Applications nvcc.exe
+        if ($env:CUDA_PATH_V12_9) { "$env:CUDA_PATH_V12_9\bin\nvcc.exe" }
+        if ($env:CUDA_PATH_V12_8) { "$env:CUDA_PATH_V12_8\bin\nvcc.exe" }
+    )
+    foreach ($candidate in $candidates) {
+        if (-not $candidate -or -not [IO.File]::Exists($candidate)) { continue }
+        $full = [IO.Path]::GetFullPath($candidate)
+        if (-not $seen.Add($full)) { continue }
+        $version = Get-CudaToolkitVersion $full
+        if (-not $version) { continue }
+        if ($version -ge [version]'12.0') { return $full }
+        if (-not $script:legacyCuda) { $script:legacyCuda = $version.ToString(2) }
+    }
 }
 
 function Find-BuildTool($package, $bundled) {
@@ -418,6 +452,7 @@ try {
         Write-Host '仅在缺少依赖时联网。便携工具和源码头文件校验 SHA-256 后放在 .local，不下载模型。'
     }
     $missing = @()
+    $cudaCompiler = $null
     if (-not $BuildOnly) {
         $Python = Find-StudioPython
         if ($Python) { Write-Host "Python  $Python" }
@@ -455,10 +490,20 @@ try {
         Write-Host '源码构建  |  已验证 MSVC 19.39 和 CUDA 12.8。多个版本共存时请用 x64 Native Tools 终端和 CUDACXX 指定编译器。'
         $vs = Find-VisualStudio
         $needVC = -not ($vs -or (Find-Applications cl.exe))
-        $needCuda = -not (Find-CudaCompiler)
+        $cudaCompiler = Find-CudaCompiler
+        $needCuda = -not $cudaCompiler
+        if ($cudaCompiler -and $script:legacyCuda) {
+            Write-Host "跳过旧版 CUDA $($script:legacyCuda)，改用 $cudaCompiler"
+        }
         if ($needVC -or $needCuda) {
             if ($needVC) { Write-Host '缺少 Visual Studio 2022 C++ 桌面开发工具和 Windows SDK。https://aka.ms/vs/17/release/vs_BuildTools.exe' }
-            if ($needCuda) { Write-Host '缺少 CUDA Toolkit（nvcc 和 cuBLAS）。https://developer.nvidia.com/cuda-12-8-1-download-archive' }
+            if ($needCuda) {
+                if ($script:legacyCuda) {
+                    Write-Host "检测到 CUDA $($script:legacyCuda)，版本过旧；构建需要 CUDA 12.0+（含 nvcc 和 cuBLAS，已验证 12.8）。https://developer.nvidia.com/cuda-12-8-1-download-archive"
+                } else {
+                    Write-Host '缺少 CUDA Toolkit（nvcc 和 cuBLAS）。https://developer.nvidia.com/cuda-12-8-1-download-archive'
+                }
+            }
             if (-not $Offline) {
                 Write-Host '可用 WinGet 联网安装上述系统组件，下载数 GB，可能请求管理员权限。不会安装显卡驱动或自动重启。'
             }
@@ -473,7 +518,8 @@ try {
                     Install-SystemTool 'Nvidia.CUDA' '-y -gm2 -s -n nvcc_12.8 cudart_12.8 cublas_12.8 cublas_dev_12.8 nvrtc_12.8 nvrtc_dev_12.8 thrust_12.8' '12.8'
                     $env:CUDA_PATH = [Environment]::GetEnvironmentVariable('CUDA_PATH_V12_8', 'Machine')
                     if (-not $env:CUDA_PATH) { $env:CUDA_PATH = "$env:ProgramFiles\NVIDIA GPU Computing Toolkit\CUDA\v12.8" }
-                    if (-not (Find-CudaCompiler)) { throw '尚未找到 nvcc.exe，请检查 CUDA_PATH 后重开 Install.cmd。' }
+                    $cudaCompiler = Find-CudaCompiler
+                    if (-not $cudaCompiler) { throw '尚未找到可用的 CUDA 12.0+ nvcc.exe，请检查 CUDA_PATH 后重开 Install.cmd。' }
                 }
             } else {
                 $missing += '上述编译组件（手动安装，或运行 Install.cmd -InstallBuildTools）'
@@ -498,6 +544,10 @@ try {
     }
     if (-not $BuildOnly -and -not $Python) { $Python = Install-PrivateTool $py }
     if (-not $Exe) {
+        if ($cudaCompiler) {
+            # Update CUDA_PATH only so start-studio.ps1 keeps its Volta CUDA 13 -> 12.x fallback.
+            $env:CUDA_PATH = Split-Path -Parent (Split-Path -Parent $cudaCompiler)
+        }
         if (-not $cmakeFile) { $cmakeFile = Install-PrivateTool $cmake }
         if (-not $ninjaFile) { $ninjaFile = Install-PrivateTool $ninja }
         $env:Path = "$(Split-Path -Parent $cmakeFile);$(Split-Path -Parent $ninjaFile);$env:Path"
