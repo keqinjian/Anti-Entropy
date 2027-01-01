@@ -20,6 +20,10 @@
 #include <sstream>
 #include <thread>
 
+#ifdef AE_HTTP_QUEUE_TEST
+namespace ae::server::detail { void test_choice_handoff(); }
+#endif
+
 namespace {
 using namespace std::chrono_literals;
 using Json = nlohmann::json;
@@ -1046,6 +1050,119 @@ void cpu_precision() {
     }
 }
 
+// Each choice has its own runtime turn, but the HTTP request keeps one
+// admission and remains cancellable until all choices have finished.
+void multi_choice_handoff() {
+    using namespace ae;
+    server::Options options;
+    options.port = 0;
+    options.key = "choice-owner";
+    options.clients["guest"] = "choice-guest";
+    options.control_key = "choice-admin";
+    options.set_loaded = [](bool) {};
+    std::atomic<bool> release_first{false}, second_running{false};
+    std::atomic<unsigned> cancelled_batch_turns{0};
+    std::string cancel_id;
+    std::vector<std::string> turns;
+    auto until = [](auto ready) {
+        for (int i = 0; i < 1000; ++i) {
+            if (ready()) return;
+            std::this_thread::sleep_for(5ms);
+        }
+        throw std::runtime_error("multi-choice handoff timed out");
+    };
+    Loopback loopback(options, [&](const server::Request& req, const Callbacks& cb) {
+        const auto& prompt = req.messages.back().content;
+        const auto seed = req.sampling.seed;
+        Completion result;
+        result.reason = "stop";
+        if (prompt == "batch") {
+            turns.push_back(prompt + std::to_string(seed));
+            if (seed == 41) until([&] { return release_first || cb.cancelled(); });
+        } else if (prompt == "cancel-batch") {
+            ++cancelled_batch_turns;
+            if (seed == 70) cancel_id = req.id;
+        } else turns.push_back(prompt);
+        cb.on_prefill(3, 0, 3);
+        result.prompt_tokens = 3;
+        result.generated.push_back(1);
+        cb.emit("ok");
+        if (prompt == "cancel-batch" && seed == 71) {
+            second_running = true;
+            until([&] { return cb.cancelled(); });
+        }
+        if (cb.cancelled()) result.reason = "cancelled";
+        return result;
+    });
+    const int port = loopback.ready.get_future().get();
+    httplib::Client client("127.0.0.1", port), guest("127.0.0.1", port), admin("127.0.0.1", port);
+    client.set_bearer_token_auth(options.key);
+    guest.set_bearer_token_auth(options.clients.at("guest"));
+    admin.set_bearer_token_auth(options.control_key);
+    auto request = [&](std::string prompt, unsigned n, unsigned seed) {
+        return Json{{"model", options.model}, {"n", n}, {"seed", seed},
+                    {"messages", {{{"role", "user"}, {"content", std::move(prompt)}}}}};
+    };
+    auto post = [&](Json j, int status = 200) {
+        return std::async(std::launch::async, [&, j = std::move(j), status] {
+            httplib::Client writer("127.0.0.1", port);
+            writer.set_bearer_token_auth(options.key);
+            return body(writer.Post("/v1/chat/completions", j.dump(), "application/json"), status);
+        });
+    };
+    auto health = [&] { return Json::parse(body(client.Get("/health"))); };
+    auto stats = [&] { return Json::parse(body(client.Get("/v1/stats"))); };
+    auto pending = post(request("batch", 2, 41));
+    until([&] { return health()["active"] == 1; });
+    const auto id = Json::parse(body(client.Get("/v1/requests")))["requests"][0]["id"];
+    auto one = post(request("one", 1, 10));
+    until([&] { return health()["queued"] == 1; });
+    auto two = post(request("two", 1, 20));
+    until([&] { return health()["queued"] == 2; });
+    body(client.Post("/v1/chat/completions", request("overflow", 1, 0).dump(), "application/json"), 429);
+    body(admin.Post("/v1/admin/drain"));
+    body(client.Post("/v1/chat/completions", request("late", 1, 0).dump(), "application/json"), 503);
+    body(admin.Post("/v1/admin/unload"), 409);
+    release_first = true;
+    const auto batch = Json::parse(pending.get());
+    one.get();
+    two.get();
+    check(batch["id"] == id && batch["choices"].size() == 2 && batch["choices"][1]["index"] == 1,
+          "drain lost an admitted choice");
+    check(turns == std::vector<std::string>{"batch41", "one", "two", "batch42"},
+          "choice handoff bypassed FIFO or changed seed");
+    check(health()["active"] == 0 && health()["queued"] == 0 && stats()["completed"] == 4,
+          "completed choice reservation leaked or was counted twice");
+    body(admin.Post("/v1/admin/resume"));
+
+    for (bool stream : {false, true}) {
+        second_running = false;
+        cancelled_batch_turns = 0;
+        auto j = request("cancel-batch", 3, 70);
+        j["stream"] = stream;
+        auto cancelled = post(j, stream ? 200 : 409);
+        until([&] { return second_running.load(); });
+        // The initial response ID still cancels the whole request while a
+        // later candidate owns a different runtime ticket.
+        const auto cancel_path = "/v1/requests/" + cancel_id + "/cancel";
+        const auto current = Json::parse(body(client.Get("/v1/requests")))["requests"];
+        check(current.size() == 1 && current[0]["id"] != cancel_id, "choice runtime ticket was not replaced");
+        body(guest.Post(cancel_path), 404);
+        body(client.Post(cancel_path), 202);
+        const auto terminal = cancelled.get();
+        check(terminal.find("\"code\":\"cancelled\"") != terminal.npos &&
+              terminal.find("[DONE]") == terminal.npos && cancelled_batch_turns == 2,
+              "logical cancellation did not stop later choices");
+        check(health()["active"] == 0 && health()["queued"] == 0, "cancelled choice reservation leaked");
+        body(client.Post(cancel_path), 404);
+    }
+    const auto totals = stats();
+    check(totals["completed"] == 6 && totals["cancelled"] == 2 && totals["output_tokens"] == 8,
+          "multi-choice cancellation ledger");
+    body(admin.Post("/v1/admin/unload"));
+    loopback.stop();
+}
+
 int main(int argc, char** argv) try {
     observations();
     draft_cost();
@@ -1057,6 +1174,10 @@ int main(int argc, char** argv) try {
     checkpoint_handoff();
     duet_handoff();
     cpu_precision();
+    multi_choice_handoff();
+#ifdef AE_HTTP_QUEUE_TEST
+    ae::server::detail::test_choice_handoff();
+#endif
     ae::server::Options options;
     options.port = 0;
     options.parallel = 2;

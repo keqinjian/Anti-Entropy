@@ -35,7 +35,7 @@ GEOMETRY = {
     "embedding_length_per_layer_input": 160, "ple.layers": (1,),
     "rope.freq_base": 1e7, "attention.compress_ratios": (0, 0, 0, 4) * 12,
 }
-FLASH_BLOCKS = {**BLOCKS, 22: (256, 82), 42: (64, 18)}
+FLASH_BLOCKS = BLOCKS
 PLE = "per_layer_token_embd.weight"
 
 # Metadata and exact descriptor schedule from the published Q8G IQ3_S pair,

@@ -449,7 +449,11 @@ def weights_check(path, *, require_qwen4=False, require_recommendable=False):
                          nextn=False, tensors=count, **details)
         if require_recommendable:
             return check("weights", "blocked", "自动推荐仅支持已识别的 Qwen4 或 Flash Next Q8G IQ3_S 布局。其他模型请使用手动预览。", **details)
-        return check("weights", "ok", "文件头和分片编号检查通过。请在手动预览中确认模型兼容性。", **details)
+        try:
+            gguf_qwen4.check_manual_directory(parts)
+        except gguf_qwen4.ManualScanDeferred:
+            return check("weights", "ok", "GGUF 目录超出工作台扫描上限，尚未核对全部结构。请在手动预览中确认权重完整性与兼容性。", **details)
+        return check("weights", "ok", "GGUF 目录结构通过初步检查。未知编码的数据长度、模型与引擎兼容性仍需手动预览。", **details)
     except gguf_qwen4.Incompatible as error:
         return check("weights", "blocked", str(error))
     except (struct.error, OverflowError, UnicodeError):

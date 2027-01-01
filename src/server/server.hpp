@@ -34,9 +34,7 @@ struct Options {
     RuntimeFeatures runtime{};
     std::function<RuntimeFeatures()> active_features;
     std::function<size_t(const Request&)> count_input;
-#ifdef AE_CUDA
     std::function<Completion(const Request&,const Callbacks&,const Duet&)> duet;
-#endif
     // An inference credential alone can never change the loaded state.
     std::map<std::string, std::string> clients;
     std::string control_key;

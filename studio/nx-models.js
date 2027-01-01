@@ -18,7 +18,7 @@ const nxModels = (() => {
         const partsText = total === 1 && parts === 1 ? '单文件' : `${parts} / ${total} 片`;
         return html`<article class="ml-item" data-ready="${ready}">
             <div>
-                <div class="row"><b>${name}</b>${model.model_id === nxOpt.FLASH ? html`<span class="tag" data-tone="warn">Flash Next · Q8G IQ3_S</span>` : ''}${downloaded ? html`<span class="tag" data-tone="ok">Studio 下载</span>` : ''}</div>
+                <div class="row"><b>${name}</b>${model.model_id === nxOpt.FLASH ? html`<span class="tag" data-tone="warn">Flash Next · Q8G IQ3_S</span>` : ''}${downloaded ? html`<span class="tag" data-tone="ok">Studio 下载</span>` : ''}${ready && !model.model_id ? html`<span class="tag" data-tone="warn">待引擎预览</span>` : ''}</div>
                 <div class="small muted">${partsText}${bytes ? ' · ' + fmt.mem(bytes) : ''} · ${folder}</div>
                 ${issue ? html`<div class="warn small">${issue}</div>` : ''}
             </div>

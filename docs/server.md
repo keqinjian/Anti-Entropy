@@ -48,6 +48,14 @@ $env:AE_API_KEY = [Convert]::ToHexString([Security.Cryptography.RandomNumberGene
 & .\out\cuda\ae-local.ps1 serve D:\Qwen4\weights --gpu 0 --context 8192 --parallel 4 --ram-mib 24576 --goal balanced
 ```
 
+仅修改 HTTP 协议、请求队列或 JSON Schema 时，可以先在没有 CUDA、模型权重及推理密钥的环境中运行离线回归。测试使用本机回环连接与合成生成回调；它不能替代 GPU 推理验收，也不会给 CPU 版 CLI 启用 `serve`。将上述两个固定版本的头文件准备好后执行：
+
+```sh
+cmake -S . -B out/http-test -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DAE_CUDA=OFF -DAE_SERVER=OFF -DAE_HTTP_TESTS=ON
+cmake --build out/http-test --config Release --parallel 3
+ctest --test-dir out/http-test -C Release --output-on-failure
+```
+
 默认监听 `127.0.0.1:8080`，可用 `--port` 指定端口，传 0 可从标准错误的 `listening` 记录读取系统分配的端口。按 Ctrl+C 停止。客户端需使用同一份密钥，环境变量只传递给子进程。同一密钥内允许命中历史。另一密钥不能命中它的前缀、读取它的请求或取消它的生成。可用 `--no-prefix-cache` 禁用缓存。
 
 Qwen4 允许同一密钥下的请求复用[正在计算的长文前缀](verification.md)。前提是开启预填交错和前缀缓存、窗口至少 128 行，启动计划显示 `share_prefix: true`。每路仍有自己的 KV 空间。请求的 `shared_prefix_tokens` 是本次少算的在途输入，已经包含在 `cached_tokens` 中。实际预填行数为输入减缓存。用 `--no-prefix-share` 仅关在途复用，保留历史。
@@ -341,7 +349,7 @@ python tests/sdk_smoke.py --base-url http://127.0.0.1:8080/v1 --model qwen4-35b-
 
 - 思考支持 off、low、high、xhigh。Chat 使用 reasoning_effort，Responses 使用 reasoning.effort。兼容别名 none、medium、max 分别映射到 off、high、xhigh。Chat 的 `reasoning_content` 与正文分离。默认剥离旧轮思考，若要保留可传 `chat_template_kwargs.preserve_thinking`。采样支持 temperature、top_p、top_k、seed。
 - 两种接口都支持 `presence_penalty`、`frequency_penalty`（−2 到 2）、`repetition_penalty`（正数）与 `min_p`（0 到 1）。惩罚只统计本次已确认的生成 token。`penalty_last_n` 默认 −1 统计全部，正整数限定最近窗口，0 关闭历史惩罚。
-- Chat 文本请求可设 `n=1..8`。多候选逐个排队，依次递增种子，流式按 `index` 区分。HTTP 用量只计一次输入，各候选分别进入本地执行记录。图片与项目草稿要求 `n=1`。
+- Chat 文本请求可设 `n=1..8`。多候选共用一次请求接纳，各候选按 FIFO 逐个排队，依次递增种子，流式按 `index` 区分。排空时已接纳的请求仍可完成全部候选；使用初始响应头 `X-Request-Id` 的逻辑请求 ID 可取消整次生成，包括候选之间的交接。HTTP 用量只计一次输入，各候选分别进入本地执行记录。图片与项目草稿要求 `n=1`。
 - Windows 可加 `--vision-reader D:\bin\strata-vision.exe --mmproj D:\Qwen4\mmproj-F16.gguf --image-tokens 512`。需要可信的独立 SVE1 视觉塔，支持省略 --model、设置 --min-tokens 和 --max-tokens。CPU 双线程，额外预留 2 GiB 主存，一笔请求的各图依次经过同一视觉塔，投影期间允许其它文本调用。此模式关闭图片请求的前缀复用和草稿验证。
 - 每个请求允许至多四张用户消息内联图，计入历史图片。`--image-tokens` 是整笔额度，按图均分，每张至少 4 个位置。Chat 内容片段用 `{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}`，Responses 用 `{"type":"input_image","image_url":"data:image/jpeg;base64,..."}`。仅 PNG/JPEG，解码前的图像文件 ≤2 MiB，宽高分别 ≤8192，像素总数 ≤1600 万。整笔请求 ≤4 MiB。仅支持 detail=auto。禁用网络图片及本地路径。
 

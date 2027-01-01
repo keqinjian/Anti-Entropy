@@ -4,18 +4,17 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
-import struct
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from tools import doctor
+from test_gguf_qwen4 import manual_gguf
 
 
 PRIVATE = "PRIVATE_SENTINEL"
 VERSION = b"Anti-Entropy 0.1.0 preview +cuda +cublas +server PRIVATE_SENTINEL"
-GGUF = struct.pack("<4sIQQ", b"GGUF", 3, 1, 1) + bytes(64)
 
 
 class DoctorTest(unittest.TestCase):
@@ -320,16 +319,16 @@ class DoctorTest(unittest.TestCase):
         self.run.assert_not_called()
 
     def test_shard_expansion_and_header_errors_hide_names(self):
-        self.model.write_bytes(GGUF)
+        self.model.write_bytes(manual_gguf(0))
         for path in (self.root, self.model):
             row = doctor.weights_check(path)
             self.assertEqual(row["status"], "blocked")
             self.assertNotIn(PRIVATE, json.dumps(row))
         self.second.write_bytes(b"GGUF")
         self.assertEqual(doctor.weights_check(self.root)["status"], "blocked")
-        self.second.write_bytes(GGUF)
+        self.second.write_bytes(manual_gguf(1))
         self.assertEqual(doctor.weights_check(self.root)["shards"], 2)
-        (self.root / "other.gguf").write_bytes(GGUF)
+        (self.root / "other.gguf").write_bytes(manual_gguf())
         self.assertEqual(doctor.weights_check(self.root)["status"], "blocked")
         self.assertEqual(doctor.weights_check(self.second)["shards"], 2)
         self.run.assert_not_called()

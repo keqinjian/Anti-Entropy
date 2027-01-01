@@ -30,7 +30,13 @@ API = f"https://api.github.com/repos/{REPO}/releases?per_page=100"
 RELEASES = f"https://github.com/{REPO}/releases"
 SUMS = "SHA256SUMS.txt"
 MIB = 1024 * 1024
-REQUIRED = ("Install.cmd", "bin/ae.exe", "tools/studio_server.py", "studio/index.html")
+# Stable files on the Install.cmd -> install.ps1 -> start-studio.ps1 ->
+# studio_server.py startup path. This is a completeness check, not an
+# integrity check for every asset or an execution/driver test.
+REQUIRED = (
+    "Install.cmd", "bin/ae.exe", "tools/install.ps1", "tools/start-studio.ps1",
+    "tools/studio_server.py", "tools/studio_runtime.py", "studio/index.html",
+)
 
 
 def _version(version):
@@ -82,9 +88,10 @@ def _release():
 
 
 def _valid(folder, version):
-    if not all((folder / name).is_file() for name in REQUIRED):
-        return False
     try:
+        if not all((folder / name).is_file() and (folder / name).stat().st_size > 0
+                   for name in REQUIRED):
+            return False
         source = (folder / "tools/observation.py").read_text(encoding="utf-8")
     except (OSError, UnicodeError):
         return False

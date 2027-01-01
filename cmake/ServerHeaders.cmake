@@ -16,7 +16,7 @@ macro(ae_find_header key header package)
 endmacro()
 
 set(_ae_missing "")
-if(AE_SERVER)
+if(AE_SERVER OR AE_HTTP_TESTS)
   ae_find_header(AE_HTTP_INCLUDE cpp-httplib/httplib.h "cpp-httplib 0.54.1")
 endif()
 ae_find_header(AE_JSON_INCLUDE nlohmann/json.hpp "nlohmann/json 3.12.0")

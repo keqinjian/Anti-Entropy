@@ -8,17 +8,34 @@ class Incompatible(ValueError):
     """Only fixed, public messages are safe to include in a Doctor report."""
 
 
+class ManualScanDeferred(Exception):
+    """A generic model exceeded the Studio's lightweight scan budget."""
+
+
 F32, F16, Q8_0, Q4_K, Q5_K, Q6_K, BF16 = 0, 1, 8, 12, 13, 14, 30
 IQ3_XXS, IQ4_NL, IQ3_S, IQ4_XS = 18, 20, 21, 23
-BLOCKS = {F32: (1, 4), F16: (1, 2), Q8_0: (32, 34), BF16: (1, 2), IQ4_NL: (32, 18),
-          Q4_K: (256, 144), Q5_K: (256, 176), Q6_K: (256, 210),
-          IQ3_XXS: (256, 98), IQ3_S: (256, 110), IQ4_XS: (256, 136)}
+# Stored (elements, bytes) per block, matching src/model/container.cpp::layout.
+# These describe container extents, not model-specific execution support.
+BLOCKS = {
+    F32: (1, 4), F16: (1, 2), 2: (32, 18), 3: (32, 20),
+    6: (32, 22), 7: (32, 24), Q8_0: (32, 34), 9: (32, 36),
+    10: (256, 84), 11: (256, 110), Q4_K: (256, 144), Q5_K: (256, 176),
+    Q6_K: (256, 210), 15: (256, 292), 16: (256, 66), 17: (256, 74),
+    IQ3_XXS: (256, 98), 19: (256, 50), IQ4_NL: (32, 18), IQ3_S: (256, 110),
+    22: (256, 82), IQ4_XS: (256, 136), 24: (1, 1), 25: (1, 2),
+    26: (1, 4), 27: (1, 8), 28: (1, 8), 29: (256, 56),
+    BF16: (1, 2), 42: (64, 18), 143: (128, 28),
+}
 # GGUF file types and per-tensor GGML type IDs are separate namespaces.
 FILE_TYPES = {18: "q6_k_xl", 23: "iq3_xxs"}
 VOCAB, PLE_ROWS = 248320, 160003584
 SCALARS = {i: struct.Struct("<" + fmt) for i, fmt in enumerate("BbHhIifBxxQqd") if fmt != "x"}
 U64 = SCALARS[10]
 HEADER_LIMIT = 32 << 20  # The preview's largest directory, including BPE strings, is 10.5 MiB.
+MANUAL_HEADER_LIMIT = 256 << 20  # Native container.cpp header extent limit.
+MAX_DESCRIPTORS = 1_000_000  # Native descriptor limit per shard.
+MANUAL_TENSOR_LIMIT = 65536  # Bound the inventory's retained tensor names.
+MANUAL_STRING_LIMIT = 2_000_000  # Aggregate string-array iterations per manual model.
 
 
 def tensor_layout():
@@ -94,9 +111,10 @@ LAYOUTS = {"q6_k_xl": TENSORS, "iq3_xxs": iq3_layout()}
 
 
 class Directory:
-    def __init__(self, data):
+    def __init__(self, data, *, string_budget=None):
         self.data = data
         self.pos = 24
+        self.string_budget = string_budget
 
     def read(self, kind):
         fmt = SCALARS.get(kind)
@@ -118,6 +136,12 @@ class Directory:
     def array(self):
         kind, count = self.read(4), self.read(10)
         if kind == 8:
+            if count > (len(self.data) - self.pos) // 8:
+                raise struct.error
+            if self.string_budget is not None:
+                if count > self.string_budget:
+                    raise ManualScanDeferred
+                self.string_budget -= count
             # Skip the vocabulary and merges in memory, without a seek per token.
             pos = self.pos
             for _ in range(count):
@@ -134,12 +158,20 @@ class Directory:
         # Keep array descriptors distinct from two-element numeric arrays.
         return dict(kind=kind, count=count)
 
-    def metadata(self, count, *, identify=False, flash=False):
-        if count > 4096:
+    def metadata(self, count, *, identify=False, flash=False, manual=False):
+        if count > 4096 and not identify:
+            if manual:
+                raise ManualScanDeferred
             raise struct.error
         meta = {}
-        for _ in range(count):
+        for i in range(count):
+            # Still enforce the preview's original cap on recognized models.
+            # Other architectures may return early to the manual check.
+            if i >= 4096:
+                raise struct.error
             key, kind = self.string(), self.read(4)
+            if key is None and manual:
+                raise ManualScanDeferred
             if key is None or key in meta:
                 raise struct.error
             meta[key] = self.array() if kind == 9 else self.string() if kind == 8 else self.read(kind)
@@ -260,6 +292,79 @@ def identify(parts, *, required=False):
     if remaining:
         raise Incompatible("Qwen4 缺少必需张量。请检查 40 层主干、NextN 草稿头和 PLE 嵌入表是否齐全。")
     return variant
+
+
+def check_manual_directory(parts):
+    """Check unrecognized models for structural errors, without reading weights.
+
+    Unknown encodings remain for native preview to decide. Never interpret
+    their payload size as known or advertise model/execution compatibility.
+    """
+    names, totals, ids = set(), [], set()
+    string_budget = MANUAL_STRING_LIMIT
+    split_keys = ("split.count", "split.no", "split.tensors.count")
+    for path, length in parts:
+        if length < 24:
+            raise struct.error
+        with path.open("rb") as stream, mmap.mmap(stream.fileno(), min(length, MANUAL_HEADER_LIMIT),
+                                                 access=mmap.ACCESS_READ) as data:
+            magic, version, count, entries = struct.unpack_from("<4sIQQ", data)
+            if (magic != b"GGUF" or version not in (2, 3)
+                    or count + entries > MAX_DESCRIPTORS
+                    or 24 + 32 * count + 13 * entries > len(data)):
+                raise struct.error
+            if len(names) + count > MANUAL_TENSOR_LIMIT:
+                raise ManualScanDeferred
+            directory = Directory(data, string_budget=string_budget)
+            meta = directory.metadata(entries, manual=True)
+            string_budget = directory.string_budget
+            if len(parts) > 1 or any(key in meta for key in split_keys):
+                slot = meta.get("split.no")
+                if (type(meta.get("split.count")) is not int or meta["split.count"] != len(parts)
+                        or type(slot) is not int
+                        or not 0 <= slot < len(parts) or slot in ids):
+                    raise Incompatible("GGUF 内部分片编号不符。请补齐同一套权重。")
+                ids.add(slot)
+                if "split.tensors.count" in meta:
+                    if type(meta["split.tensors.count"]) is not int:
+                        raise Incompatible("GGUF 分片张量总数无效。请检查权重文件。")
+                    totals.append(meta["split.tensors.count"])
+            alignment = meta.get("general.alignment", 32)
+            if type(alignment) is not int or alignment <= 0 or alignment & (alignment - 1):
+                raise struct.error
+            ranges = []
+            for _ in range(count):
+                name, rank = directory.string(), directory.read(4)
+                if not 1 <= rank <= 4:
+                    raise Incompatible("GGUF 张量名称重复、缺失或维数无效。请检查权重文件。")
+                if name is None:
+                    raise ManualScanDeferred
+                if not name or name in names:
+                    raise Incompatible("GGUF 张量名称重复、缺失或维数无效。请检查权重文件。")
+                names.add(name)
+                dims = tuple(directory.read(10) for _ in range(rank))
+                kind, offset = directory.read(4), directory.read(10)
+                if not all(dims) or offset % alignment:
+                    raise Incompatible("GGUF 张量维数或偏移无效。请检查权重文件。")
+                # For known codecs check the full tensor extent. For unknown
+                # ones only establish that there is data at the offset.
+                size = 1
+                if kind in BLOCKS:
+                    block, stride = BLOCKS[kind]
+                    if dims[0] % block:
+                        raise Incompatible("GGUF 张量行宽与编码不符。请检查权重文件。")
+                    size = math.prod(dims) // block * stride
+                ranges.append((offset, offset + size))
+            base = (directory.pos + alignment - 1) & -alignment
+            if base > length:
+                raise struct.error
+            previous = 0
+            for start, end in sorted(ranges):
+                if start < previous or end > length - base:
+                    raise Incompatible("GGUF 张量偏移异常、区间重叠或数据被截断。请检查下载是否完整。")
+                previous = end
+    if not names or any(total != len(names) for total in totals):
+        raise Incompatible("GGUF 张量缺失或分片张量总数不符。请检查权重文件。")
 
 
 def matches(parts, *, required=False):

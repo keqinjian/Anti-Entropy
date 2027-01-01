@@ -33,12 +33,14 @@ class UpdateTest(unittest.TestCase):
         self.base = f"{update.RELEASES}/download/v{self.latest}/"
         self.package()
 
-    def package(self, extra=None):
+    def package(self, extra=None, missing=None):
         data = io.BytesIO()
         with zipfile.ZipFile(data, "w", zipfile.ZIP_DEFLATED) as bundle:
-            for path in ("Install.cmd", "bin/ae.exe", "tools/studio_server.py", "studio/index.html",
+            for path in ("Install.cmd", "bin/ae.exe", "tools/install.ps1", "tools/start-studio.ps1",
+                         "tools/studio_server.py", "tools/studio_runtime.py", "studio/index.html",
                          "tools/cuda-pause.ps1", "tools/cuda_pause.py", "tools/studio_update.py"):
-                bundle.writestr("Anti-Entropy/" + path, b"new")
+                if path != missing:
+                    bundle.writestr("Anti-Entropy/" + path, b"new")
             bundle.writestr("Anti-Entropy/tools/observation.py", f'ENGINE = "{self.latest}"\n')
             if extra:
                 bundle.writestr(extra, "invalid")
@@ -97,6 +99,27 @@ class UpdateTest(unittest.TestCase):
             update.install()
         self.assertEqual(sentinel.read_bytes(), b"keep")
         self.assertEqual(self.urls, [update.API])
+
+    def test_prepared_directory_missing_runtime_is_not_reused(self):
+        update.install()
+        runtime = self.target / "tools/studio_runtime.py"
+        runtime.unlink()
+        for command in (update.check, update.install):
+            with self.assertRaisesRegex(ValueError, "同名目录"):
+                command()
+        self.assertFalse(runtime.exists())
+        self.assertEqual((self.target / "Install.cmd").read_bytes(), b"new")
+        runtime.touch()
+        with self.assertRaisesRegex(ValueError, "同名目录"):
+            update.check()  # Empty/truncated mandatory entry is not ready.
+        self.assertEqual(self.urls, [update.API, self.base + update.SUMS, self.base + self.name] + [update.API] * 3)
+
+    def test_digest_verified_zip_missing_runtime_is_not_published(self):
+        self.package(missing="tools/install.ps1")
+        with self.assertRaisesRegex(ValueError, "缺少启动文件"):
+            update.install()
+        self.assertFalse(self.target.exists())
+        self.assertEqual(list(self.old.parent.iterdir()), [self.old])
 
     def test_interactive_install_selects_launcher_but_check_does_not(self):
         (self.old / ".local/PAUSE-CUDA").touch()

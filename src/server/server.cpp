@@ -75,7 +75,7 @@ struct Job {
     const Ingress ingress;
     const Clock::time_point received = Clock::now();
     std::optional<Clock::time_point> started;
-    bool waiting = false;
+    bool waiting = false, handoff = false; // Between choices: counts toward admission, but cannot run.
     std::atomic<bool> short_arrived{false};
     int replica = -1;
     double image_ms = 0;
@@ -142,6 +142,13 @@ class Queue {
         if (line.size() + counting + submitting >= parallel + 2)
             throw Error{429, "queue_full", "Generation and input counting queue full."};
     }
+    static void assign_id(Call& call) {
+        static std::atomic<std::uint64_t> next{1};
+        call.input.id = (call.api == Api::chat ? "chatcmpl-" : "resp_")
+                      + std::to_string(Clock::now().time_since_epoch().count()) + "_" + std::to_string(next++);
+        if (call.choices && !call.index) call.choices->id = call.input.id;
+    }
+
     const Clock::time_point origin = Clock::now();
 
 public:
@@ -182,15 +189,43 @@ public:
     }
 
     Ticket admit(Call call, Ingress times) {
-        static std::atomic<std::uint64_t> next{1};
         std::lock_guard lock(mutex);
         require_ready();
-        call.input.id = (call.api == Api::chat ? "chatcmpl-" : "resp_")
-                      + std::to_string(Clock::now().time_since_epoch().count()) + "_" + std::to_string(next++);
-        if (call.choices && !call.index) call.choices->id = call.input.id;
+        assign_id(call);
         auto& account = accounts[call.input.principal];
         line.push_back(std::make_shared<Job>(std::move(call), account, times));
         return line.back();
+    }
+
+    Ticket continue_choice(const Ticket& job) {
+        // Copy and allocate outside the queue mutex. The old ticket holds
+        // the one logical admission until this replacement is ready.
+        auto candidate = job->call;
+        ++candidate.index;
+        ++candidate.input.sampling.seed;
+        assign_id(candidate);
+        const auto now = Clock::now();
+        auto next = std::make_shared<Job>(std::move(candidate), job->owner, Ingress{now, now, now});
+        std::lock_guard lock(mutex);
+        const auto it = std::find(line.begin(), line.end(), job);
+        if (it == line.end() || !job->handoff)
+            throw Error{500, "inference_error", "Generation failed."};
+        if (job->cancelled)
+            throw Error{409, "cancelled", "Request cancelled."};
+        // An already admitted logical request can finish even during
+        // drain. Rotate to the tail without allocating another queue slot.
+        *it = next;
+        std::rotate(it, it + 1, line.end());
+        change.notify_all();
+        return next;
+    }
+
+    bool abandon_choice(const Ticket& job) {
+        std::lock_guard lock(mutex);
+        if (!job->handoff || !std::erase(line, job)) return false;
+        last_work = Clock::now();
+        change.notify_all();
+        return job->cancelled;
     }
 
     bool acquire(const Ticket& job, const std::function<bool()>& stopped) {
@@ -210,7 +245,7 @@ public:
             // The tower has a single host memory reservation. While busy,
             // let text requests pass queued images without blocking decode.
             auto eligible = [&](const Ticket& t) {
-                return !t->started && !t->cancelled && (!projecting || t->call.images.empty())
+                return !t->handoff && !t->started && !t->cancelled && (!projecting || t->call.images.empty())
                        && (!paused || (t == borrower && !paused->cancelled));
             };
             auto next = std::find_if(line.begin(), line.end(), eligible);
@@ -224,9 +259,12 @@ public:
             }
             // Signal once, after the visitor has a writer. Only the long
             // decoder can act on this hint, under the usual queue lock.
-            if (!job->waiting && single_flash && active && !paused && line.front()->started &&
-                line.front()->call.input.max_tokens > 128 && short_text(job->call))
-                line.front()->short_arrived.store(true, std::memory_order_relaxed);
+            if (!job->waiting && single_flash && active && !paused) {
+                const auto front = std::find_if(line.begin(), line.end(), [](const Ticket& t) { return !t->handoff; });
+                if (front != line.end() && (*front)->started && (*front)->call.input.max_tokens > 128 &&
+                    short_text(job->call))
+                    (*front)->short_arrived.store(true, std::memory_order_relaxed);
+            }
             job->waiting = true;
             change.wait_for(lock, 50ms);
         }
@@ -234,9 +272,9 @@ public:
 
     Ticket partner(const Ticket& owner) {
         std::lock_guard lock(mutex);
-        if (active != 1 || line.size() < 2 || paused || projecting || owner->cancelled) return {};
+        if (active != 1 || line.size() < 2 || paused || projecting || owner->cancelled || owner->handoff) return {};
         auto it = std::find_if(line.begin(), line.end(), [](const Ticket& t) {
-            return !t->started && !t->cancelled;
+            return !t->handoff && !t->started && !t->cancelled;
         });
         if (it == line.end()) return {};
         const auto& next = *it;
@@ -247,8 +285,9 @@ public:
 
     bool claim(const Ticket& owner, const Ticket& next, bool first) {
         std::lock_guard lock(mutex);
-        if (phase != "ok" || active != 1 || paused || owner->cancelled || next->cancelled || next->started ||
-            !next->waiting || std::find(line.begin(), line.end(), next) == line.end()) return false;
+        if (phase != "ok" || active != 1 || paused || owner->cancelled || next->cancelled ||
+            owner->handoff || next->handoff || next->started || !next->waiting ||
+            std::find(line.begin(), line.end(), next) == line.end()) return false;
         next->peer = std::make_shared<PeerStream>();
         next->started = Clock::now();
         ++active;
@@ -270,7 +309,7 @@ public:
         std::lock_guard lock(mutex);
         // A pipelined prefill can offer to drain a window before the last
         // stage has published any progress. The runtime excludes the tail.
-        if (!owner.started || owner.cancelled || (owner.input && committed >= owner.input)) return {};
+        if (owner.handoff || !owner.started || owner.cancelled || (owner.input && committed >= owner.input)) return {};
         if (paused) {
             if (submitting) return {}; // A short visitor must finish before the pair resumes.
             // Only two decoding workers may alternate. A prefill guest must
@@ -279,7 +318,7 @@ public:
             return {};
         }
         for (const auto& t : line) {
-            if (t->started || t->cancelled) continue;
+            if (t->handoff || t->started || t->cancelled) continue;
             if (t->waiting && short_text(t->call)) return t;
             if (submitting) break; // A later visitor cannot pass the head of a duet queue.
         }
@@ -290,7 +329,7 @@ public:
     // suspended peer. Normal FIFO admission resumes when the pair drains.
     void lend(const Ticket& owner, const Ticket& next, const std::function<bool()>& stopped) {
         std::unique_lock lock(mutex);
-        if (!next || owner->cancelled) return;
+        if (!next || owner->cancelled || owner->handoff || next->handoff) return;
         if (paused) {
             if (paused != next || borrower != owner) return;
             std::swap(paused, borrower);
@@ -340,15 +379,27 @@ public:
         return false;
     }
 
-    std::size_t release(const Ticket& job, qwen::Completion& result, unsigned thoughts, const Json& visible_ms) {
+    std::size_t release(const Ticket& job, qwen::Completion& result, unsigned thoughts, const Json& visible_ms,
+                        bool reserve_choice = false) {
         std::lock_guard lock(mutex);
-        if (!std::erase(line, job)) return result.generated.size();
+        const auto it = std::find(line.begin(), line.end(), job);
+        if (it == line.end()) return result.generated.size();
+        if (job->handoff) {
+            // A transport cleanup must not account the completed turn twice.
+            line.erase(it);
+            last_work = Clock::now();
+            change.notify_all();
+            return result.generated.size();
+        }
+        if (job->cancelled) result.reason = "cancelled";
+        job->handoff = reserve_choice && job->call.more() &&
+            (result.reason == "stop" || result.reason == "length" || result.reason == "tool_calls");
+        if (!job->handoff) line.erase(it);
         last_work = Clock::now();
         if (job->started) --active;
         if (borrower == job) borrower.reset();
         if (projecting == job) projecting.reset();
         change.notify_all();
-        if (job->cancelled) result.reason = "cancelled";
         // Revoke a failed visitor before the waiting owner can park its history.
         auto discard = std::move(job->discard_flash_prefix);
         if (discard && (result.reason == "cancelled" || result.reason == "error")) discard();
@@ -494,6 +545,10 @@ public:
         auto& history = job->owner.recent;
         history.push_front(std::move(record));
         if (history.size() > 32) history.pop_back();
+        if (job->handoff) {
+            job->started.reset();
+            job->waiting = false;
+        }
         return n;
     }
 
@@ -579,7 +634,7 @@ public:
         auto report = [&](const std::string& name, const Account& account) {
             unsigned running = 0, waiting = 0;
             for (auto& job : line) if (job->call.input.principal == name) {
-                if (job->started && job != paused) ++running;
+                if (!job->handoff && job->started && job != paused) ++running;
                 else ++waiting;
             }
             return account.usage.report(parallel, running, waiting);
@@ -600,7 +655,8 @@ public:
             const auto n = job->emitted.load(std::memory_order_acquire);
             const auto now = Clock::now();
             Json row{{"id", job->call.input.id}, {"elapsed_ms", ms(now - job->received)},
-                     {"status", job->cancelled ? "cancelling" : job == paused ? "paused" : job->waiting_kv ? "waiting_kv" :
+                     {"status", job->cancelled ? "cancelling" : job->handoff ? "queued" :
+                                job == paused ? "paused" : job->waiting_kv ? "waiting_kv" :
                                 job->started ? "running" : "queued"},
                      {"input_tokens", job->input}, {"cached_tokens", job->cached},
                      {"prefilled_tokens", job->cursor - job->cached}, {"output_tokens", n},
@@ -768,19 +824,31 @@ struct Service {
             if (error) result.reason = error->status == 409 ? "cancelled" : "error";
             // Release serializes cancellation with the ledger. Use its final
             // reason on the wire even if the generator failed after a 202.
-            const auto n = queue.release(job, result, output->reasoning_tokens(), visible_ms);
+            // The scope holds at most one non-runnable admission across
+            // the terminal write of a nonfinal choice. It also releases the
+            // reservation on a failed write, cancellation, or exception.
+            struct Reservation {
+                Queue& queue;
+                const Ticket& job;
+                bool pending;
+                bool close() {
+                    if (!std::exchange(pending, false)) return false;
+                    return queue.abandon_choice(job);
+                }
+                ~Reservation() { close(); }
+            } reservation{queue, job, job->call.more()};
+            const auto n = queue.release(job, result, output->reasoning_tokens(), visible_ms, reservation.pending);
             const bool committed = result.reason == "stop" || result.reason == "length";
             if (result.reason == "cancelled") error.reset();
             attempt([&] {
                 auto body = output->finish(result, n, &records);
                 if (job->call.more() && writable) {
-                    auto candidate = job->call;
-                    ++candidate.index;
-                    ++candidate.input.sampling.seed;
-                    const auto now = Clock::now();
-                    next = queue.admit(std::move(candidate), {now, now, now});
+                    if (cb.cancelled()) throw Error{409, "cancelled", "Request cancelled."};
+                    next = queue.continue_choice(job);
+                    reservation.pending = false;
                 } else if (response) reply(*response, body);
             });
+            if (reservation.close()) error = Error{409, "cancelled", "Request cancelled."};
             if (error) {
                 if (response) reject(*response, *error);
                 else if (writable) output->fail(*error);
@@ -879,6 +947,45 @@ struct Service {
     }
 };
 }
+
+#ifdef AE_HTTP_QUEUE_TEST
+namespace detail {
+// Exercise the exact interleaving without socket timing or test hooks in
+// the runtime: a successful first turn has released GPU work, but its
+// terminal output has not yet finished and the next turn is not runnable.
+void test_choice_handoff() {
+    auto require = [](bool ok, const char* message) {
+        if (!ok) throw std::runtime_error(message);
+    };
+    Options options;
+    Queue queue(options);
+    Call call{Api::chat, {}};
+    call.choices = std::make_shared<Choices>();
+    call.choices->count = 2;
+    const auto now = Clock::now();
+    auto first = queue.admit(std::move(call), {now, now, now});
+    require(queue.acquire(first, [] { return false; }), "first choice admission");
+    Completion result;
+    result.reason = "stop";
+    result.generated.push_back(1);
+    queue.release(first, result, 0, nullptr, true);
+    require(queue.health()["active"] == 0 && queue.health()["queued"] == 1,
+            "handoff lost its logical admission");
+    const auto& id = first->call.choices->id;
+    require(!queue.cancel(id, "guest") && queue.cancel(id, "local"), "handoff lost owner cancellation");
+    bool cancelled = false;
+    try { queue.continue_choice(first); }
+    catch (const Error& e) { cancelled = e.status == 409 && e.code == "cancelled"; }
+    require(cancelled && queue.abandon_choice(first), "cancelled handoff started another turn");
+    result.reason = "cancelled"; // A subsequent transport cleanup is idempotent.
+    queue.release(first, result, 0, nullptr);
+    const auto total = queue.stats("local");
+    require(queue.health()["queued"] == 0 && !queue.cancel(id, "local") &&
+            total["completed"] == 1 && total["cancelled"] == 0 && total["output_tokens"] == 1,
+            "handoff cleanup leaked a reservation or accounted the same turn twice");
+}
+} // namespace detail
+#endif
 
 void read_clients(Options& options, std::string_view json) {
     // Parser messages can contain the input. Never print credential material.
