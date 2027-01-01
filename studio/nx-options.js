@@ -11,13 +11,21 @@ const nxOpt = (() => {
     const toMiB = b => Math.ceil(b / 2**20);
     const modelOf = s => s.plan?.model_id || s.capabilities.model_id;
     const qwenWeights = {iq3_xxs:'IQ3_XXS · 实验', q6_k_xl:'Q6_K_XL'};
-    const weightLabel = plan => qwenWeights[plan?.variant] || '';
+    const modelWeights = {...qwenWeights, flash_q8g_iq3_s:'Q8G IQ3_S · 实验'};
+    const weightLabel = plan => modelWeights[plan?.variant] || (plan?.model_id === FLASH ? 'Q8G · 实验' : '');
     const mtpLabel = p => p.mtp_max ? (p.adaptive_mtp ? '自动 · 最多 ' : '固定 ') + num(p.mtp_max) + ' 步' : '关闭';
     // Trust the native plan, validated headers or a verified download, never the file name.
     function weightVariant(s,c) {
         if (!c.weights) return;
         return (c.weights === s.config.weights && (s.plan?.variant || s.capabilities.variant)) ||
             nxGuide.checkedVariant(c) || nxModels.lookup(s,c.weights)?.variant || s.download?.variants?.find(v => v.status === 'ready' && v.folder === c.weights)?.variant;
+    }
+    function selectedModel(s, c = s.config) {
+        if (!c.weights) return null;
+        return (c.weights === s.config.weights && modelOf(s)) ||
+            nxGuide.checkedModel(c) || nxModels.lookup(s,c.weights)?.model_id ||
+            s.download?.variants?.find(v => v.status === 'ready' && v.folder === c.weights)?.model_id ||
+            (weightVariant(s,c) === 'flash_q8g_iq3_s' ? FLASH : null);
     }
     const isIQ3XXS = (s, c = s.config) => weightVariant(s,c) === 'iq3_xxs';
     const rtLimit = s => s.capabilities.flash_rt_context_max || 16384;
@@ -290,6 +298,8 @@ const nxOpt = (() => {
     }
     function pinIssue(s,c) {
         if (c.pinned_mib > c.ram_mib) return '锁页内存已超出总内存上限，请调低锁页内存。';
+        if (c.pinned_mib === 0 && selectedModel(s,c) === FLASH)
+            return 'Flash Next 的 GPU 专家搬运需要非零锁页额度。请在 RAM 上限内设置锁页内存，再由引擎核算实际最低值。';
         if (c.pinned_mib === 0 && (Object.hasOwn(qwenWeights,weightVariant(s,c)) || nxGuide.checkedModel(c) === QWEN ||
             (c.weights && c.weights === s.config.weights && modelOf(s) === QWEN)))
             return 'Qwen4 传输词嵌入需要锁页内存。请在内存上限内设置非零额度，可先用 128 MiB。';
@@ -297,17 +307,23 @@ const nxOpt = (() => {
     }
     // The helper split must parse before a quote; the engine owns every other bound.
     function problem(s, c) {
-        const caps = s.capabilities, id = c.weights === s.config.weights ? modelOf(s) : null;
+        const caps = s.capabilities, id = selectedModel(s,c);
         if (!caps.engine) return '未检测到本机引擎。请用 --ae 指定安装的程序。';
         if (!caps.server) return '当前引擎未启用本地服务，无法预览或启动。';
         if (!c.weights?.trim()) return caps.pick_weights ? '请选择本机 GGUF 文件或分片目录。' : '请粘贴模型完整路径，或用 --weights 指定权重。';
-        if (!c.gpus.length) return '至少选择一张显卡，最多可选四张。';
+        if (!c.gpus.length) return id === FLASH ?
+            'Studio 的 Flash 推荐需要显卡。无 NVIDIA CUDA 设备时可从命令行用 ae run <权重目录> --cpu 试用。' :
+            '至少选择一张显卡，最多可选四张。';
         const pin = pinIssue(s,c);
         if (pin) return pin;
         if (isIQ3XXS(s,c)) {
             if (c.gpus.length > 1) return 'IQ3 实验档请只选一张显卡，或比较推荐方案后填入单卡配置。';
             if (c.parallel !== 1) return 'IQ3 实验档需要单路运行，请将并发路数改为 1，或选择「日常 8K」。';
         }
+        if (id === FLASH && (c.parallel !== 1 && !(c.parallel === 2 && c.inference?.duet))) {
+            return 'Flash Next 默认单路。双流须在预览通过后单独启用图与断点中的 RT 双流选项。';
+        }
+        if (id === FLASH && c.kv_pool_tokens) return 'Flash Next 使用独立历史，请将共享 KV 池设为 0。';
         if (c.gpus.some(g => !s.devices.some(d => d.gpu === g.gpu))) return '已选显卡不可用，请重新探测并选择设备。';
         if (c.inference && 'stage_cuts' in c.inference) {
             const v = c.inference;
@@ -723,7 +739,7 @@ const nxOpt = (() => {
         'ternary-bonsai-2-2b':{disk:'二选一 · 409 或 521 MiB', format:'Ternary Bonsai 2 · PTQ1_0 约 409 MiB，Q2_0 约 521 MiB。每次只选一个文件。单卡纯文本，无草稿。',
             examples:[[1024, null, '单卡 CUDA · 命令示例', 'PTQ1_0 单路 4,096，预填 128 行。仅 FP32 KV 缓存就需 96 MiB，另计权重、状态和工作区。']],
             note:'每路每 token 需要 24 KiB KV 缓存。上下文扩大到 256K 时，每一路仅缓存就要 6 GiB。'},
-        [FLASH]:{disk:'两片 · 78.09 GiB', format:'Qwen3.8 · rSalone GSQ-RCO IQ3_S。选择同时含主权重和 PLE 分片的目录。支持工具回传。单流 Graph 可试自适应 KV，双卡 RT 可申请双流交错，双流保留 FP32 历史。',
+        [FLASH]:{disk:'主权重与 PLE · 78.09 GiB', format:'Qwen3.8 · rSalone GSQ-RCO Q8G IQ3_S。请将同一发布的主权重和匹配 PLE 放在独立目录。建议先以严格单路、FP32 历史预览部署。RT Q4_0 草稿是可选独立权重，首次部署不必准备。',
             examples:[[16384, 3072, 'V100 32 GiB · 实测', '单路 16,384，预填 2,048 行。计划显存 15.95 GiB，锁页 64 MiB，主机断点限额 640 MiB。']],
             note:'主机断点可让请求交错生成。两份历史共用断点额度，单份可暂存的长度见本机预览。工具调用由外部客户端处理。'},
     };
@@ -733,7 +749,7 @@ const nxOpt = (() => {
         const room = fmt.finite(free) ? Math.max(0, Math.floor(free / 2**20) - c.reserve_mib) : Infinity;
         const cap = device && Math.min(grant.vram_mib, room), ram = c.ram_mib;
         const bytes = x => mem(x * 2**20);
-        const selected = c.weights === s.config.weights && s.capabilities.model_id;
+        const selected = selectedModel(s,c);
         nx.modal({title:'模型与实验性功能', sec:'MODELS', wide:true, body:html`
             <p class="note" style="margin-top:0">卡片标注 GGUF 磁盘大小。下方按单卡样例的限额对比，实际需求请用本机权重预览预算。</p>
             <div class="seg" id="op-models">${Object.keys(CATALOG).map(id => html`<button type="button" data-model="${id}">${modelName(id)}${experimental(id) ? html` <small class="faint">实验</small>` : ''}</button>`)}</div>
@@ -743,7 +759,7 @@ const nxOpt = (() => {
             const m = CATALOG[id];
             for (const b of $('op-models').children) b.setAttribute('aria-pressed', b.dataset.model === id);
             const iq3 = id === QWEN && s.download?.variants?.some(v => v.variant === 'iq3_xxs');
-            write('op-model-detail', html`<div class="row between"><b>${name(id)}</b><span class="tag">${iq3 ? nxDownload.sizes(s.download) : m.disk}</span></div>
+            write('op-model-detail', html`<div class="row between"><b>${name(id)}</b><span class="tag">${id === FLASH && nxDownload.supports(s.download, FLASH) ? nxDownload.sizes(s.download, FLASH) : iq3 ? nxDownload.sizes(s.download) : m.disk}</span></div>
                 <p class="note">${m.format}</p>
                 ${iq3 ? html`<p class="note">UD-IQ3_XXS · 实验性单卡方案。适合显存有限的设备，支持 Boost 和 MTP。下方实测使用 Q6。</p>` : ''}
                 ${fmt.finite(cap) ? html`<p class="small">主卡 ${fmt.gpu(device)} · ${fmt.finite(free) ? '扣除预留后最多' : '限额'} ${bytes(cap)}${fmt.finite(ram) ? ' · 内存限额 ' + bytes(ram) : ''}</p>` : ''}
@@ -755,9 +771,10 @@ const nxOpt = (() => {
                         <p class="note">${text}</p>${gaps.length ? html`<p class="note warn">相比样例限额，${gaps.join('，')}。</p>` : ''}</div>`;
                 })}
                 <p class="note">${m.note}</p>
-                ${id === QWEN && s.download ? html`<button type="button" class="b sm pri" id="op-model-download">${ic('down')} ${nxDownload.label(s.download)}</button>` : ''}`);
+                ${id === FLASH ? html`<p class="note">不启用自动 RT 下载。没有可用 NVIDIA 显卡时，可在命令行使用 <code>ae run &lt;权重目录&gt; --cpu</code>，先用 <code>--plan</code> 检查主存上限；不代表 Studio 已支持 CPU 部署。</p>` : ''}
+                ${nxDownload.supports(s.download, id) ? html`<button type="button" class="b sm pri" id="op-model-download">${ic('down')} ${id === FLASH ? '准备 Flash Next 权重' : '准备 Qwen4 权重'}</button>` : ''}`);
             const dl = $('op-model-download');
-            if (dl) dl.onclick = () => nxDownload.open();
+            if (dl) dl.onclick = () => nxDownload.open(id);
         }
         $('op-models').onclick = event => {
             const b = event.target.closest('[data-model]');
@@ -980,7 +997,7 @@ const nxOpt = (() => {
             wire && ['状态交接', `${mem(record.handoff_bytes)} → ${mem(wire)} · ${fmt.dec(record.handoff_ms, 1)} ms`]].filter(Boolean);
     }
 
-    return {QWEN, FLASH, BONSAI, WINDOWS, REPLICAS, get, custom, priced, mixed, flashBoost, tier, summary, cpuSummary, settings, draftSettings, kvIssue,
+    return {QWEN, FLASH, BONSAI, WINDOWS, REPLICAS, selectedModel, get, custom, priced, mixed, flashBoost, tier, summary, cpuSummary, settings, draftSettings, kvIssue,
         precision, performanceIssue, performanceHint, adapt, wideIssue, clearWide, clearStageCuts, problem, replicaParallel, replicaLabel, replicaIssue,
         helperOn, volta, needsPhase, constraint, cutIssue, pilot, bridge, helperOptions, cutLabel, cutsValid, sameCuts, cutDialog,
         title, available, policySettings, name, experimental, modelOf, weightLabel, mtpLabel, isIQ3XXS, pinIssue, hostWeights, status, storage, comparison, cost, duetFacts, timing,

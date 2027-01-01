@@ -123,10 +123,10 @@ const app = (() => {
         if (!response.ok || !data) throw Error(data?.error?.message || `管理端未响应预期数据（HTTP ${response.status}）。`);
         return data;
     }
-    async function download(mode, parent, source) {
+    async function download(mode, parent, source, variant) {
         const data = await request('download', {
             method:'POST', headers:{'Content-Type':'application/json', 'X-Studio-CSRF':state.csrf},
-            body:JSON.stringify({mode,parent,source}), signal:AbortSignal.timeout(15000)
+            body:JSON.stringify({mode,parent,source,variant}), signal:AbortSignal.timeout(15000)
         });
         if (mode !== 'inspect' && state) {
             poll?.abort();
@@ -280,7 +280,7 @@ const app = (() => {
         if (button.hasAttribute('data-diag')) diagnostics();
         if (button.hasAttribute('data-retry')) sync();
         if (button.hasAttribute('data-capacity')) models.open(state?.config,state);
-        if (button.hasAttribute('data-qwen')) qwenDownload.open();
+        if (button.hasAttribute('data-qwen')) qwenDownload.open(button.dataset.qwen || undefined);
         if (button.hasAttribute('data-clear-task')) {
             dismissed = state?.task?.id;
             write('task-bar','');

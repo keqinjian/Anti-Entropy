@@ -69,7 +69,7 @@ $ae = if (Test-Path .\bin\ae.exe) { '.\bin\ae.exe' } else { '.\out\studio\ae.exe
 <details>
 <summary>实验性功能 · 其他模型</summary>
 
-这些模型的适配仍在进行。请自行准备权重，按下表选择入口。
+这些模型的适配仍在进行。Flash Next 的已验证权重可通过 Studio 下载并预览推荐配置；其他模型请自行准备权重，按下表选择入口。
 
 | 模型 | 测过的权重 | 可用入口 |
 |---|---|---|

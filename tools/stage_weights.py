@@ -6,10 +6,10 @@ import shutil
 
 if __package__:
     from .local_lock import exclusive
-    from .studio_weights import VARIANTS, shards
+    from .studio_weights import VARIANTS, folder_name, shards
 else:
     from local_lock import exclusive
-    from studio_weights import VARIANTS, shards
+    from studio_weights import VARIANTS, folder_name, shards
 
 
 def stage(source, target, files):
@@ -53,6 +53,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if not args.destination.is_dir():
         parser.error("Mount the destination volume first.")
-    folder = "Qwen4-35B-A3B-" + VARIANTS[args.variant]
+    folder = folder_name(args.variant)
     nested = args.source / folder
     stage(nested if nested.is_dir() else args.source, args.destination / folder, shards(args.variant))

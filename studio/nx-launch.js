@@ -24,7 +24,8 @@ const nxLaunch = (() => {
         }).finally(() => { pending = null; });
     }
     // Match the host's RAM headroom. Q6 can split layers, IQ3 needs one GPU.
-    function defaults(s, weights = '', variant) {
+    function defaults(s, weights = '', variant, modelId) {
+        const flash = modelId === nxOpt.FLASH || variant === 'flash_q8g_iq3_s';
         const host = s.host, reserve = 256;
         const free = Math.floor(host.available_bytes / 2**20);
         const ram = host.available_bytes == null ? Math.min(16384, Math.floor((host.ram_bytes ?? 32 * 2**30) / 2**21)) :
@@ -36,12 +37,13 @@ const nxLaunch = (() => {
             const room = Math.max(nxDeploy.gpuRoom(d, reserve), Math.min(previous, Math.floor(d.vram_bytes / 2**20) - reserve));
             return {gpu:d.gpu, sm:d.sm || 0, vram_mib:room};
         })
-            .filter(d => d.vram_mib > 0)
+            .filter(d => d.vram_mib > 0 && (!flash || d.sm >= 70))
             .sort((a,b) => (b.sm >= 70) - (a.sm >= 70) || b.vram_mib - a.vram_mib || b.sm - a.sm);
         const gpus = [];
         let total = 0;
         for (const {gpu, sm, vram_mib} of cards) {
-            if (gpus.length && (variant !== 'q6_k_xl' || sm < 70 || gpus.length === 4 || total >= 30 * 1024)) break;
+            if (gpus.length && (flash ? gpus.length >= 2 :
+                variant !== 'q6_k_xl' || sm < 70 || gpus.length === 4 || total >= 30 * 1024)) break;
             gpus.push({gpu, vram_mib});
             total += vram_mib;
         }
@@ -103,15 +105,15 @@ const nxLaunch = (() => {
     async function prepare(s, config, custom) {
         const report = await step('check_weights', {weights:config.weights}, '正在检查权重和分片…');
         if (report.status !== 'ok') throw Error(report.message);
-        if (!custom) config = defaults(s, config.weights, report.variant);
+        if (!custom) config = defaults(s, config.weights, report.variant, report.model_id);
         const issue = nxOpt.problem(s, config);
         if (issue) throw Error(issue);
         let title = custom ? '指定资源' : '自动分配';
-        if (report.model_id === nxOpt.QWEN && s.capabilities.recommend && config.parallel === 1 &&
+        if ([nxOpt.QWEN, nxOpt.FLASH].includes(report.model_id) && s.capabilities.recommend && config.parallel === 1 &&
             config.goal === 'balanced' && !nxOpt.custom(config) && config.codec_policy === 'baseline' && config.kv_format === 'f32') {
             const result = await step('recommend', {config}, '正在比较可用显存、主存和推理方案…');
             const rows = result.recommendations.filter(r => r.ok && within(r.config, config, custom));
-            const pick = rows.find(r => r.kind === 'fast' && nxOpt.mixed(r.config)) ||
+            const pick = (report.model_id === nxOpt.QWEN && rows.find(r => r.kind === 'fast' && nxOpt.mixed(r.config))) ||
                 rows.find(r => r.kind === 'balanced') || rows[0];
             if (pick) {
                 config = {...pick.config, port:config.port};
@@ -129,6 +131,8 @@ const nxLaunch = (() => {
                 '预算不足，正在按' + title + ' 重新预览…');
         }
         if (!nx.state.plan) throw Error('没有收到有效的预算方案，请重新预览。');
+        if ((report.model_id === nxOpt.FLASH || (report.model_id && nx.state.plan.model_id)) && nx.state.plan.model_id !== report.model_id)
+            throw Error('预算方案与已核对的模型不一致，请重新选择权重。');
         nxDeploy.apply(null);
         return title;
     }

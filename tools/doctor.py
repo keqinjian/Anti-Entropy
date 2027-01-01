@@ -251,7 +251,7 @@ def windows_memory():
     return {}
 
 
-def inventory(raw, *, variant="q6_k_xl"):
+def inventory(raw, *, variant="q6_k_xl", model_id="qwen4-35b-a3b"):
     host = json.loads(raw)
     cards = []
     for row in host["devices"]:
@@ -264,6 +264,16 @@ def inventory(raw, *, variant="q6_k_xl"):
         cards.append(card)
     details = dict(physical_cores=number(host["physical_cores"]), ram_mib=number(host["ram_bytes"]) >> 20,
                    available_mib=number(host["available_bytes"]) >> 20, devices=cards)
+    if model_id == "qwen3.8-flash-next-q8g":
+        try:
+            if __package__:
+                from .studio_recommend import flash_readiness
+            else:
+                from studio_recommend import flash_readiness
+        except ImportError:
+            return check("devices", "warning", "未找到 Flash Next 推荐模块，请完整解压工具目录。", **details)
+        advice = flash_readiness(host, host["devices"])
+        return check("devices", advice["status"], advice["message"], **details)
     if not cards:
         if host.get("cuda") == "cpu_build":
             return check("devices", "blocked", "当前为 CPU 构建。请使用启用 CUDA 的 Windows 预览包。", **details)
@@ -279,7 +289,7 @@ def inventory(raw, *, variant="q6_k_xl"):
     return check("devices", advice["status"], advice["message"], **details)
 
 
-def engine_checks(engine, *, variant="q6_k_xl", explicit_ae=False):
+def engine_checks(engine, *, variant="q6_k_xl", model_id="qwen4-35b-a3b", explicit_ae=False):
     if local_service is None:
         yield check("engine", "blocked", "缺少主机检查模块。请完整解压工具目录，已跳过原生命令。")
         return
@@ -311,7 +321,7 @@ def engine_checks(engine, *, variant="q6_k_xl", explicit_ae=False):
         else:
             yield check(stage, "ok", "引擎可启动，包含工作台所需功能。", **fields)
         stage = "devices"
-        yield inventory(native(engine, "devices", env), variant=variant)
+        yield inventory(native(engine, "devices", env), variant=variant, model_id=model_id)
     except RuntimeError:
         yield check(stage, "blocked", "已暂停原生命令。请检查 PAUSE-CUDA、UPDATE-SOURCE 关联及进程是否至少可用两个逻辑 CPU。"
                                   "若升级来源无法核实，仅在手工确认主机正常及旧安装确实已不存在或已核实来源后，"
@@ -326,14 +336,14 @@ def engine_checks(engine, *, variant="q6_k_xl", explicit_ae=False):
         yield check(stage, "blocked", "无法识别引擎返回的版本或设备清单。请使用与此工作台配套的引擎。")
 
 
-def weights_check(path, *, require_qwen4=False):
+def weights_check(path, *, require_qwen4=False, require_recommendable=False):
     try:
         if __package__:
-            from . import gguf_qwen4
+            from . import gguf_qwen4, gguf_flash
             from .gguf_files import gguf_files
             from .studio_weights import VARIANTS, shards
         else:
-            import gguf_qwen4
+            import gguf_qwen4, gguf_flash
             from gguf_files import gguf_files
             from studio_weights import VARIANTS, shards
     except ImportError:
@@ -355,9 +365,12 @@ def weights_check(path, *, require_qwen4=False):
             kind, size = expected
             named.add(kind)
             if length != size:
-                return check("weights", "blocked", "预览版 Qwen4 分片大小不符。请保留已有文件并检查下载进度与版本。")
+                family = "Flash Next" if kind == gguf_flash.VARIANT else "Qwen4"
+                return check("weights", "blocked", f"预览版 {family} 分片大小不符。请保留已有文件并检查下载进度与版本。")
         details = dict(shards=len(files), total_mib=sum(length for _, length in parts) >> 20)
-        if variant := gguf_qwen4.identify(parts, required=require_qwen4 or bool(named)):
+        # The download catalog now contains both families. A known Flash
+        # filename is not a request to validate it against the Qwen4 layout.
+        if variant := gguf_qwen4.identify(parts, required=require_qwen4 or bool(named & gguf_qwen4.LAYOUTS.keys())):
             if named and named != {variant}:
                 return check("weights", "blocked", "Qwen4 分片名称与实际量化版本不符。请核对下载来源。")
             count = len(gguf_qwen4.LAYOUTS[variant])
@@ -365,6 +378,15 @@ def weights_check(path, *, require_qwen4=False):
             message = f"Qwen4 35B A3B {label} 元数据和 {count} 个张量布局通过检查。未计算完整哈希。"
             return check("weights", "ok", message, model_id="qwen4-35b-a3b", quantization=label, variant=variant,
                          nextn=True, tensors=count, **details)
+        if gguf_flash.identify(parts, required=gguf_flash.VARIANT in named):
+            if named and named != {gguf_flash.VARIANT}:
+                return check("weights", "blocked", "Flash Next 分片名称与实际权重布局不符。请核对下载来源。")
+            count = len(gguf_flash.MAIN_TENSORS) + 1
+            return check("weights", "ok", f"Flash Next Q8G IQ3_S 元数据、{count} 个张量布局和独立 PLE 分片通过检查。未计算完整哈希，实际部署仍需引擎预览。",
+                         model_id=gguf_flash.MODEL_ID, quantization="Q8G IQ3_S", variant=gguf_flash.VARIANT,
+                         nextn=False, tensors=count, **details)
+        if require_recommendable:
+            return check("weights", "blocked", "自动推荐仅支持已识别的 Qwen4 或 Flash Next Q8G IQ3_S 布局。其他模型请使用手动预览。", **details)
         return check("weights", "ok", "文件头和分片编号检查通过。请在手动预览中确认模型兼容性。", **details)
     except gguf_qwen4.Incompatible as error:
         return check("weights", "blocked", str(error))
@@ -400,7 +422,7 @@ def diagnose(ae=None, weights=None):
     weight = weights_check(weights) if weights is not None else {}
     try:
         checks.extend(engine_checks(ae or find_engine(), variant=weight.get("variant", "q6_k_xl"),
-                                    explicit_ae=ae is not None))
+                                    model_id=weight.get("model_id", "qwen4-35b-a3b"), explicit_ae=ae is not None))
     except OSError:
         checks.append(check("engine", "blocked", "无法检查引擎或运行库。请确认文件位置和读取权限。"))
     if os.name == "nt" and not any("ram_mib" in row for row in checks):

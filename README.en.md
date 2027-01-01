@@ -69,7 +69,7 @@ This example allocates 44 GiB to GPU 0. For smaller cards, preview a configurati
 <details>
 <summary>Experimental models</summary>
 
-Bring your own weights for these models.
+Flash Next’s tested weights are available through the Studio downloader and deployment preview. Bring your own weights for other experimental models.
 
 | Model | Tested weights | Interfaces |
 |---|---|---|

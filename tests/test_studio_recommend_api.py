@@ -19,7 +19,7 @@ class RecommendApiTest(unittest.TestCase):
         ae.touch()
         model.touch()
         # The synthetic model has no tensors. Exercise that boundary separately.
-        metadata = patch.object(studio_server.doctor, "weights_check", return_value={"status": "ok"})
+        metadata = patch.object(studio_server.doctor, "weights_check", return_value={"status": "ok", "model_id": native.QWEN})
         self.check = metadata.start()
         self.addCleanup(metadata.stop)
         self.card = dict(gpu=1, pci="01:00.0", name="fixture", sm=89, vram_bytes=16 << 30)
@@ -75,7 +75,7 @@ class RecommendApiTest(unittest.TestCase):
         with patch.object(native, "probe_selected") as probe:
             task = self.submit("recommend", config=self.app.config)
         self.assertEqual((task["code"], task["message"]), ("invalid_weights", "wrong PLE layout"))
-        self.check.assert_called_once_with(Path(self.app.config["weights"]), require_qwen4=True)
+        self.check.assert_called_once_with(Path(self.app.config["weights"]), require_recommendable=True)
         probe.assert_not_called()
 
     def test_public_projection_excludes_private_identity_and_draft(self):
@@ -172,6 +172,100 @@ class RecommendApiTest(unittest.TestCase):
             self.assertEqual(rows[0]["error"]["code"], "unsupported_model")
             self.assertFalse(any(r["ok"] for r in rows))
             self.assertIsNone(self.app.plan)
+
+    def test_flash_recommendation_requires_recognized_metadata_and_native_plan(self):
+        request = self.app.config
+        self.check.return_value = dict(status="ok")
+        with patch.object(native, "probe_selected") as probe:
+            self.assertEqual(self.submit("recommend", config=request)["code"], "unsupported_model")
+            probe.assert_not_called()
+        self.check.return_value = dict(status="ok", model_id=native.FLASH, variant="flash_q8g_iq3_s")
+        with (patch.object(native, "probe_selected", return_value=([self.card], "--kv-format f32")),
+              patch.object(native, "preview", return_value=dict(model_id=native.QWEN)),
+              patch.object(self.app, "placements") as placement,
+              patch.object(native, "Service") as service):
+            task = self.submit("recommend", config=request)
+        self.assertEqual(task["status"], "done", task)
+        self.assertFalse(any(row["ok"] for row in task["result"]["recommendations"]))
+        self.assertTrue(all(row["error"]["code"] == "unsupported_model"
+                            for row in task["result"]["recommendations"]))
+        self.assertIsNone(self.app.plan)
+        placement.assert_not_called()
+        service.assert_not_called()
+
+    def test_flash_native_preview_does_not_enter_qwen_fast_or_measurement_paths(self):
+        self.check.return_value = dict(status="ok", model_id=native.FLASH, variant="flash_q8g_iq3_s")
+        cfg = dict(self.app.config, context=8192)
+        def plan(cmd, **kwargs):
+            def value(flag, default=0):
+                return int(cmd[cmd.index(flag) + 1]) if flag in cmd else default
+            # A streamed, conservative allocator fixture. Native plans, not
+            # pre-estimated speeds, approve individual candidates.
+            budget = value("--vram-mib") << 20
+            context = value("--context")
+            return dict(model_id=native.FLASH, matmul="strict", parallel=1,
+                        context_per_lane=context, kv_pool_tokens=0, kv_format="f32",
+                        prefill_window=512, vram_bytes=budget,
+                        stages=[dict(gpu=1, begin=0, end=48, bytes=budget, slots=80)],
+                        host_weights=1 << 30, state_and_work_bytes=64 << 20,
+                        pinned_bytes=0, peak_pinned_bytes=0, peak_host_bytes=1088 << 20,
+                        codec_policy="baseline", graph=False, sgemm=True,
+                        mtp_max=0, lookup_max=0, flash_checkpoint_bytes=0,
+                        flash_draft_bytes=0, max_expert_h2d_per_step=1000,
+                        resident_expert_layers=0, expert_full_bytes=40 << 30,
+                        expert_cache_bytes=budget // 2)
+        with (patch.object(native, "probe_selected", return_value=([self.card], "--kv-format f32")),
+              patch.object(native, "preview", side_effect=plan),
+              patch.object(self.app, "placements") as placement,
+              patch.object(self.app, "measurements") as measure,
+              patch.object(studio_server.studio_recommend, "recommend") as qwen_recommend,
+              patch.object(native, "Service") as service):
+            task = self.submit("recommend", config=cfg)
+            self.assertEqual(task["status"], "done", task)
+            rows = task["result"]["recommendations"]
+            self.assertEqual([r["kind"] for r in rows], ["balanced", "fast", "economy"])
+            self.assertTrue(rows[0]["ok"], rows)
+            self.assertTrue(all(r["model_id"] == native.FLASH for r in rows))
+            for row in rows:
+                if row["ok"]:
+                    self.assertEqual(row["plan"]["model_id"], native.FLASH)
+                    self.assertLessEqual(row["config"]["gpus"][0]["vram_mib"], cfg["gpus"][0]["vram_mib"])
+                    self.assertEqual(row["config"]["context"], cfg["context"])
+            self.assertIsNone(self.app.plan)
+            self.assertEqual(self.submit("start", config=rows[0]["config"])["code"], "preview_required")
+        placement.assert_not_called()
+        measure.assert_not_called()
+        qwen_recommend.assert_not_called()
+        service.assert_not_called()
+
+    def test_flash_cli_fast_can_use_larger_pin_budget_when_balanced_does_not_fit(self):
+        self.check.return_value = dict(status="ok", model_id=native.FLASH, variant="flash_q8g_iq3_s")
+        def plan(cmd, **kwargs):
+            def value(flag):
+                return int(cmd[cmd.index(flag) + 1])
+            if value("--pinned-mib") < 128:
+                raise native.Error("engine_error", "ae: Flash resource budgets cannot fit this configuration")
+            gpu = value("--gpu")
+            budget = value("--vram-mib") << 20
+            return dict(model_id=native.FLASH, matmul="strict", parallel=1,
+                        context_per_lane=value("--context"), kv_pool_tokens=0, kv_format="f32",
+                        prefill_window=512, vram_bytes=budget,
+                        stages=[dict(gpu=gpu, begin=0, end=48, bytes=budget, slots=80)],
+                        host_weights=1 << 30, state_and_work_bytes=128 << 20,
+                        pinned_bytes=128 << 20, peak_pinned_bytes=128 << 20, peak_host_bytes=1152 << 20,
+                        codec_policy="baseline", graph=False, sgemm=True,
+                        mtp_max=0, lookup_max=0, flash_checkpoint_bytes=0,
+                        flash_draft_bytes=0, expert_full_bytes=40 << 30, expert_cache_bytes=budget // 2)
+
+        with (patch.object(native, "probe_selected", side_effect=lambda ae, cfg, devices, _: (devices, "--kv-format f32")),
+              patch.object(native, "preview", side_effect=plan) as preview):
+            state = self.cli("--recommend", "fast", "--recommend-gpu", "1", "--pinned-mib", "256")
+        self.assertGreaterEqual(preview.call_count, 2)
+        self.assertEqual(state["capabilities"]["model_id"], native.FLASH)
+        self.assertEqual(state["config"]["pinned_mib"], 256)
+        self.assertIn("已填入 Flash Next", state["diagnostics"][0]["message"])
+        self.assertIsNone(state["plan"])
+        self.assertIsNone(state["task"])
 
     def test_replacement_does_not_stop_busy_service(self):
         svc = self.app.service = Mock(incarnation="current", capture=None)
@@ -312,7 +406,7 @@ class RecommendApiTest(unittest.TestCase):
             self.assertEqual(prefill.call_args.args[0].recommend, "balanced")
 
     def test_iq3_single_gpu_keeps_mtp_and_skips_q6_only_trials(self):
-        self.check.return_value = dict(status="ok", variant="iq3_xxs")
+        self.check.return_value = dict(status="ok", model_id=native.QWEN, variant="iq3_xxs")
         self.app.caps["engine"] = "fixture +server +cublas"
         self.card["sm"] = 75
         probed = [self.card], "--kv-format f32 guarded staged bunny-service-v2 qwen-stream-boost --prefill-helper"

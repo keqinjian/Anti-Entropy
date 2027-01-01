@@ -32,8 +32,8 @@ const models = (() => {
             note:'每路每 token 需要 24 KiB KV 缓存。上下文扩大到 256K 时，每一路仅缓存就要 6 GiB。'
         },
         'qwen3.8-flash-next-q8g': {
-            title:'Flash Next Q8G', disk:'两片 · 78.09 GiB',
-            format:'Qwen3.8 · rSalone GSQ-RCO IQ3_S。选择同时含主权重和 PLE 分片的目录。支持工具回传。单流 Graph 可试自适应 KV，双卡 RT 可申请双流交错，双流保留 FP32 历史。',
+            title:'Flash Next Q8G', disk:'主权重与 PLE · 78.09 GiB',
+            format:'Qwen3.8 · rSalone GSQ-RCO Q8G IQ3_S。请将同一发布的主权重和匹配 PLE 放在独立目录。建议先以严格单路、FP32 历史预览部署。可选 RT Q4_0 草稿需独立准备。',
             // docs/flash.md, V100 repeated tool calls
             examples:[
                 [16384,3072,'V100 32 GiB · 实测','单路 16,384，预填 2,048 行。计划显存 15.95 GiB，锁页 64 MiB，主机断点限额 640 MiB。']
@@ -75,7 +75,8 @@ const models = (() => {
             const m = catalog[id];
             for (const button of el('model-list').querySelectorAll('[data-model]')) button.setAttribute('aria-pressed', button.dataset.model === id);
             write('model-detail',html`<h3>${name(id)}</h3><p>${m.format}</p>
-                ${id === primary && state?.download ? html`<button class="primary" data-qwen>${qwenDownload.label(state.download)}</button>` : ''}
+                ${qwenDownload.supports(state?.download, id) ? html`<button class="primary" data-qwen="${id}">${id === primary ? '准备 Qwen4 权重' : '准备 Flash Next 权重'}</button>` : ''}
+                ${id === 'qwen3.8-flash-next-q8g' ? html`<p>没有可用 CUDA 显卡时可在命令行使用 <code>ae run &lt;权重目录&gt; --cpu</code>，先用 <code>--plan</code> 检查预算。Studio 仍需可用 CUDA 显卡。</p>` : ''}
                 ${hasNumber(cap) ? html`<p class="local-budget">主卡 ${gpuName(device)} · ${hasNumber(free) ? '扣除预留后最多' : '限额'} ${bytes(cap)}
                     ${hasNumber(ram) ? ' · 内存限额 ' + bytes(ram) : ''}</p>` : ''}
                 ${m.examples.map(([vram,host,hardware,description]) => {

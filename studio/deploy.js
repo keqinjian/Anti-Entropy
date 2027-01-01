@@ -367,8 +367,19 @@ const deploy = (() => {
         if (prefill.enabled(app.state.config) && inference.mixed(app.state.config) && !inference.mixed(draft))
             inferenceNote ||= '分段设置已变，计算档已恢复日用。';
     }
-    function picked(path) {
+    function picked(path, modelId) {
+        if (path !== draft.weights) {
+            draft.inference = {};
+            draft.codec_policy = 'baseline';
+            draft.kv_format = 'f32';
+        }
         draft.weights = el('weights').value = path;
+        if (modelId === 'qwen3.8-flash-next-q8g') {
+            draft.parallel = 1; draft.kv_pool_tokens = 0;
+            draft.context = Math.min(draft.context, 262144);
+            draft.max_tokens = Math.min(draft.max_tokens, draft.context - 1);
+            fill();
+        }
         resetKv();
         changed();
         preview(app.state);

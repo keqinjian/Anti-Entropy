@@ -41,7 +41,7 @@ const nxQuick = (() => {
         if (nx.view === 'deploy' && (mode !== 'auto' || main.dataset.setup)) {
             nxDeploy.picked(weights);
         } else {
-            choice = {weights, variant:item?.variant};
+            choice = {weights, variant:item?.variant, model_id:item?.model_id};
             if (nx.view !== 'overview' || !nxFacts.canStart(nx.state)) show('auto');
         }
         nx.paint();
@@ -61,7 +61,7 @@ const nxQuick = (() => {
         const item = nxModels.lookup(s, weights);
         const checked = weights === s.config.weights && nxDeploy.current(s);
         const variant = choice?.variant || item?.variant || (checked && s.plan.variant);
-        const config = nxLaunch.defaults(s, weights, variant);
+        const config = nxLaunch.defaults(s, weights, variant, choice?.model_id || item?.model_id || (checked && s.plan.model_id));
         return {weights, item, config, display:checked ? s.config : config, checked};
     }
     function feedback() {
@@ -98,7 +98,7 @@ const nxQuick = (() => {
                 <div class="nq-kicker"><i class="tape"></i> ${verified ? '方案就绪 / READY' : '自动部署 / AUTO'}</div>
                 <h2 title="${title}">${title}</h2>
                 <div class="nq-description" title="${weights}">${weights ? subtitle :
-                    '选用已有 GGUF，或下载 Qwen4。Studio 会检查分片、分配资源并启动本机服务。'}</div>
+                    '选择已有 GGUF，或准备模型权重。Studio 会检查分片、预览预算并启动本机服务。'}</div>
                 ${select(s,weights)}
                 <div class="nq-metrics">
                     <span>${verified ? '已选显卡' : '预计使用'}<b>${cards.map(b => fmt.gpu(b.device)).join(' + ') || '未检测到显卡'}</b></span>

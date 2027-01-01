@@ -2,6 +2,16 @@
 
 [预览](preview.md)　[路线图](roadmap.md)　[验收](evaluation.md)
 
+<a id="studio-setup"></a>
+
+## 在 Studio 中准备和部署
+
+Flash Next 仍是实验性模型，当前目标为已验证的 Q8G IQ3_S 两片 GGUF 布局（共 78.09 GiB，第二片包含配套 PLE）。从 Studio 的模型下载入口显式选择 Flash Next，核对 [rSalone 固定版本](https://huggingface.co/rSalone/Qwen3.8-Flash-Next-GSQ-RCO-uncensored-q8g-GGUF/tree/148a8d27f94a3965e3acaf9044b15b49356ae839)、[许可](https://huggingface.co/rSalone/Qwen3.8-Flash-Next-GSQ-RCO-uncensored-q8g-GGUF/blob/148a8d27f94a3965e3acaf9044b15b49356ae839/LICENSE)、所需空间与文件校验值；已有权重则将两片放在同一目录，或选择其中一片。RT Q4_0 是可选草稿，不属于主模型的必需分片；另行准备并在专业配置选择，不能与其他模型的主权重混放。
+
+在模型库选择权重后使用「一键启动」或「预览自动方案」。自动推荐先核对分片与张量描述，以用户给定的设备与资源上限生成少量候选，再由原生 `ae serve --plan` 核对模型、分层驻留、窗口和内存。仅预览成功的方案可被选中；开始运行前仍须按当前设备和配置核对。静态推荐不等于速度实测，也不会自动试跑或下载草稿；初始配置保持单路、FP32 KV，未验证的双流和提前验证不自动加入。其它量化布局不因文件名相似而获得执行支持。
+
+Studio 自动推荐需要可用 NVIDIA GPU。仅 CPU 的设备仍可在已有 CPU 构建通过 `ae run DIR --cpu --cores N` 运行已验证布局；本次未增加 Studio CPU 服务入口。参见[纯 CPU 实验档](#实验性纯-cpu-int8-激活)。首次实测 QuickTune、Qwen4 的专用硬件报价/算子标定和观测站分数不要用于 Flash 的静态推荐。
+
 ## M5bd · Flash 长文与异构双卡
 
 ### 先确定卡在哪一段

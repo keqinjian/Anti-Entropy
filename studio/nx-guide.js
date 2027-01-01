@@ -90,7 +90,8 @@ const nxGuide = (() => {
         const count = c.gpus.length, checked = report?.path === c.weights ? report : null;
         const valid = checked?.status === 'ok';
         const iq3 = nxOpt.isIQ3XXS(s,c);
-        const recommended = valid && report.model_id === nxOpt.QWEN && $('dp-recommend');
+        const flash = valid && report.model_id === nxOpt.FLASH;
+        const recommended = valid && [nxOpt.QWEN, nxOpt.FLASH].includes(report.model_id) && $('dp-recommend');
         const measurement = nxDeploy.hardwareFor(s,c);
         const firstMeasure = nxDeploy.needsMeasurement(s,c);
         const budgetHint = measurement?.demo ? '这是模拟数据。选择推荐方案后，可以继续调整预算再预览。' :
@@ -105,10 +106,10 @@ const nxGuide = (() => {
             (nxOpt.mixed(c) || !nxOpt.performanceIssue(c, s, nxOpt.QWEN));
         const titles = ['从哪里加载模型？','让哪些显卡参与？','为你的任务分配资源','最后核对一次'];
         const hints = [practice ? '使用示例文件完成演练。所有设备、速度和回复均为模拟数据。' :
-            '已有 GGUF 就选文件或整个分片目录。也可以直接下载 Qwen4 的两片权重。',
+            '已有 GGUF 就选文件或整个分片目录，也可以准备模型权重。Flash Next 需要匹配的主权重与 PLE。',
             iq3 ? 'IQ3 实验档使用单卡。选一张空闲显存充足的卡，给桌面和其他程序留些余量。' :
                 '先选空闲显存充足的卡。多卡时可调整顺序，第一张为主卡。拖动滑块给桌面和其他程序留些余量。',
-            iq3 ? 'IQ3 先用「日常 8K」单路。比较推荐方案时，留意主存权重、锁页上限和 MTP。' : recommended ? budgetHint :
+            flash ? 'Flash Next 建议先用日常单路，比较原生预算方案。可选 RT 草稿留待部署成功后配置。' : iq3 ? 'IQ3 先用「日常 8K」单路。比较推荐方案时，留意主存权重、锁页上限和 MTP。' : recommended ? budgetHint :
                 '先用日常 8K 跑通一条对话。处理长文可增大上下文，多人使用可增加并发，两者都会增加内存开销。',
             quick ? '推荐先用两轮本机任务比较首问和追问速度，再由你选择是否应用。也可以直接启动。' :
                 '计划显存是引擎预计使用的容量。确认后才会装载权重，装载完成即可发送消息。'];
@@ -117,7 +118,7 @@ const nxGuide = (() => {
         const previous = page > 1 ? button('back','上一步',false,nx.busy()) : '';
         const message = !valid && checked?.message;
         const problem = page === 2 && !count ? '至少选择一张显卡才能继续。' : page === 3 ? nxOpt.problem(s,c) : message;
-        const summary = page === 1 ? '核对分片与文件头，检查 Qwen4 张量布局。' :
+        const summary = page === 1 ? '核对分片、文件头与已支持的模型布局。' :
             page === 2 ? (count ? '主卡 · ' + primary(s,c) : '') : page === 3 ? (chosen ? '已填入 · ' + chosen : '预览后仍可调整') :
             tier + ' · ' + fmt.tokens(c.context) + ' 上下文 · ' + c.parallel + ' 路';
         const actions = [
@@ -206,7 +207,22 @@ const nxGuide = (() => {
         nx.act('check_weights',{weights:path}, task => {
             if (page !== 1 || nx.view !== 'deploy' || hidden || path !== nxDeploy.base(nx.state).weights) return;
             report = {path,...(task.status === 'done' ? task.result : {message:task.message})};
-            if (report.status === 'ok') move(2);
+            if (report.status === 'ok') {
+                if (report.model_id === nxOpt.FLASH) {
+                    const cfg = structuredClone(nxDeploy.base(nx.state));
+                    // A checked existing Flash configuration can keep an explicitly
+                    // chosen RT draft. A newly selected or stale Qwen config cannot.
+                    if (cfg.inference?.model_id !== nxOpt.FLASH) {
+                        cfg.inference = {}; cfg.codec_policy = 'baseline'; cfg.kv_format = 'f32';
+                        cfg.parallel = 1;
+                    } else if (!(cfg.inference.duet && cfg.parallel === 2)) cfg.parallel = 1;
+                    cfg.kv_pool_tokens = 0;
+                    cfg.context = Math.min(cfg.context, 262144);
+                    cfg.max_tokens = Math.min(cfg.max_tokens, cfg.context - 1);
+                    nxDeploy.apply(cfg);
+                }
+                move(2);
+            }
         });
     }
     function advance() {

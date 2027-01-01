@@ -19,7 +19,7 @@ const nxDeploy = (() => {
     const maxMib = d => Math.floor(d.vram_bytes / 2**20);
     const gpuRoom = (d, reserve) => Math.max(0,
         Math.floor(Math.min(d.vram_bytes, d.free_bytes ?? d.vram_bytes) / 2**20) - (reserve || 0));
-    const idOf = (s, c) => c.weights === s.config.weights ? nxOpt.modelOf(s) : null;
+    const idOf = (s, c) => nxOpt.selectedModel(s,c);
     const active = s => !['stopped','unloaded'].includes(s.service.status);
     const shorter = c => Math.min(c.context, Math.max(2048, c.max_tokens + 1, Math.floor(c.context / 2)));
     const savedBoost = s => clean(s) && s.task?.action === 'load_config' && s.task.status === 'done' ? s.task.result?.saved_boost : null;
@@ -62,6 +62,11 @@ const nxDeploy = (() => {
             if (Object.keys(c.inference || {}).length || c.codec_policy !== 'baseline' || c.kv_format !== 'f32')
                 review = '权重已更换，推理与驻留设置已恢复默认，历史精度已恢复 FP32。请重新预览。';
             Object.assign(c, {weights, inference:{}, codec_policy:'baseline', kv_format:'f32'});
+            if (nxOpt.selectedModel(nx.state,c) === nxOpt.FLASH) {
+                c.parallel = 1; c.kv_pool_tokens = 0;
+                if (c.context > 262144) c.context = 262144;
+                if (c.max_tokens >= c.context) c.max_tokens = Math.floor(c.context / 4);
+            }
         });
     }
     function readHelper(c) {
@@ -348,7 +353,7 @@ const nxDeploy = (() => {
     }
     function needsMeasurement(s,c) {
         // IQ3 prices a single native plan from capacity; a multi-card probe cannot improve it.
-        return !nxOpt.isIQ3XXS(s,c) && !hardwareFor(s,c) && !calibrationIssue(s,c) &&
+        return idOf(s,c) !== nxOpt.FLASH && !nxOpt.isIQ3XXS(s,c) && !hardwareFor(s,c) && !calibrationIssue(s,c) &&
             !(s.task?.action === 'calibrate' && s.task.status === 'error');
     }
     function guideRecommendation() {
@@ -480,14 +485,15 @@ const nxDeploy = (() => {
         nx.act('recommend', {config}, task => {
             if (task.status !== 'done' || nx.view !== 'deploy') return;
             if (!unchanged()) return retry();
-            const {recommendations:rows, hardware:hw} = task.result;
+            const {recommendations:rows, hardware:hw, model_id:modelId} = task.result;
             remember(hw);
             const fast = rows.find(r => r.ok && r.kind === 'fast'), pin = fast?.pin_offer;
-            const preferred = fast && nxOpt.mixed(fast.config) && nxGuide.boostPreferred() ? fast :
+            const flash = (modelId || rows[0]?.model_id || rows.find(r => r.ok)?.plan?.model_id || idOf(nx.state,config)) === nxOpt.FLASH;
+            const preferred = !flash && fast && nxOpt.mixed(fast.config) && nxGuide.boostPreferred() ? fast :
                 rows.find(r => r.ok && r.kind === 'balanced') || rows.find(r => r.ok);
-            const title = preset?.name || (rows.length === 3 ? 'Qwen4 · 三档推荐' : 'Qwen4 · 部署推荐');
+            const title = preset?.name || (flash ? 'Flash Next · 部署推荐' : rows.length === 3 ? 'Qwen4 · 三档推荐' : 'Qwen4 · 部署推荐');
             const dialog = nx.modal({title, sec:'PRTS', wide:true, body:html`
-                ${hw ? html`<div class="hw-readout">${measured(hw,config) ? html`
+                ${!flash && hw ? html`<div class="hw-readout">${measured(hw,config) ? html`
                     <div class="row"><b>${hw.demo ? '模拟数据' : '参考本机实测'}</b><span class="lab">${gpuOrder(hw.gpus)}</span></div>
                     ${readings(hw)}` : '按所选显卡和资源上限核算，本次未使用匹配的本机测量数据。'}</div>` : ''}
                 ${grant || pin ? html`<div class="dp-direct">
@@ -496,7 +502,7 @@ const nxDeploy = (() => {
                     <button class="b sm" type="button" data-compare-pin>${grant ? '恢复原锁页上限' : '预览直读方案'}</button>
                 </div>` : ''}
                 <div class="dp-offer-grid">${rows.map(r => offerCard(r, r === preferred))}</div>
-                <p class="note">各方案按单路和 FP32 历史核算。${rows.some(r => r.ok && nxOpt.mixed(r.config)) ?
+                <p class="note">各方案按单路和 FP32 历史核算。${flash ? 'Flash Next 为实验性支持；本次比较仅是预算预览，不代表实测速度。' : ''}${rows.some(r => r.ok && nxOpt.mixed(r.config)) ?
                     'Boost 使用混合精度预填，回答可能变化。' : ''}填入会替换表单里的高级设置，重新预览后才能启动。</p>`,
                 actions:[{label:'保留原设置'}, ...(preset ? [{label:'按原上限比较', run:() => unchanged() ? recommend() : retry()}] : [])]});
             $('nx-modal-body').onclick = event => {
@@ -987,12 +993,12 @@ const nxDeploy = (() => {
             ${iq3 ? html`<span class="tag" data-tone="warn">UD-IQ3_XXS · 实验</span>` :
                 id ? html`<span class="tag" data-tone="${nxOpt.experimental(id) ? 'warn' : 'ok'}">${nxOpt.name(id)}</span>` : ''}
             <span class="spacer"></span><span class="small faint ellipsis">${fmt.base(c.weights)}</span>`);
-        write('dp-offers', caps.recommend && (!id || id === nxOpt.QWEN) ? html`
+        write('dp-offers', caps.recommend && (!id || id === nxOpt.QWEN || id === nxOpt.FLASH) ? html`
             <div class="row between" style="margin-top:14px">
                 <button type="button" class="b sm" id="dp-recommend" ${attr('disabled', busy || !c.weights || !c.gpus.length)}>
                     ${ic('deploy')} ${c.gpus.length > 1 ? '比较推荐方案' : '比较三档推荐'}</button>
-                <span class="small muted">${!c.weights ? '请先选择 Qwen4 权重' : !c.gpus.length ? '请先选择显卡' :
-                    iq3 ? 'IQ3 · 单卡单路 · 支持 Boost 和 MTP' : '均衡 · 速度优先 · 节省资源'}</span>
+                <span class="small muted">${!c.weights ? '请先选择模型权重' : !c.gpus.length ? '请先选择显卡' :
+                    flash ? 'Flash Next · 严格单路 · 由引擎核算预算' : iq3 ? 'IQ3 · 单卡单路 · 支持 Boost 和 MTP' : '均衡 · 速度优先 · 节省资源'}</span>
             </div>` : '');
         write(root.querySelector('#dp-goal'), replicas ? html`<button type="button" aria-pressed="true" disabled>多副本 · 手动</button>` :
             caps.goals.map(g => html`<button type="button" data-goal="${g}" aria-pressed="${c.goal === g}" ${attr('disabled', busy)}>${L.goals[g] || g}</button>`));
@@ -1005,7 +1011,7 @@ const nxDeploy = (() => {
         const pin = nxOpt.pinIssue(s,c);
         write('dp-pin-note', pin ? html`<p class="note warn">${pin}
             <button type="button" class="b sm" data-adjust-pin>调整锁页上限</button></p>` : '');
-        $('dp-hardware').hidden = !caps.calibrate;
+        $('dp-hardware').hidden = !caps.calibrate || flash;
         if (caps.calibrate) write('dp-hardware', hardwarePanel(s,c));
         write('dp-stages', v.stage_cuts ? html`<div class="keep-note"><div>
             <b>${nxOpt.summary(c)}</b>
