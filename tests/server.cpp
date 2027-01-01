@@ -101,6 +101,56 @@ ae::qwen::Completion generate(const ae::server::Request& req, const ae::qwen::Ca
         result.reason = "stop";
         return result;
     }
+    if (prompt == "typed-replay" || prompt == "typed-replay-legacy") {
+        const auto call = std::find_if(req.messages.begin(), req.messages.end(), [](const auto& m) {
+            return !m.tool_calls.empty();
+        });
+        check(req.tools.empty() && call != req.messages.end() && call->tool_calls.size() == 1,
+              "disabled tool history unavailable");
+        const auto& args = call->tool_calls[0].arguments;
+        const auto raw = [&](std::string_view key) -> const std::string& {
+            const auto it = std::find_if(args.begin(), args.end(), [key](const auto& p) { return p.first == key; });
+            check(it != args.end(), "typed history parameter missing");
+            return it->second;
+        };
+        check(raw("maybe") == "null" && raw("literal_null") ==
+              (prompt == "typed-replay" ? R"("null")" : "null") &&
+              raw("plain_null") == "null" && raw("plain_quoted") == R"("null")" &&
+              raw("optional_id") == "00042" && raw("long") == code,
+              "typed history changed string or null spelling");
+        token("ok");
+        result.reason = "stop";
+        return result;
+    }
+    if (prompt == "typed-tool") {
+        check(req.tools.size() == 1, "typed tool definition");
+        token("<tool_call>");
+        token("\n<function=configure>\n");
+        const auto parameter = [&](std::string_view name, std::string_view raw) {
+            token("<parameter=" + std::string(name) + ">\n");
+            const size_t step = raw.size() <= 128 ? 1 : 17;
+            for (size_t at = 0; at < raw.size(); at += step) token(raw.substr(at, step));
+            token("\n</parameter>\n");
+        };
+        parameter("direct", R"({"workers":3})");
+        parameter("nested", R"({"workers":4})");
+        parameter("missing", "null");
+        parameter("mode", "null");
+        parameter("maybe", "null");
+        parameter("literal_null", R"("null")");
+        parameter("plain_null", "null");
+        parameter("plain_quoted", R"("null")");
+        parameter("optional_quoted", R"(  "keep"  )");
+        parameter("optional_id", "00042");
+        parameter("empty", "");
+        parameter("padded_null", " null ");
+        parameter("permissive", "free text");
+        parameter("long", code);
+        token("</function>\n");
+        token("</tool_call>");
+        result.reason = "stop";
+        return result;
+    }
     if (prompt == "tools" || prompt == "single" || prompt == "truncated") {
         check(req.tools.size() == 1, "tool definition");
         if (prompt == "single") check(req.messages.front().role == "system", "missing tool instruction");
@@ -156,6 +206,134 @@ ae::qwen::Completion generate(const ae::server::Request& req, const ae::qwen::Ca
     result.decode_ms = 30;
     result.reason = req.max_tokens == 3 ? "length" : "stop";
     return result;
+}
+
+void typed_tool_arguments(const auto& post, const std::string& model) {
+    // Prove the decoder emits text before seeing the end of the parameter.
+    // A later SSE writer can split a fully buffered argument, which would not
+    // itself demonstrate incremental parsing.
+    {
+        ae::server::detail::ToolDecoder decoder;
+        const Json schemas = Json::parse(R"({"write":{"type":"object","properties":{
+            "text":{"anyOf":[{"type":"string"},{"type":"null"}]}}}})");
+        const std::string long_text(200, 'x');
+        decoder.push("<function=write>\n<parameter=text>\n", schemas);
+        decoder.push(long_text, schemas);
+        check(decoder.arguments.find(std::string(128, 'x')) != decoder.arguments.npos,
+              "long nullable text buffered until close");
+        decoder.push("\n</parameter>\n</function>", schemas);
+        decoder.push("</tool_call>", schemas);
+        check(Json::parse(decoder.arguments)["text"] == long_text, "long nullable text was altered");
+    }
+    const auto schema = Json::parse(R"({
+        "type":"object", "additionalProperties":false,
+        "$defs":{
+            "Config":{"type":"object","additionalProperties":false,
+                "properties":{"workers":{"type":"integer"}},"required":["workers"]},
+            "ConfigAlias":{"$ref":"#/$defs/Config"},
+            "Mode":{"type":"string","enum":["fast","safe"]},
+            "OptionalText":{"anyOf":[{"type":"string"},{"type":"null"}]}
+        },
+        "properties":{
+            "direct":{"$ref":"#/$defs/Config"},
+            "nested":{"anyOf":[{"$ref":"#/$defs/ConfigAlias"},{"type":"null"}]},
+            "missing":{"anyOf":[{"type":"null"},{"$ref":"#/$defs/Config"}]},
+            "mode":{"anyOf":[{"$ref":"#/$defs/Mode"},{"type":"null"}]},
+            "maybe":{"$ref":"#/$defs/OptionalText"},
+            "literal_null":{"anyOf":[{"type":"string"},{"type":"null"}]},
+            "plain_null":{"type":"string"}, "plain_quoted":{"type":"string"},
+            "optional_quoted":{"$ref":"#/$defs/OptionalText"},
+            "optional_id":{"$ref":"#/$defs/OptionalText"},
+            "empty":{"$ref":"#/$defs/OptionalText"},
+            "padded_null":{"$ref":"#/$defs/OptionalText"},
+            "permissive":{"type":"string"},
+            "long":{"$ref":"#/$defs/OptionalText"}
+        },
+        "required":["direct","nested","missing","mode","maybe","literal_null","plain_null",
+                    "plain_quoted","optional_quoted","optional_id","empty","padded_null","permissive","long"]
+    })");
+    const Json expected{{"direct", {{"workers", 3}}}, {"nested", {{"workers", 4}}},
+                        {"missing", nullptr}, {"mode", nullptr}, {"maybe", nullptr},
+                        {"literal_null", "null"}, {"plain_null", "null"}, {"plain_quoted", R"("null")"},
+                        {"optional_quoted", R"(  "keep"  )"}, {"optional_id", "00042"},
+                        {"empty", ""}, {"padded_null", " null "}, {"permissive", "free text"}, {"long", code}};
+    for (bool strict : {false, true}) {
+        Json fn{{"name", "configure"}, {"strict", strict}, {"parameters", schema}};
+        if (!strict) {
+            auto& props = fn["parameters"]["properties"];
+            props["literal_null"] = {{"type", {"string", "null"}}};
+            props["permissive"] = {{"anyOf", Json::array({Json::object(), Json{{"type", "object"}}})}};
+        }
+        Json chat{{"model", model}, {"reasoning_effort", "off"},
+                  {"messages", {{{"role", "user"}, {"content", "typed-tool"}}}},
+                  {"tools", {{{"type", "function"}, {"function", fn}}}}};
+        fn["type"] = "function";
+        Json responses{{"model", model}, {"input", "typed-tool"}, {"tools", {fn}},
+                       {"reasoning", {{"effort", "off"}}}};
+        for (auto request : {chat, responses}) {
+            const bool is_chat = request.contains("messages");
+            const Json result = Json::parse(post(request));
+            const Json& args = is_chat ? result["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]
+                                       : result["output"][0]["arguments"];
+            check(Json::parse(args.get<std::string>()) == expected, "typed tool argument values");
+
+            auto replay = request;
+            replay["tool_choice"] = "none";
+            const auto key = is_chat ? "messages" : "input";
+            if (is_chat) {
+                const auto& msg = result["choices"][0]["message"];
+                replay[key].push_back(msg);
+                replay[key].push_back({{"role", "tool"}, {"content", "ok"},
+                                       {"tool_call_id", msg["tool_calls"][0]["id"]}});
+            } else {
+                replay[key] = Json::array({{{"role", "user"}, {"content", "typed-tool"}}});
+                for (const auto& item : result["output"]) replay[key].push_back(item);
+                replay[key].push_back({{"type", "function_call_output"}, {"output", "ok"},
+                                       {"call_id", result["output"][0]["call_id"]}});
+            }
+            replay[key].push_back({{"role", "user"}, {"content", "typed-replay"}});
+            post(replay);
+            replay[key].back()["content"] = "typed-replay-legacy";
+            auto changed = replay;
+            Json& def = is_chat ? changed["tools"][0]["function"] : changed["tools"][0];
+            def["parameters"]["properties"]["literal_null"] = {{"type", "string"}};
+            post(changed);
+            replay.erase("tools");
+            post(replay);
+
+            request["stream"] = true;
+            std::istringstream events(post(request));
+            std::string line, arguments;
+            bool completed = false, streamed_long = false;
+            while (std::getline(events, line)) if (line == "data: [DONE]") completed = true;
+            else if (line.starts_with("data: {")) {
+                const auto e = Json::parse(line.substr(6));
+                if (is_chat) {
+                    const auto& delta = e["choices"][0]["delta"];
+                    if (delta.contains("tool_calls")) {
+                        const auto& part = delta["tool_calls"][0]["function"];
+                        if (part.contains("arguments")) arguments += part["arguments"].get<std::string>();
+                    }
+                } else if (e["type"] == "response.function_call_arguments.delta")
+                    arguments += e["delta"].get<std::string>();
+                else if (e["type"] == "response.function_call_arguments.done")
+                    check(e["arguments"] == arguments, "typed tool argument event mismatch");
+                else if (e["type"] == "response.completed")
+                    completed = e["response"]["output"][0]["arguments"] == arguments;
+                // The long nullable text must not wait until the whole value
+                // has finished before it can emit an argument delta.
+                if (arguments.find(std::string(128, ' ')) != arguments.npos &&
+                    arguments.find("# next line") == arguments.npos) streamed_long = true;
+            }
+            check(completed && streamed_long && Json::parse(arguments) == expected, "typed tool streaming parity");
+        }
+        auto missing_ref = chat;
+        missing_ref["tools"][0]["function"]["parameters"]["properties"]["nested"]["anyOf"][0]["$ref"] =
+            "#/$defs/MissingConfig";
+        const auto err = Json::parse(post(missing_ref, strict ? 400 : 502));
+        check(err["error"]["code"] == (strict ? "invalid_request" : "invalid_tool_call"),
+              "unresolved tool ref must not become literal text");
+    }
 }
 
 void tool_choices(const auto& post, Json chat, Json responses) {
@@ -1210,6 +1388,7 @@ int main(int argc, char** argv) try {
         const auto decoded = Json::parse(arg.get<std::string>());
         check(decoded.at("n") == 1 && decoded.at("logs") == false, "optional tool values changed type");
     }
+    typed_tool_arguments(post, model);
     auto history = tool_chat;
     history["messages"].push_back(assistant);
     for (int i : {1, 0})

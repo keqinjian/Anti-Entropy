@@ -22,6 +22,7 @@ const nxObservatory = (() => {
     }
 
     function setupIssue(s) {
+        if (s.capabilities.observatory_reason) return s.capabilities.observatory_reason;
         if (!idle(s)) return '请先卸载模型或停止服务。';
         if (!nxDeploy.clean(s)) return '部署页有未预览的修改，请先预览或撤销。';
         if (s.capabilities.server === false) return '标准跑分需要带服务支持的引擎。';
@@ -71,7 +72,7 @@ const nxObservatory = (() => {
         if (running(s,'benchmark')) return progress(s.task);
         const issue = setupIssue(s);
         if (issue) return html`<p class="small muted">${issue}
-            ${!idle(s) ? html`<a href="#runtime">管理服务 ↗</a>` :
+            ${s.capabilities.observatory_reason ? '' : !idle(s) ? html`<a href="#runtime">管理服务 ↗</a>` :
                 s.plan?.bunny_profile && nxDeploy.clean(s) ? '' : html`<a href="#deploy">调整部署 ↗</a>`}</p>`;
         return ready(s) ? html`<button class="b sm" id="obs-benchmark" ${attr('disabled',nx.busy())}>${ic('play')} 开始测试</button>` :
             html`<button class="b sm" id="obs-prepare" ${attr('disabled',nx.busy())}>预览标准配置</button>`;

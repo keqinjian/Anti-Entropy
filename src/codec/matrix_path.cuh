@@ -1,6 +1,7 @@
 #pragma once
-#include "codec/matvec.cuh"
+#include "codec/encoding.hpp"
 #include "codec/policy.hpp"
+#include <cstddef>
 #include <cstdint>
 #include <string_view>
 
@@ -9,6 +10,21 @@ namespace ae::cuda {
 // A model chooses the arithmetic per layer. The backend resolves it against
 // the actual bank, device instructions and number of incoming rows.
 enum class RoutedMath { fp32, f16, i8, i8x2, i8x3, i8x4 };
+
+// Mixed expert kernels share the packed Gate/Up activations. Gate and Up
+// must agree on their encoding and Down must have a supported projection.
+constexpr bool mixed_iq_panel(Encoding gate,Encoding up,Encoding down) {
+    return gate==up && (gate==Encoding::IQ3_P || gate==Encoding::IQ3_S || gate==Encoding::IQ3_XXS) &&
+        (down==Encoding::IQ3_P || down==Encoding::IQ3_S || down==Encoding::IQ4_XS || down==Encoding::Q4_K);
+}
+
+// The device policy can select an IQ arithmetic recipe from Gate alone.
+// Apply the whole-bank constraint to both execution and its accounting.
+constexpr RoutedMath effective_expert_math(RoutedMath selected,bool mixed,
+                                           Encoding gate,Encoding up,Encoding down) {
+    return mixed && !mixed_iq_panel(gate,up,down) ? RoutedMath::fp32 : selected;
+}
+
 // Bunny records the five row-scaled kernels as IDs 1 through 5. The
 // block-scaled arithmetic is chosen by the model, outside calibration.
 enum class Q8Kernel { automatic, baseline, mask, pad, split, wide, aligned, block32 };

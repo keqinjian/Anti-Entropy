@@ -75,6 +75,8 @@ flowchart TB
 
 用户指定设备白名单、逐卡显存硬上限、RAM 硬上限、可用 CPU 物理核集合或核数、磁盘缓存与可用时段。规划器先扣桌面保留、KV、状态与临时工作区，再比较剩余合法方案。物理核与 SMT 线程分开列出，后台调优与前台执行共享同一总预算。用户请求的有效上下文、并发、质量与延迟上限是准入条件，不允许静默截短、换权重、换精度或借未授权设备。无法同时满足时，列出具体缺口和需要用户选择的替代方案。
 
+Linux 的 RAM 探测还会读取当前进程可见的 [cgroup v1](https://docs.kernel.org/admin-guide/cgroup-v1/memory.html) / [v2](https://docs.kernel.org/admin-guide/cgroup-v2.html) 内存硬限制。总容量取主机容量与可见层级限制的最小值，可用容量扣除各层已计费内存，并仅用本组可见的 inactive file cache 减去 dirty 与 writeback 作有限的可回收量估算（不计同级其他组、活动文件页、匿名页或 slab；v2 必须确认当前组无子组）。缺失或不一致的统计不作此估算。这样只在探测时读取控制文件，与主机 MemAvailable 一样是即时估算，不是实际可回收内存或未来可用量的保证。无法定位或读取限制时不猜测宿主路径；已知有限上限但当前使用量不可知时不承诺可用容量。cgroup 命名空间隐藏的祖先可能无法完全计量，仍应按实际容器额度设置 `--ram-mib`。
+
 默认首要指标为单路解码、用户首字延迟、增量预填三项并列。其后依次为多路吞吐、出字稳定性与可扩展上下文、冷启动。即使一项优先级较低，显式承诺的上限依然是硬约束。先淘汰违反约束的候选。对同一场景先保留三项没有被全面超越的方案，默认候选按相对合格基线的最差分项排序。用重复试验处理噪声，避免在相邻计划间跳动。无可比基线时只能探索，正式门槛见[验收](evaluation.md)。
 
 | 目标 | 在同一资源授权下如何选择 |
@@ -337,7 +339,7 @@ tools/               调优与重放入口
 tests/               小型黄金样本、并发与故障用例
 ```
 
-本机基线工具链为 CUDA 12.8。源码默认构建包含 sm_70、sm_75、sm_89，CUDA 13.x 默认包含 sm_75、sm_89；手动设置的目标列表优先。参见 [Turing 实验调优](turing.md)。[NVIDIA 已从 CUDA 13 起移除 Volta 离线编译支持](https://developer.nvidia.com/blog/navigating-gpu-architecture-support-a-guide-for-nvidia-cuda-developers/)，故保留 12.x 构建线。混用 V100 与 Ada 时优先同一兼容构建，不能假定最新工具链会生成旧卡可执行代码。以真实设备加载和数值对照验收，不支持的指令分派等价核。
+本机基线工具链为 CUDA 12.8。CUDA 12.x 源码默认构建包含 sm_70、sm_75、sm_80、sm_86、sm_89，CUDA 13.x 默认包含 sm_75、sm_80、sm_86、sm_89；手动设置的目标列表优先。参见 [Turing 实验调优](turing.md)。[NVIDIA 已从 CUDA 13 起移除 Volta 离线编译支持](https://developer.nvidia.com/blog/navigating-gpu-architecture-support-a-guide-for-nvidia-cuda-developers/)，故保留 12.x 构建线。混用 V100 与 Ada 时优先同一兼容构建，不能假定最新工具链会生成旧卡可执行代码。以真实设备加载和数值对照验收，不支持的指令分派等价核。
 
 先有实现再建目录。无 GPU 的 CI 可构建核心、参考后端、回放和协议检查。GPU 计时与正确性分开，性能发布用冻结的专机条件。构建、性能仪器、示例不得改变默认采样语义。
 

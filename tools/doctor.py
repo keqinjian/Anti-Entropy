@@ -83,7 +83,7 @@ def libraries(engine, env):
 
 def native(engine, command, env):
     # Check again between commands. A host pause can arrive during --version.
-    if any((folder / ".local/PAUSE-CUDA").exists() for folder in (ROOT, *engine.parents[:3])):
+    if any(local_service.block_reason(folder) for folder in (ROOT, *engine.parents[:3])):
         raise RuntimeError("paused")
     local_service.check_benchmark_host()
     return subprocess.run([str(engine), command], env=env, stdin=subprocess.DEVNULL,
@@ -168,7 +168,9 @@ def engine_checks(engine, *, variant="q6_k_xl"):
         stage = "devices"
         yield inventory(native(engine, "devices", env), variant=variant)
     except RuntimeError:
-        yield check(stage, "blocked", "已暂停原生命令。请检查 PAUSE-CUDA 标记及进程是否至少可用两个逻辑 CPU。")
+        yield check(stage, "blocked", "已暂停原生命令。请检查 PAUSE-CUDA、UPDATE-SOURCE 关联及进程是否至少可用两个逻辑 CPU。"
+                                  "若升级来源无法核实，仅在手工确认主机正常及旧安装确实已不存在或已核实来源后，"
+                                  "才可手动移走 UPDATE-SOURCE；不要自动清除 PAUSE-CUDA。")
     except subprocess.TimeoutExpired:
         yield check(stage, "blocked", "本机查询超时，未继续探测。请先确认主机和驱动状态。")
     except (OSError, subprocess.CalledProcessError):

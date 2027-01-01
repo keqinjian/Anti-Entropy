@@ -12,6 +12,11 @@ from contextlib import contextmanager
 from pathlib import Path
 from threading import Thread, Timer
 
+if __package__:
+    from .cuda_pause import block_reason
+else:
+    from cuda_pause import block_reason
+
 
 def _checkout_roots(root):
     """Read Git's bidirectional worktree links without spawning a process."""
@@ -43,9 +48,8 @@ def check_benchmark_host():
     if os.name != 'nt':
         return
     for root in _checkout_roots(Path(__file__).resolve().parents[1]):
-        hold = root / '.local' / 'PAUSE-CUDA'
-        if hold.exists():
-            raise RuntimeError(f'GPU experiments paused. Verify host recovery before clearing {hold}')
+        if reason := block_reason(root):
+            raise RuntimeError(f'GPU experiments paused. {reason}')
     if _process_mask().bit_count() < 2:
         raise RuntimeError('Windows CUDA requires at least two logical CPUs. Restore normal CPU affinity.')
 

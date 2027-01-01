@@ -19,7 +19,7 @@ import webbrowser
 if __package__:
     from . import studio_runtime as native, studio_bunny as tuning, studio_presets as library
     from . import doctor, studio_weights, studio_recommend, studio_calibration, studio_partition, studio_layout_trial
-    from . import studio_benchmark, studio_observatory, studio_optimization, studio_update, studio_keys
+    from . import studio_benchmark, studio_observatory, studio_report_origin, studio_optimization, studio_update, studio_keys
 else:
     import studio_runtime as native
     import studio_bunny as tuning
@@ -31,6 +31,7 @@ else:
     import studio_layout_trial
     import studio_benchmark
     import studio_observatory
+    import studio_report_origin
     import studio_optimization
     import studio_update
     import studio_keys
@@ -111,6 +112,7 @@ class Studio:
 
     def refresh(self, weights=""):
         notes = []
+        binaries = studio_report_origin.packaged_fingerprint(self.ae, self.calibration.probe)
         try:
             version, cards, host = native.inventory(self.ae)
             if "+server" not in version.split():
@@ -129,6 +131,8 @@ class Studio:
         except (OSError, ValueError, KeyError, TypeError):
             self.presets = []
             notes.append(dict(code="invalid_library", message="无法读取本机配置库，请核对 --state 目录。", level="error"))
+        origin = studio_report_origin.identify(
+            version, binaries, studio_report_origin.packaged_fingerprint(self.ae, self.calibration.probe) if binaries else None)
         server = "+server" in version.split()
         caps = dict(engine=version, server=server, bunny=False, model_id=None, pick_weights=native.PICKER,
                     recommend=server and bool(cards),
@@ -160,6 +164,7 @@ class Studio:
                     native.reset_stage_cuts(self.config, messages)
                     notes.append(dict(code="precision_reset", level="warning", message="".join(messages)))
             self.caps, self.devices, self.host, self.notes = caps, cards, host, notes
+            self.observatory.bind(origin)
             available = {card["gpu"] for card in cards}
             if not self.config:
                 self.config = native.defaults(host, cards, weights)
@@ -176,6 +181,14 @@ class Studio:
     def set_hardware(self, config, profile=None):
         self.hardware = profile or self.measurements(config)
         self.observatory.refresh(config, self.devices, self.hardware)
+
+    def check_report_origin(self, origin):
+        if origin is None:
+            raise Error("report_origin", self.observatory.origin_reason)
+        if studio_report_origin.packaged_fingerprint(self.ae, self.calibration.probe) != origin.binaries:
+            with self.lock:
+                self.observatory.invalidate()
+            raise Error("report_origin", studio_report_origin.CHANGED)
 
     def requires_restart(self, svc):
         if svc.restart_required or svc.config != self.config:
@@ -250,7 +263,9 @@ class Studio:
             svc, adviser = self.service, self.adviser
             task = {**self.task, "events": list(self.task["events"])} if self.task else None
             caps = dict(self.caps, api_key=self.inference_key.mode, observatory=True,
-                        benchmark=studio_benchmark.eligible(self.config, self.plan),
+                        benchmark=self.observatory.origin is not None and studio_benchmark.eligible(self.config, self.plan),
+                        observatory_reason=self.observatory.origin_reason,
+                        hardware_report_reason=self.observatory.hardware_reason,
                         update=WINDOWS_UPDATE, update_running=self.update_running(), current_version=studio_update.ENGINE)
             state = dict(version=1, csrf=self.csrf, capabilities=caps, host=self.host, hardware=self.hardware,
                          community=self.observatory.status, optimization=self.optimizer.state(self),
@@ -664,17 +679,25 @@ class Studio:
                 self.adviser = None
             raise Error("preview_required", "部署设置已变化，请按当前权重、显卡和预算重新预览。")
         if action == "benchmark":
+            origin = self.observatory.origin
+            self.check_report_origin(origin)
             if not studio_benchmark.eligible(cfg, self.plan):
                 raise Error("preview_required", "请先预览标准跑分的 Qwen4 均衡单路方案。")
             profile = self.measurements(cfg)
-            if not profile["rows"] or profile["cores"] != cfg["cores"]:
+            if not profile["rows"] or profile["cores"] != cfg["cores"] or not origin.matches(profile):
                 self.emit("正在标定本次跑分使用的显卡")
                 profile = self.calibration.measure(self.host, self.devices, cfg, self.observer)
             with self.lock:
                 self.set_hardware(cfg, profile)
+            self.check_report_origin(origin)
+            if not origin.matches(profile):
+                raise Error("report_origin", studio_report_origin.RECALIBRATE)
             result = studio_benchmark.run(self, cfg, changed_layout)
-            report = studio_observatory.project(self.devices, profile, result)
+            report = studio_observatory.project(self.devices, profile, result, origin=origin)
             self.observer.check()
+            self.check_report_origin(origin)
+            if report is None:
+                raise Error("report_origin", studio_report_origin.RECALIBRATE)
             self.observatory.save(report)
             return report
         if action == "layout_trial":

@@ -83,6 +83,31 @@ class CalibrationTest(unittest.TestCase):
             self.assertEqual(self.cal.read(self.host, self.cards, self.config), result)
         self.assertEqual(self.popen.call_count, 2)
 
+    def test_packaged_calibration_preserves_local_report_fingerprint(self):
+        folder = self.root / "bin"
+        folder.mkdir()
+        suffix = ".exe" if os.name == "nt" else ""
+        self.ae = folder / ("ae" + suffix)
+        self.ae.write_bytes(b"engine")
+        self.cal = hardware.Calibration(self.root, self.ae)
+        self.cal.probe.write_bytes(b"probe")
+        with patch.object(hardware.native, "ROOT", self.root):
+            result = self.measure()
+            fingerprint = hardware.studio_report_origin.packaged_fingerprint(self.ae, self.cal.probe)
+            self.assertIsNotNone(fingerprint)
+            self.assertEqual(result["report_binaries"], fingerprint)
+            record, = self.cal.folder.glob("*.json")
+            data = json.loads(record.read_bytes())
+            self.assertEqual(data["report_binaries"], fingerprint)
+            self.cal = hardware.Calibration(self.root, self.ae)
+            self.assertEqual(self.cal.read(self.host, self.cards, self.config), result)
+            # A pre-existing calibration remains usable locally, but has no
+            # evidence tying its samples to the current package.
+            del data["report_binaries"]
+            bunny.write(record, data)
+            self.cal = hardware.Calibration(self.root, self.ae)
+            self.assertNotIn("report_binaries", self.cal.read(self.host, self.cards, self.config))
+
     def test_live_budget_can_reduce_transfer_and_skip_experts(self):
         self.config.update(cores=2, ram_mib=64, pinned_mib=0)
         self.visible[1]["free_bytes"] = (1024 + 40) << 20

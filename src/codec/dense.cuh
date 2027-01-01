@@ -1,6 +1,7 @@
 #pragma once
 #include "backends/memory.hpp"
 #include "codec/matrix_path.cuh"
+#include "codec/matvec.cuh"
 #include "codec/panel_grid.hpp"
 #include <algorithm>
 #include <memory>

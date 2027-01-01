@@ -79,6 +79,16 @@ class DoctorTest(unittest.TestCase):
         self.assertNotIn(PRIVATE, json.dumps(doctor.diagnose()))
         self.run.assert_called_once()
 
+    def test_unresolved_update_source_blocks_without_disclosing_paths(self):
+        record = self.root / ".local/UPDATE-SOURCE"
+        record.parent.mkdir()
+        record.write_text(PRIVATE + "_retired", encoding="utf-8")
+        report = doctor.diagnose()
+        self.assertEqual(report["status"], "blocked")
+        self.assertIn("UPDATE-SOURCE", json.dumps(report))
+        self.assertNotIn(PRIVATE, json.dumps(report))
+        self.run.assert_not_called()
+
     def test_native_errors_never_copy_raw_output_or_retry(self):
         for error in (FileNotFoundError(PRIVATE), subprocess.TimeoutExpired(PRIVATE, 1),
                       subprocess.CalledProcessError(1, PRIVATE, stderr=PRIVATE)):

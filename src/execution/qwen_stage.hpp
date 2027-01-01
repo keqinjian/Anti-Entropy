@@ -545,11 +545,13 @@ class Stage {
         transferred+=bundle_bytes;
     }
 
-    ExpertPath expert_path(int layer,Encoding bank,int n) const {
+    ExpertPath expert_path(int layer,const std::array<Matrix,3>& bank,int n) const {
         auto math=schedule_.at(layer).routed;
-        if (!slot_mma_ && bank==Encoding::Q6_K && (math==RoutedMath::i8x2 || math==RoutedMath::i8x3))
+        if (!slot_mma_ && bank[0].format==Encoding::Q6_K && (math==RoutedMath::i8x2 || math==RoutedMath::i8x3))
             math=RoutedMath::fp32;
-        return dense_.experts(bank,n,math);
+        auto path=dense_.experts(bank[0].format,n,math);
+        path.math=effective_expert_math(path.math,plan_.mixed,bank[0].format,bank[1].format,bank[2].format);
+        return path;
     }
 
     void experts(const Layer& l,int layer,int n,SharedFork* fork=nullptr,bool tail=false,bool defer=false) {
@@ -573,11 +575,8 @@ class Stage {
         if (pull) cache->fetch(layer,w,n,s,state_);
         else if (cache) cache->start(w,n,s);
         else if (streamed) gather(l);
-        auto path=expert_path(layer,bank[0].format,n);
-        const bool iq_panel=plan_.mixed && bank[0].format==bank[1].format &&
-            (bank[0].format==Encoding::IQ3_P || bank[0].format==Encoding::IQ3_S || bank[0].format==Encoding::IQ3_XXS) &&
-            (bank[2].format==Encoding::IQ3_P || bank[2].format==Encoding::IQ3_S || bank[2].format==Encoding::IQ4_XS || bank[2].format==Encoding::Q4_K);
-        if (plan_.mixed && !iq_panel) path.math=RoutedMath::fp32;
+        auto path=expert_path(layer,bank,n);
+        const bool iq_panel=plan_.mixed && mixed_iq_panel(bank[0].format,bank[1].format,bank[2].format);
         clock_.experts(path.math);
         auto* probe=n>1 && !cache_ && !streamed?OperatorProbe::active:nullptr;
         if (probe) probe->router(layer,n,w,path,s);
@@ -896,7 +895,7 @@ public:
                 default: dense.fp32+=owned; break;
             }
             auto& rows=out.prefill_experts;
-            switch (expert_path(i,layer.experts[0].format,tile).math) {
+            switch (expert_path(i,layer.experts,tile).math) {
                 case RoutedMath::fp32: rows.fp32+=owned; break;
                 case RoutedMath::f16:  rows.f16+=owned; break;
                 case RoutedMath::i8:   rows.i8+=owned; break;

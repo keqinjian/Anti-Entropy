@@ -56,6 +56,9 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $tools = "$root\.local\tools"
 $launcher = "$PSScriptRoot\start-studio.ps1"
+$pauseGuard = "$PSScriptRoot\cuda-pause.ps1"
+if ([IO.File]::Exists($pauseGuard)) { . $pauseGuard }
+else { function Get-StudioCudaBlockReason([string] $Root) { return '缺少 CUDA 暂停检查脚本，请完整解压安装包。' } }
 $paths = $ExecutionContext.SessionState.Path
 $oldPath = $env:Path
 $oldCuda = $env:CUDA_PATH
@@ -156,6 +159,7 @@ function Find-StudioPython {
 
 function Write-BasicDiagnosis {
     $engines = if ($Exe) { $Exe } else { "$root\bin\ae.exe", "$root\out\studio\ae.exe", "$root\out\cuda\ae.exe" }
+    $cudaBlock = Get-StudioCudaBlockReason $root
     $checks = @(
         @{ name='platform'; status='ok'; message="Windows / PowerShell $($PSVersionTable.PSVersion.ToString(2))" }
         if (-not $Python) {
@@ -169,8 +173,9 @@ function Write-BasicDiagnosis {
         } else {
             @{ name='engine'; status='blocked'; message='未找到引擎，请核对 -Exe 或安装目录。' }
         }
-        if ([IO.File]::Exists("$root\.local\PAUSE-CUDA")) {
-            @{ name='cuda'; status='blocked'; message='本机已暂停 CUDA，请先检查主机状态。' }
+        if ($cudaBlock) {
+            # Basic diagnostics are shareable: do not expose local paths.
+            @{ name='cuda'; status='blocked'; message='已暂停 CUDA 或无法确认升级来源。请检查 PAUSE-CUDA、UPDATE-SOURCE 和主机状态。' }
         }
         if ($Weights) {
             if (Test-Path -LiteralPath $Weights -ErrorAction SilentlyContinue) {
@@ -320,7 +325,7 @@ try {
             exit 2
         }
         $Python = Find-StudioPython
-        if (-not $Python -or -not [IO.File]::Exists("$PSScriptRoot\doctor.py")) {
+        if (-not $Python -or -not [IO.File]::Exists("$PSScriptRoot\doctor.py") -or -not [IO.File]::Exists($pauseGuard)) {
             Write-BasicDiagnosis
             exit 1
         }
@@ -338,7 +343,8 @@ try {
     foreach ($file in $required) {
         if (-not [IO.File]::Exists($file)) { throw "请完整解压后重试。找不到 $file" }
     }
-    if ([IO.File]::Exists("$root\.local\PAUSE-CUDA")) { throw '本机已暂停 CUDA。请先检查 .local\PAUSE-CUDA 和主机状态。' }
+    $cudaBlock = Get-StudioCudaBlockReason $root
+    if ($cudaBlock) { throw $cudaBlock }
     if ($Recommend -or $QuickTune) {
         $mode = if ($QuickTune) { '-QuickTune' } else { '-Recommend' }
         if (-not $Weights) { throw "$mode 需要用 -Weights 指定本机 GGUF 或分片目录。" }
@@ -486,6 +492,8 @@ try {
         if ($Helper -ge 0) { $options += '--helper', $Helper }
         if ($Draft) { $options += '--draft', $paths.GetUnresolvedProviderPathFromPSPath($Draft) }
         $env:Path = (@(Get-CudaRuntimeFolders) + $env:Path) -join ';'
+        $cudaBlock = Get-StudioCudaBlockReason $root
+        if ($cudaBlock) { throw $cudaBlock }
         & $Python -B "$PSScriptRoot\preview_bench.py" @options
         exit $LASTEXITCODE
     }

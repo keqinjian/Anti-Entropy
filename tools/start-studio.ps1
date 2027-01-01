@@ -190,8 +190,11 @@ try {
         Initialize-StudioHeaders
         exit 0
     }
-    $hold = Join-Path $root '.local\PAUSE-CUDA'
-    if (Test-Path -LiteralPath $hold) { throw "本机已暂停 CUDA。请先检查主机状态和 $hold" }
+    $pauseGuard = "$PSScriptRoot\cuda-pause.ps1"
+    if (-not [IO.File]::Exists($pauseGuard)) { throw '缺少 CUDA 暂停检查脚本，请完整解压安装包。' }
+    . $pauseGuard
+    $cudaBlock = Get-StudioCudaBlockReason $root
+    if ($cudaBlock) { throw $cudaBlock }
     if ($UseApiKey -and -not $BuildOnly -and -not $env:AE_API_KEY) { throw '使用 -UseApiKey 前请先设置 AE_API_KEY。' }
     if ($Exe) {
         $Exe = $paths.GetUnresolvedProviderPathFromPSPath($Exe)
@@ -226,6 +229,8 @@ try {
         }
     }
     if (-not $Exe) {
+        $cudaBlock = Get-StudioCudaBlockReason $root
+        if ($cudaBlock) { throw $cudaBlock }
         $nvcc = Resolve-StudioNvcc $nvcc $Architectures
         Set-StudioEnvironment CUDA_PATH (Split-Path -Parent (Split-Path -Parent $nvcc))
     }
@@ -252,6 +257,8 @@ try {
     }
 
     if (-not $Exe) {
+        $cudaBlock = Get-StudioCudaBlockReason $root
+        if ($cudaBlock) { throw $cudaBlock }
         $config = @(
             '-S', $root, '-B', $BuildDir, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release'
             '-DAE_SERVER=ON', '-DAE_CUDA=ON', '-DAE_CUBLAS=ON', '-DBUILD_TESTING=ON'
@@ -278,6 +285,8 @@ try {
     if ($QuickTune) {
         Write-Host "快速实测  |  $Recommend  |  将加载本机模型并使用显卡。关闭浏览器不会停止实测，按 Ctrl+C 退出。"
     }
+    $cudaBlock = Get-StudioCudaBlockReason $root
+    if ($cudaBlock) { throw $cudaBlock }
     & $Python @pyArgs -B "$PSScriptRoot\studio_server.py" @options
     exit $LASTEXITCODE
 } finally {

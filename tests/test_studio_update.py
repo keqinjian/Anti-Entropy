@@ -9,7 +9,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from tools import studio_update as update
+from tools import cuda_pause, studio_update as update
 
 
 class UpdateTest(unittest.TestCase):
@@ -19,6 +19,9 @@ class UpdateTest(unittest.TestCase):
         self.old = Path(temp.name) / "旧版"
         (self.old / ".local").mkdir(parents=True)
         (self.old / ".local/model.gguf").write_bytes(b"old")
+        (self.old / "tools").mkdir()
+        (self.old / "Install.cmd").touch()
+        (self.old / "tools/studio_update.py").touch()
         self.urls = []
         for obj in (patch.object(update, "ROOT", self.old), patch.object(update, "ENGINE", "0.1.0-preview.6"),
                     patch.object(update, "urlopen", self.fetch)):
@@ -33,7 +36,8 @@ class UpdateTest(unittest.TestCase):
     def package(self, extra=None):
         data = io.BytesIO()
         with zipfile.ZipFile(data, "w", zipfile.ZIP_DEFLATED) as bundle:
-            for path in ("Install.cmd", "bin/ae.exe", "tools/studio_server.py", "studio/index.html"):
+            for path in ("Install.cmd", "bin/ae.exe", "tools/studio_server.py", "studio/index.html",
+                         "tools/cuda-pause.ps1", "tools/cuda_pause.py", "tools/studio_update.py"):
                 bundle.writestr("Anti-Entropy/" + path, b"new")
             bundle.writestr("Anti-Entropy/tools/observation.py", f'ENGINE = "{self.latest}"\n')
             if extra:
@@ -76,7 +80,8 @@ class UpdateTest(unittest.TestCase):
             show.assert_not_called()
         self.assertEqual(json.loads(out.getvalue())["folder"], str(self.target))
         self.assertEqual((self.old / ".local/model.gguf").read_bytes(), b"old")
-        self.assertFalse((self.target / ".local").exists())
+        self.assertEqual((self.target / cuda_pause.SOURCE).read_text(encoding="utf-8"), self.old.name)
+        self.assertFalse((self.target / cuda_pause.MARKER).exists())
         self.assertEqual((self.target / "Install.cmd").read_bytes(), b"new")
         result = update.check()
         self.assertTrue(result["installed"])
@@ -111,6 +116,106 @@ class UpdateTest(unittest.TestCase):
             self.assertEqual(update.main(["--pause"]), 0)
             start.assert_called_once()
             show.assert_called_once_with(str(self.target))
+
+    def test_already_prepared_late_pause_and_read_only_check(self):
+        update.install()
+        source = self.old / cuda_pause.MARKER
+        target = self.target / cuda_pause.MARKER
+        source.write_text("old incident", encoding="utf-8")
+        # Manual launch of the prepared replacement must consult the direct
+        # source, even if the old updater has never been opened again.
+        self.assertIn("升级来源已暂停", cuda_pause.block_reason(self.target))
+        result = update.check()
+        self.assertTrue(result["paused"])
+        self.assertIn("请勿启动", result["message"])
+        self.assertFalse(target.exists())
+        reused = update.install(self.latest)
+        self.assertTrue(reused["paused"])
+        self.assertNotIn("fresh", reused)
+        self.assertTrue(target.is_file())
+        self.assertEqual(source.read_text(encoding="utf-8"), "old incident")
+        # A concurrently recorded local incident is never overwritten.
+        target.write_text("other incident", encoding="utf-8")
+        update.install(self.latest)
+        self.assertEqual(target.read_text(encoding="utf-8"), "other incident")
+        self.assertEqual(self.urls, [update.API, self.base + update.SUMS, self.base + self.name] + [update.API] * 3)
+
+    def test_late_pause_during_interactive_wait_blocks_start(self):
+        def pause(*_):
+            (self.old / cuda_pause.MARKER).write_text("late incident", encoding="utf-8")
+            return ""
+
+        with patch.object(update.os, "startfile", create=True) as start, patch.object(update, "_show"), \
+                patch("builtins.input", side_effect=pause), redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(update.main(["--pause"]), 0)
+            start.assert_not_called()
+        self.assertIn("请勿启动", out.getvalue())
+        self.assertTrue((self.target / cuda_pause.MARKER).is_file())
+
+    def test_existing_prepared_without_source_is_linked_only_on_install(self):
+        update.install()
+        record = self.target / cuda_pause.SOURCE
+        record.unlink()  # Emulate preparation by an older updater, fixture only.
+        result = update.check()
+        self.assertTrue(result["installed"])
+        self.assertIn("确认升级来源", result["message"])
+        self.assertFalse(record.exists())
+        update.install(self.latest)
+        self.assertEqual(record.read_text(encoding="utf-8"), self.old.name)
+
+    def test_conflicting_source_and_existing_marker_are_preserved(self):
+        update.install()
+        other = self.old.parent / "另一目录"
+        other.mkdir()
+        (other / "tools").mkdir()
+        (other / "Install.cmd").touch()
+        (other / "tools/studio_update.py").touch()
+        record = self.target / cuda_pause.SOURCE
+        record.write_text(other.name, encoding="utf-8")
+        (self.old / cuda_pause.MARKER).write_text("incident", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "另一升级来源"):
+            update.install(self.latest)
+        self.assertEqual(record.read_text(encoding="utf-8"), other.name)
+        self.assertTrue((self.target / cuda_pause.MARKER).is_file())
+
+    def test_upgrade_again_while_direct_predecessor_is_paused(self):
+        update.install()
+        second = self.target
+        (self.old / cuda_pause.MARKER).write_text("original incident", encoding="utf-8")
+        prior = self.latest
+        self.latest = "0.1.0-preview.11"
+        self.target = second.parent / f"Anti-Entropy-v{self.latest}"
+        self.name = f"Anti-Entropy-v{self.latest}-windows-x64.zip"
+        self.base = f"{update.RELEASES}/download/v{self.latest}/"
+        self.package()
+        with patch.object(update, "ROOT", second), patch.object(update, "ENGINE", prior):
+            result = update.install(self.latest)
+        self.assertTrue(result["paused"])
+        self.assertTrue((self.target / cuda_pause.MARKER).is_file())
+        self.assertEqual((self.target / cuda_pause.SOURCE).read_text(encoding="utf-8"), second.name)
+
+    def test_source_named_like_extraction_folder(self):
+        source = self.old.rename(self.old.parent / "Anti-Entropy")
+        with patch.object(update, "ROOT", source):
+            update.install()
+        self.assertEqual((self.target / cuda_pause.SOURCE).read_text(encoding="utf-8"), source.name)
+        self.assertIsNone(cuda_pause.block_reason(self.target))
+
+    def test_linked_target_local_directory_is_not_written(self):
+        update.install()
+        local = self.target / ".local"
+        local.rename(self.target / ".local-old")
+        outside = self.old.parent / "outside"
+        outside.mkdir()
+        try:
+            local.symlink_to(outside, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("directory symlinks are unavailable")
+        (self.old / cuda_pause.MARKER).touch()
+        with self.assertRaisesRegex(ValueError, "升级来源"):
+            update.install(self.latest)
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertTrue((self.target / ".local-old/UPDATE-SOURCE").is_file())
 
     def test_wrong_sha_traversal_and_ambiguous_sums_leave_no_files(self):
         self.zip = b"x" * len(self.zip)
