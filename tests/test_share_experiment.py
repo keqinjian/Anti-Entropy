@@ -72,9 +72,11 @@ class Experiments(unittest.TestCase):
             store = studio_community.Community(Path(folder))
             self.assertIsNone(store.prior())
             store.update(True)
-            self.assertEqual(store.prior(), community_advice.prior([report]))
-            with patch.object(studio_community, "time", return_value=store.path.stat().st_mtime + 31*86400):
-                self.assertIsNone(store.prior())
+            modified = store.path.stat().st_mtime
+            prior = community_advice.prior([report])
+            for age, expected in [(-0.001, prior), (-2, None), (30*86400, prior), (30*86400 + 1, None)]:
+                with self.subTest(age=age), patch.object(studio_community, "time", return_value=modified + age):
+                    self.assertEqual(store.prior(), expected)
             store.update(False)
             self.assertIsNone(store.prior())
 

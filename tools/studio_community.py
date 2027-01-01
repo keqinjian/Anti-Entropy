@@ -126,9 +126,11 @@ class Community:
         if not self._reports:
             return None
         try:
-            if not 0 <= time() - self.path.stat().st_mtime <= PRIOR_MAX_AGE:
-                return None
+            modified = self.path.stat().st_mtime
         except OSError:
+            return None
+        # A fresh Windows file timestamp can lead the wall clock by a fraction of a second.
+        if not -1 <= time() - modified <= PRIOR_MAX_AGE:
             return None
         if __package__:
             from . import community_advice
