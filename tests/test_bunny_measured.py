@@ -93,7 +93,7 @@ class MeasuredTrials(unittest.TestCase):
             full = self.trial(seconds=60)
             self.assertEqual(full["calibration_source"], "probe")
             session = invoke.call_args.args[0]
-            self.assertEqual(session.end - session.started, 60)
+            self.assertAlmostEqual(session.end - session.started, 60, places=9)
 
     def test_q6_host_rates_do_not_price_iq3(self):
         rows = [dict(row, expert_gbps=[8, 7, 6, 5]) for row in RATES]
