@@ -278,9 +278,7 @@ public:
     void read(int layer,int projection,int id,std::byte* dst,unsigned lane=0) const;
     void read_input(std::span<const int> ids,float* dst,int* tokens,cudaStream_t stream);
     void enable_resident_tiles(cuda::Dense& dense);
-    struct Cancelled : std::exception {
-        const char* what() const noexcept override { return "weight loading cancelled"; }
-    };
+    using Cancelled = LoadCancelled;
     Weights(const Model&,const Layout&,int gpu,const std::function<bool()>& cancelled,
             const cuda::Dense* dense=nullptr,MatmulMode mode=MatmulMode::strict,bool tile_output=false);
 };

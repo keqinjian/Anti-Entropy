@@ -45,21 +45,8 @@ void Runtime::Impl::configure(const qwen::Request& r,const qwen::Callbacks& cb) 
                                replace_draft ? next_draft.get() : draft.get());
         // A smaller tile on the same stages is a view of the live
         // allocation. Keep the original resident slots and state.
-        const bool compatible=backbone && !replace_draft && layout.mtp==next.mtp &&
-            layout.context==next.context && ple_source==r.ple_source &&
-            layout.sgemm==next.sgemm && layout.matmul==next.matmul && layout.prefix_cache==next.prefix_cache &&
-            layout.flash_prefill_split==next.flash_prefill_split && layout.goal==next.goal &&
-            layout.ple_cache_bytes==next.ple_cache_bytes &&
-            layout.kv_half_layers==next.kv_half_layers && layout.kv_i8_layers==next.kv_i8_layers &&
-            layout.kv_prefix8==next.kv_prefix8 && layout.kv_prefix16==next.kv_prefix16 &&
-            layout.graph==next.graph &&
-            layout.codec_policy==next.codec_policy && layout.handoff==next.handoff &&
-            layout.flash_parallel_decode==next.flash_parallel_decode &&
-            layout.flash_turn_cache==next.flash_turn_cache && layout.flash_ahead==next.flash_ahead &&
-            checkpoint_limit==r.flash_checkpoint_bytes &&
-            (reserved_window==next.window || (layout.prefix_cache && next.window<reserved_window)) &&
-            bool(layout.prefill_buffer_bytes)==bool(next.prefill_buffer_bytes) &&
-            std::ranges::equal(layout.stages,next.stages,{},&qwen::StageInfo::end,&qwen::StageInfo::end);
+        const bool compatible=backbone && !replace_draft && ple_source==r.ple_source &&
+            checkpoint_limit==r.flash_checkpoint_bytes && reusable_layout(layout,next,reserved_window);
         if (compatible) {
             layout.window=next.window;
             layout.adaptive_mtp=next.adaptive_mtp;
@@ -309,9 +296,7 @@ unsigned Runtime::Impl::resume(detail::Backbone& run,std::string_view user,std::
 }
 
 std::vector<int> Runtime::Impl::encode(const qwen::Request& request) {
-    if ((!request.messages.empty() && !request.prompt.empty()) ||
-        ((!request.tools.empty() || !request.messages.empty()) && (request.plain || !request.ids.empty())))
-        throw std::invalid_argument("Flash messages and tools require chat input");
+    detail::validate_input(request);
     std::lock_guard lock(encode_mutex);
     if (!tokenizer_) tokenizer_=std::make_unique<qwen::Tokenizer>(model.parts.front());
     const auto& tokenizer=*tokenizer_;

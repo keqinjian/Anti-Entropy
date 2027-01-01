@@ -580,7 +580,7 @@ class Studio:
         if action == "calibrate":
             cfg = native.configuration(data.get("config"), self.host, self.devices, require_weights=False)
             self.emit("正在测量显存、计算与主存传输速度")
-            profile = self.calibration.measure(self.host, self.devices, cfg)
+            profile = self.calibration.measure(self.host, self.devices, cfg, self.observer)
             with self.lock:
                 self.set_hardware(cfg, profile)
                 self.trial_plan = None
@@ -614,7 +614,7 @@ class Studio:
             profile = self.measurements(cfg)
             if not profile["rows"] or profile["cores"] != cfg["cores"]:
                 self.emit("正在标定本次跑分使用的显卡")
-                profile = self.calibration.measure(self.host, self.devices, cfg)
+                profile = self.calibration.measure(self.host, self.devices, cfg, self.observer)
             with self.lock:
                 self.set_hardware(cfg, profile)
             result = studio_benchmark.run(self, cfg, changed_layout)

@@ -3,6 +3,15 @@
 #include "execution/qwen.hpp"
 
 namespace ae::flash::detail {
+inline void validate_input(const qwen::Request& r) {
+    const int inputs=int(!r.messages.empty())+int(!r.prompt.empty())+int(!r.ids.empty());
+    if (inputs!=1) throw std::invalid_argument("supply exactly one prompt, message history or token list");
+    if ((r.plain || !r.ids.empty()) && r.effort!=qwen::Effort::off)
+        throw std::invalid_argument("effort only applies to chat");
+    if ((!r.tools.empty() || !r.messages.empty()) && (r.plain || !r.ids.empty()))
+        throw std::invalid_argument("Flash messages and tools require chat input");
+}
+
 inline std::string_view trim(std::string_view text) {
     constexpr std::string_view spaces=" \t\r\n\f\v";
     const auto first=text.find_first_not_of(spaces);

@@ -814,6 +814,7 @@ int main(int argc, char** argv) try {
         ++transitions;
         if (load && transitions == 2) throw std::runtime_error("test load failure");
         if (load && transitions == 3) throw Interrupted{};
+        if (load && transitions == 4) throw ae::qwen::LoadCancelled{};
     };
     // Optional integration check: reader, projector, PNG and independent SVE1 reference.
     if (argc == 5) {
@@ -1099,6 +1100,24 @@ int main(int argc, char** argv) try {
                                        {"content", i ? "second" : "first"}});
     post(history);
     {
+        auto aliases = history;
+        auto& msg = aliases["messages"][1];
+        msg["reasoning"] = msg["reasoning_content"];
+        msg["reasoning_text"] = msg["reasoning_content"];
+        post(aliases);
+        msg["reasoning"] = "";
+        msg["reasoning_text"] = nullptr;
+        post(aliases);
+        msg["reasoning"] = "conflicting";
+        auto error = Json::parse(post(aliases, 400));
+        check(error["error"]["message"] == "Conflicting assistant reasoning fields.",
+              "conflicting reasoning aliases must be rejected");
+        msg["reasoning"] = 42;
+        error = Json::parse(post(aliases, 400));
+        check(error["error"]["message"] == "Conflicting assistant reasoning fields.",
+              "non-string reasoning alias must not replace the existing string");
+    }
+    {
         auto sdk = history;
         auto& msg = sdk["messages"][1];
         msg["parsed"] = nullptr;
@@ -1219,6 +1238,10 @@ int main(int argc, char** argv) try {
     const auto interrupted = Json::parse(body(admin.Post("/v1/admin/load"), 503));
     check(interrupted["error"]["code"] == "model_transition_failed" &&
           Json::parse(body(client.Get("/health")))["status"] == "unloaded", "interrupted reload stuck");
+    const auto cancelled_load = Json::parse(body(admin.Post("/v1/admin/load"), 503));
+    check(cancelled_load["error"]["code"] == "model_transition_failed" &&
+          cancelled_load["error"]["message"] == "weight loading cancelled" &&
+          Json::parse(body(client.Get("/health")))["status"] == "unloaded", "cancelled reload stuck");
     body(admin.Post("/v1/admin/load"));
     check(Json::parse(body(client.Get("/health")))["status"] == "ok", "model reload");
     const auto loads = [&] {

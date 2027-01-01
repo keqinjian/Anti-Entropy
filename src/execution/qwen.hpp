@@ -30,6 +30,11 @@ inline constexpr unsigned lookup_limit=max_verify_rows-1;
 inline constexpr unsigned lookup_limit=8;
 #endif
 
+// Model constructors may stop before a generation result can be returned.
+struct LoadCancelled : std::exception {
+    const char* what() const noexcept override { return "weight loading cancelled"; }
+};
+
 struct ContextOverflow : std::invalid_argument {
     using std::invalid_argument::invalid_argument;
 };

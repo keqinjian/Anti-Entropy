@@ -898,8 +898,7 @@ int run(const std::vector<std::string>& args) {
         load_progress::prepare();
     }
 #endif
-    auto host=probe(limits.gpus);
-    if (limits.cores<=host.cores) limit_cores(limits.cores,!limits.gpus.empty());
+    auto host=probe_limited(limits.gpus,limits.cores);
     if (flash_bench) {
         if (limits.cores>host.cores || std::min(limits.ram,host.free_ram)<128*MiB)
             throw std::invalid_argument("check CPU budget and allow 128 MiB RAM for Flash FFN");
@@ -977,6 +976,9 @@ int wmain(int argc,wchar_t** argv) try {
 int main(int argc,char** argv) try {
     return run({argv+1,argv+argc});
 #endif
+} catch (const ae::qwen::LoadCancelled& e) {
+    std::cerr << "ae: " << e.what() << '\n';
+    return 130;
 } catch (const std::exception& e) {
     std::cerr << "ae: " << e.what() << '\n';
     return 2;

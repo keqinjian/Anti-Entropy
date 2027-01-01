@@ -552,7 +552,7 @@ public:
         } catch (const std::exception& e) {
             throw failed(e.what());
         } catch (...) {
-            // Bonsai can signal an interrupted upload with a non-std exception.
+            // Keep the model unloaded even if a custom runtime throws a non-std exception.
             throw failed("Model transition interrupted.");
         }
         const auto elapsed = ms(Clock::now() - start);
