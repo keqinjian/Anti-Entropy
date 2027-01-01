@@ -226,9 +226,9 @@ const overview = (() => {
         el('ov-lens').hidden=!streaming;
         write('ov-wave',streaming ? signal() : '');
         el('ov-library').disabled=app.busy();
-        const label=edited ? '继续配置模型' : empty ? 'Qwen4 35B A3B' : stackPortrait.identity(c,p?.model_id);
+        const label=edited ? '继续配置模型' : empty ? '选择本机模型' : stackPortrait.identity(c,p?.model_id);
         const desc=error?.message || (edited ? '部署页已保留你的修改。确认设备和预算后，再启动服务。' :
-            empty ? 'UD-Q6_K_XL · 两片共 48.63 GiB。已有权重可直接选择本机目录。' :
+            empty ? '可准备 Qwen4 或实验性 Flash Next 权重，也可以直接选择本机目录。' :
             live && s.port ? 'http://127.0.0.1:'+s.port+'/v1' : basename(c.weights));
         const action=empty && !error ? html`<button data-qwen class="primary">${qwenDownload.label(state.download)}</button>
                 <button id="ov-choose" ${disabled(app.busy())}>${icon('folder')} 本机权重</button>` :

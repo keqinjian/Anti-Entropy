@@ -106,7 +106,7 @@ class MirrorTest(unittest.TestCase):
         iq = self.root / weights.IQ3_FOLDER / name
         with patch.object(weights, "IQ3_SHARDS", ((name, 6, self.digest),)):
             state, _ = self.download(b"abc", variant="iq3_xxs")
-            self.assertEqual([v["status"] for v in state["variants"]], ["ready", "error"])
+            self.assertEqual([v["status"] for v in state["variants"]], ["ready", "error", "idle"])
             headers = {"Content-Range": "bytes 3-5/6", "X-Linked-ETag": self.digest}
             state, request = self.download(b"def", headers, variant="iq3_xxs", source="modelscope")
             self.assertEqual(request.get_header("Range"), "bytes=3-")
@@ -116,4 +116,4 @@ class MirrorTest(unittest.TestCase):
             iq.unlink()
             restored = weights.Download(self.root).snapshot()["variants"]
             self.assertEqual([(d["status"], d["source"]) for d in restored],
-                             [("ready", "huggingface"), ("paused", "modelscope")])
+                             [("ready", "huggingface"), ("paused", "modelscope"), ("idle", "huggingface")])

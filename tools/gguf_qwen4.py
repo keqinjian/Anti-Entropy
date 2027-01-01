@@ -134,7 +134,7 @@ class Directory:
         # Keep array descriptors distinct from two-element numeric arrays.
         return dict(kind=kind, count=count)
 
-    def metadata(self, count, *, identify=False):
+    def metadata(self, count, *, identify=False, flash=False):
         if count > 4096:
             raise struct.error
         meta = {}
@@ -146,24 +146,36 @@ class Directory:
             if identify:
                 if key == "general.architecture" and meta[key] != "qwen4exp":
                     return None
-                # Flash Next shares the architecture name. Match flash::matches before scanning BPE.
-                if meta.get("qwen4exp.expert_count") == 512 and meta.get("qwen4exp.embedding_length") == 2560:
+                # Flash Next shares the architecture name. Separate the two
+                # families before scanning the large tokenizer arrays.
+                if "qwen4exp.expert_count" in meta and "qwen4exp.embedding_length" in meta:
+                    is_flash = (meta["qwen4exp.expert_count"] == 512 and
+                                meta["qwen4exp.embedding_length"] == 2560)
+                    if flash != is_flash:
+                        return None
+        if identify:
+            if flash:
+                if (meta.get("general.architecture") != "qwen4exp" or
+                        meta.get("qwen4exp.expert_count") != 512 or
+                        meta.get("qwen4exp.embedding_length") != 2560):
                     return None
-        if identify and "general.architecture" not in meta and "qwen4exp.block_count" not in meta:
-            return None
+            elif "general.architecture" not in meta and "qwen4exp.block_count" not in meta:
+                return None
         return meta
 
-    def tensors(self, count, alignment, length, remaining):
+    def tensors(self, count, alignment, length, remaining, *, blocks=BLOCKS, layout_error=None, range_error=None):
         if type(alignment) is not int or alignment <= 0 or alignment & (alignment - 1):
             raise struct.error
         ranges = []
         for _ in range(count):
             name, rank = self.string(), self.read(4)
             if not 1 <= rank <= 4 or name not in remaining:
-                raise Incompatible("Qwen4 张量重复或名称、维数不符。请检查分片是否来自同一套量化权重。")
+                raise Incompatible(layout_error or "Qwen4 张量重复或名称、维数不符。请检查分片是否来自同一套量化权重。")
             dims = tuple(self.read(10) for _ in range(rank))
             kind, offset = self.read(4), self.read(10)
             if remaining.pop(name) != (kind, *dims):
+                if layout_error:
+                    raise Incompatible(layout_error)
                 if name.startswith("blk.40."):
                     raise Incompatible("Qwen4 NextN 草稿头布局与主干量化版本不符。")
                 if name.endswith("_exps.weight"):
@@ -171,13 +183,13 @@ class Directory:
                 if name.endswith("token_embd.weight"):
                     raise Incompatible("Qwen4 词嵌入或 PLE 表布局与主干量化版本不符。")
                 raise Incompatible("Qwen4 张量类型或形状不符。请使用 35B A3B 的 UD-Q6_K_XL 或 UD-IQ3_XXS。")
-            block, size = BLOCKS[kind]
+            block, size = blocks[kind]
             ranges.append((offset, offset + math.prod(dims) // block * size))
         base = (self.pos + alignment - 1) & -alignment
         previous = 0
         for start, end in sorted(ranges):
             if start % alignment or start < previous or end > length - base:
-                raise Incompatible("GGUF 张量偏移异常、区间重叠或数据被截断。请检查下载是否完整。")
+                raise Incompatible(range_error or "GGUF 张量偏移异常、区间重叠或数据被截断。请检查下载是否完整。")
             previous = end
 
 

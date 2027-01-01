@@ -1,4 +1,4 @@
-"""Qwen4 first-run candidates. Studio previews each with the native allocator."""
+"""First-run candidates. Studio previews each with the native allocator."""
 from copy import deepcopy
 from math import ceil, isfinite
 
@@ -41,6 +41,225 @@ def qwen4_readiness(host, devices, variant="q6_k_xl"):
             return dict(status="warning", message="单卡可能需要分层加载。主存有限时建议避免大额锁页，将权重放在 SSD 或改用较小的 IQ3_XXS。")
         return dict(status="ok", message="建议先标定显卡，预览速度优先方案，比较动态缓存和 GPU 直读专家。也可试用较小的 IQ3_XXS。")
     return dict(status="ok", message="建议先预览速度优先方案。引擎会核对实际可用显存、专家驻留和预填窗口。")
+
+
+
+FLASH_CONTEXT_MAX = 262144
+FLASH_LAYERS = 48
+FLASH_EXPERTS = 512
+FLASH_CPU_HINT = "Flash Next 支持纯 CPU 命令行推理（ae run 权重目录 --cpu --plan），Studio 自动部署仍需 NVIDIA 显卡。"
+
+
+def flash_readiness(host, devices):
+    """Inventory guidance, not a claim that a specific model will fit."""
+    cards = [d for d in devices if (d.get("sm") or 0) >= 70]
+    if not cards:
+        return dict(status="warning", message=FLASH_CPU_HINT)
+    return dict(status="ok", message="Flash Next 可预览单卡或多卡、单路配置。"
+                "低显存可分层调入专家，显存和主存预算由引擎实际核算；未实测前不承诺速度。")
+
+
+def _flash_budget(host, devices, config):
+    cards = {d["gpu"]: d for d in devices}
+    grants = []
+    if not 1 <= len(config["gpus"]) <= 4:
+        raise native.Error("invalid_gpu", "请选择 1 到 4 张显卡。" + FLASH_CPU_HINT)
+    reserve = native.integer(config["reserve_mib"], "显存预留", 0)
+    for grant in config["gpus"]:
+        card = cards.pop(grant["gpu"], None)
+        if card is None:
+            raise native.Error("invalid_gpu", "所选显卡不可见或重复，请重新选择。")
+        if 0 < (card.get("sm") or 0) < 70:
+            raise native.Error("invalid_gpu", "Flash Next 自动部署请选择已覆盖的 SM 7.0 或更新显卡。" + FLASH_CPU_HINT)
+        cap = min(native.gpu_budget_mib(card, reserve), native.integer(grant["vram_mib"], "显存上限"))
+        if not cap:
+            raise native.Error("invalid_gpu", "所选显卡在预留后没有可用显存，请调整所选设备。")
+        grants.append(dict(gpu=grant["gpu"], vram_mib=cap))
+    ram = config["ram_mib"]
+    for key in ("ram_bytes", "available_bytes"):
+        if host.get(key) is not None:
+            ram = min(ram, host[key] >> 20)
+    if not ram or not config["pinned_mib"]:
+        raise native.Error("invalid_budget", "Flash GPU 部署需要主存和非零锁页内存，具体容量以原生预览为准。")
+    # Keep context exactly as requested. A smaller context is a manual decision.
+    native.integer(config["context"], "Flash 上下文", 1, FLASH_CONTEXT_MAX)
+    base = dict(config, gpus=grants, cores=min(config["cores"], host["physical_cores"]),
+                ram_mib=ram, pinned_mib=min(config["pinned_mib"], ram), parallel=1,
+                inference={}, kv_format="f32", kv_pool_tokens=0, codec_policy="baseline", goal="balanced")
+    native.check_limits(base, host)
+    return base
+
+
+def _flash_draft(config, base):
+    """Only consider an explicitly supplied local pack; native plan checks its contents."""
+    opts = config.get("inference", {})
+    if opts.get("model_id") != native.FLASH or not opts.get("draft_dir"):
+        return {}, ""
+    if len(base["gpus"]) != 2 or base["cores"] < 2:
+        return {}, "已选择的 RT 草稿需双卡和至少两个核，推荐不启用草稿。"
+    directory = native.local_path(opts["draft_dir"])
+    if not directory.is_dir() or not all((directory / file).is_file()
+            for file in ("dense.txt", "dense.bin", "experts.txt", "experts.bin")):
+        return {}, "已选择的 RT 目录缺少原生草稿文件，推荐不启用草稿。"
+    checkpoint = min(opts.get("checkpoint_mib", 0), base["ram_mib"])
+    if not checkpoint:
+        return {}, "已选择的 RT 草稿需断点预算，推荐不启用草稿。"
+    return dict(model_id=native.FLASH, graph=True, checkpoint_mib=checkpoint,
+                draft_dir=str(directory)), "仅尝试已选择的本机 RT 草稿（单步验证）。"
+
+
+def recommend_flash(host, devices, config):
+    """Give native-plan candidates without reusing Qwen4 placement heuristics."""
+    try:
+        base = _flash_budget(host, devices, config)
+        draft, note = _flash_draft(config, base)
+    except native.Error as exc:
+        return [dict(kind=k, title=t, reason=str(exc), config=None, model_id=native.FLASH)
+                for k, t in TITLES.items()]
+
+    def offer(kind, cfg, reason):
+        return dict(kind=kind, title=TITLES[kind], reason=reason, config=deepcopy(cfg), model_id=native.FLASH)
+
+    count = len(base["gpus"])
+    staged_pin = min(base["pinned_mib"], 64 * count)
+    balanced = dict(base, pinned_mib=staged_pin, cores=min(base["cores"], max(4, count)))
+    fast = dict(base, goal="prefill", inference=draft)
+    if draft:
+        fast["codec_policy"] = "phase"
+    economy = dict(base, goal="decode", cores=min(base["cores"], max(2, count)), pinned_mib=staged_pin)
+    return [
+        offer("balanced", balanced, "单路严格精度，保留所选上下文与各卡预算，按原生规划选择预填窗口。不启用 RT 或压缩 KV。"),
+        offer("fast", fast, "优先比较预填和专家驻留方案，保留所选上下文与资源上限。" + note),
+        offer("economy", economy, "单路严格精度，降低预填目标、核数和锁页占用，不缩短上下文、不人为挤出专家。"),
+    ]
+
+
+def check_flash_plan(config, plan):
+    """Verify a first-run Flash plan belongs to the proposed configuration."""
+    if plan.get("model_id") != native.FLASH:
+        raise native.Error("unsupported_model", "引擎未识别为 Flash Next Q8G；请核对权重或引擎版本。")
+    native.check_inference(config, plan)
+    opts = config["inference"]
+    stages = plan.get("stages", [])
+    grants = config["gpus"]
+    layout = (len(stages) == len(grants) and bool(stages)
+              and stages[0].get("begin") == 0 and stages[-1].get("end") == FLASH_LAYERS)
+    if layout:
+        layout = all(s.get("gpu") == g["gpu"] and type(s.get("end")) is int
+                     and type(s.get("begin")) is int and s["end"] > s["begin"]
+                     and 0 < s.get("bytes", 0) <= g["vram_mib"] << 20
+                     and (i == 0 or stages[i-1]["end"] == s["begin"])
+                     for i, (s, g) in enumerate(zip(stages, grants)))
+    if (not layout or plan.get("parallel") != 1 or plan.get("context_per_lane") != config["context"]
+            or plan.get("kv_pool_tokens") != 0 or plan.get("batch_decode") or plan.get("batch_verify")
+            or plan.get("prefill_helper") or plan.get("flash_duet") or plan.get("flash_ahead")
+            or plan.get("lookup_max") or plan.get("cpu_int8")
+            or not 0 < plan.get("prefill_window", 0) <= config["context"]
+            or plan.get("vram_bytes") != sum(s["bytes"] for s in stages)):
+        raise native.Error("layout_mismatch", "Flash 推荐预览的设备、上下文或单路执行与所选设置不同。")
+    host, work = plan.get("host_weights"), plan.get("state_and_work_bytes")
+    pin, peak_pin = plan.get("pinned_bytes"), plan.get("peak_pinned_bytes")
+    if (any(type(n) is not int or n < 0 for n in (host, work, pin, peak_pin))
+            or host + work > config["ram_mib"] << 20
+            or plan.get("peak_host_bytes", 0) > config["ram_mib"] << 20
+            or max(pin, peak_pin) > config["pinned_mib"] << 20):
+        raise native.Error("layout_mismatch", "Flash 推荐预览的主存、锁页占用与所选预算不同。")
+    if not opts.get("draft_dir") and (plan.get("mtp_max") or plan.get("flash_draft_bytes")):
+        raise native.Error("draft_mismatch", "未选择 RT 草稿，但引擎预览报告启用了草稿。")
+    if native.matmul(config) == native.FLASH_IQ and not plan.get("flash_packed_experts"):
+        raise native.Error("matmul_mismatch", "Flash Boost 未确认常驻的 IQ 专家布局。")
+
+
+def _flash_full(plan):
+    return bool(plan.get("expert_full_bytes") and
+                plan.get("expert_cache_bytes", 0) >= plan["expert_full_bytes"])
+
+
+def _flash_summary(plan):
+    items = ["Flash Boost 混合精度（回答可能变化）" if plan.get("matmul") == native.FLASH_IQ else "严格精度",
+             f'{plan["prefill_window"]:,} 行预填']
+    if _flash_full(plan):
+        items.append("显存容纳全部专家")
+    elif plan.get("expert_full_bytes"):
+        items.append(f'专家显存缓存覆盖 {plan["expert_cache_bytes"] / plan["expert_full_bytes"]:.1%}')
+    if plan.get("graph"):
+        items.append("Graph")
+    if plan.get("mtp_max"):
+        items.append(f'RT {plan["mtp_max"]} 步验证')
+    return "，".join(items) + "。仅为容量预览，未测量生成速度。"
+
+
+def try_flash_preview(config, preview):
+    """Fall back only for an explicitly optional layout rejected by the allocator."""
+    try:
+        return preview(config)
+    except native.Error as exc:
+        reason = native.explain(exc)
+        if (reason.code in ("budget_shortfall", "flash_graph", "flash_draft", "flash_checkpoint",
+                            "flash_chain", "codec_unavailable", "codec_inactive", "unsupported_matmul")
+                or (exc.code == "engine_error" and str(exc).removeprefix("ae: ").startswith(
+                    ("Flash resource budgets cannot fit", "Flash draft:",
+                     "Flash draft checkpoint budget cannot hold a full prefill tile")))):
+            return None
+        raise
+
+
+def preview_flash(offer, balanced, preview, *, boost=False):
+    """Return only an actual model-bound plan; never score unmeasured hardware."""
+    cfg = offer["config"]
+    if cfg is None:
+        raise native.Error("unavailable", offer["reason"])
+
+    def admitted(candidate):
+        result = preview(candidate)
+        check_flash_plan(result.config, result.plan)
+        return result
+
+    if offer["kind"] != "fast":
+        chosen = admitted(cfg)
+        return dict(offer, config=chosen.config, reason=offer["reason"] + _flash_summary(chosen.plan)), chosen
+
+    # Baseline for this comparison uses the owner's limits and no speculative state.
+    plain = dict(cfg, inference={}, codec_policy="baseline")
+    chosen = try_flash_preview(plain, admitted)
+    if chosen is None:
+        if balanced is None:
+            raise native.Error("unavailable", "Flash 预填优先方案未通过资源预览，请调整显存或主存预算。")
+        check_flash_plan(balanced.config, balanced.plan)
+        return dict(offer, config=balanced.config, reason="预填优先方案未通过资源预览，保留均衡档。" +
+                    _flash_summary(balanced.plan)), balanced
+    reason = offer["reason"]
+
+    if cfg["inference"].get("draft_dir"):
+        if _flash_full(chosen.plan):
+            rt = try_flash_preview(cfg, admitted)
+            if rt and _flash_full(rt.plan) and rt.plan.get("graph") and rt.plan.get("mtp_max") == 1:
+                chosen = rt
+                # Boost has separate numerical behavior. Try only on a confirmed
+                # RT pack and when the native allocator advertises flash-iq.
+                if boost and rt.plan.get("boost_matmul") == native.FLASH_IQ:
+                    mixed = try_flash_preview(dict(cfg, inference=dict(cfg["inference"], matmul=native.FLASH_IQ)), admitted)
+                    if mixed and _flash_full(mixed.plan) and mixed.plan["prefill_window"] >= 512:
+                        chosen = mixed
+            else:
+                reason += "RT 方案未通过资源或布局预览，保留无草稿方案。"
+        else:
+            reason += "专家未全驻留，保留无草稿方案。"
+    elif _flash_full(chosen.plan):
+        graph = dict(model_id=native.FLASH, graph=True, checkpoint_mib=0, draft_dir="")
+        trial = try_flash_preview(dict(plain, inference=graph), admitted)
+        if trial and _flash_full(trial.plan) and trial.plan.get("graph"):
+            chosen = trial
+            reason += "已核对可用的常驻 Graph 方案。"
+    elif 0 < chosen.plan.get("expert_cache_slots", 0) < FLASH_EXPERTS:
+        phase = try_flash_preview(dict(plain, codec_policy="phase"), admitted)
+        if phase and (phase.plan.get("ssd_backing_bytes", 0) < chosen.plan.get("ssd_backing_bytes", 0)
+                      and phase.plan.get("prefill_window", 0) >= chosen.plan.get("prefill_window", 0)
+                      and phase.plan.get("expert_cache_bytes", 0) >= chosen.plan.get("expert_cache_bytes", 0)):
+            chosen = phase
+            reason += "分阶段驻留减少计划中的磁盘权重，不代表实际吞吐。"
+
+    return dict(offer, config=chosen.config, reason=reason + _flash_summary(chosen.plan)), chosen
 
 
 def quick_cost():

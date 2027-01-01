@@ -51,7 +51,7 @@ class QuickTrialTest(unittest.TestCase):
         args = SimpleNamespace(recommend="balanced", quick_tune=True, recommend_gpu=0,
                                vram_mib=6144, ram_mib=16384, pinned_mib=64, cores=2)
         with (patch.object(native, "inventory", return_value=("fixture +server", self.cards, host)),
-              patch.object(studio_server.doctor, "weights_check", return_value=dict(status="ok")),
+              patch.object(studio_server.doctor, "weights_check", return_value=dict(status="ok", model_id=native.QWEN)),
               patch.object(native, "probe_selected", return_value=(self.cards, "bunny-service-v2")),
               patch.object(native, "preview", return_value=dict(model_id=native.QWEN))):
             app = studio_server.Studio(w.ae, w.folder.parent, w.config["weights"])

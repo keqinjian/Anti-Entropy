@@ -143,9 +143,15 @@ class QwenDirectoryTest(unittest.TestCase):
     def test_other_models_keep_their_own_admission(self):
         flash = {"general.architecture": "qwen4exp", "qwen4exp.expert_count": 512,
                  "qwen4exp.embedding_length": 2560}
-        for meta in (flash, {"general.architecture": "qwen35"}):
-            self.model.write_bytes(directory(meta))
-            result = doctor.weights_check(self.model)
-            self.assertEqual(result["status"], "ok")
-            self.assertNotIn("model_id", result)
-            self.assertEqual(doctor.weights_check(self.model, require_qwen4=True)["status"], "blocked")
+        self.model.write_bytes(directory(flash))
+        result = doctor.weights_check(self.model)
+        self.assertEqual(result["status"], "blocked")
+        self.assertIn("Flash Next", result["message"])
+        self.assertNotIn("model_id", result)
+        self.assertEqual(doctor.weights_check(self.model, require_qwen4=True)["status"], "blocked")
+        self.model.write_bytes(directory({"general.architecture": "qwen35"}))
+        result = doctor.weights_check(self.model)
+        self.assertEqual(result["status"], "ok")
+        self.assertNotIn("model_id", result)
+        self.assertEqual(doctor.weights_check(self.model, require_qwen4=True)["status"], "blocked")
+        self.assertEqual(doctor.weights_check(self.model, require_recommendable=True)["status"], "blocked")

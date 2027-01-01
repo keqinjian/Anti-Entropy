@@ -207,7 +207,7 @@ nx.register('overview', (() => {
             <div class="host-row"><span class="lab">CUDA</span><span class="mono small">${h.cuda || '—'}</span><span></span></div>
             <div class="host-row"><span class="lab">引擎</span><span class="mono small ellipsis" title="${s.capabilities.engine}">${s.capabilities.engine || '未发现'}</span><span></span></div>
             <div class="host-row"><span class="lab">配置库</span><span class="small">${s.presets.length ? s.presets.length + ' 个已保存部署' : '暂无'}</span><span></span></div>
-            ${d && ['running','pausing','paused','error'].includes(d.status) ? html`<div class="host-row"><span class="lab">${d.variant === 'iq3_xxs' ? 'IQ3' : 'Q6'} 下载</span>
+            ${d && ['running','pausing','paused','error'].includes(d.status) ? html`<div class="host-row"><span class="lab">${nxDownload.shortLabel(d)} 下载</span>
                 <div class="bar"><i class="acc" style="width:${fmt.pct(d.done, d.total)}%"></i></div>
                 <button class="b sm" data-ov="download">${nxDownload.label(d)} · ${fmt.dec(fmt.pct(d.done, d.total), 1)}%</button></div>` : ''}
             <p class="note">内存上限 ${fmt.mibGiB(config.ram_mib)} GiB · 分配 ${budget} 个物理核</p>`;

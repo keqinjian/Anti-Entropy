@@ -826,16 +826,24 @@ class Studio:
         return self.deploy(action, cfg, workspace, current)
 
     def offers(self, config):
-        report = doctor.weights_check(Path(config["weights"]), require_qwen4=True)
+        report = doctor.weights_check(Path(config["weights"]), require_recommendable=True)
         if report["status"] != "ok":
             raise Error("invalid_weights", report["message"])
+        model_id = report.get("model_id")
+        if model_id not in (native.QWEN, native.FLASH):
+            raise Error("unsupported_model", "自动推荐仅支持已识别的 Qwen4 与 Flash Next Q8G 权重。其它模型请使用手动预览。")
         probed = native.probe_selected(self.ae, config, self.devices, self.engine_help)
         svc = self.service
         if svc and svc.incarnation and isinstance(svc.plan, dict):
             probed = studio_recommend.after_unload(probed[0], svc.plan), probed[1]
-        hardware = self.measurements(config)
-        offers = studio_recommend.recommend(self.host, probed[0], config, calibration=hardware["rows"],
-                                           variant=report.get("variant", "q6_k_xl"))
+        if model_id == native.FLASH:
+            # Qwen placement estimates and operator calibration cannot price Flash.
+            hardware = NO_MEASUREMENT
+            offers = studio_recommend.recommend_flash(self.host, probed[0], config)
+        else:
+            hardware = self.measurements(config)
+            offers = studio_recommend.recommend(self.host, probed[0], config, calibration=hardware["rows"],
+                                               variant=report.get("variant", "q6_k_xl"))
         return probed, offers, hardware
 
     def preview_offer(self, offer, probed):
@@ -851,13 +859,27 @@ class Studio:
         preview.caps, preview.hints = dict(self.caps, model_id=None), []
         preview.plan = preview.codec_baseline = None
         preview.deploy("plan", cfg, workspace, preview.bunny, probed=probed)
-        if preview.plan.get("model_id") != native.QWEN:
-            raise Error("unsupported_model", "自动推荐需引擎识别出 Qwen4 35B A3B。其它模型请使用手动预览。")
-        if (offer.get("variant") == "iq3_xxs") != (preview.plan.get("variant") == "iq3_xxs"):
+        expected = offer.get("model_id", native.QWEN)
+        if preview.plan.get("model_id") != expected:
+            raise Error("unsupported_model", "引擎识别出的模型与自动推荐不符，请核对权重和引擎版本。")
+        if expected == native.FLASH:
+            studio_recommend.check_flash_plan(preview.config, preview.plan)
+        elif (offer.get("variant") == "iq3_xxs") != (preview.plan.get("variant") == "iq3_xxs"):
             raise Error("variant_mismatch", "引擎预览与所选 Qwen4 权重量化不符，请检查引擎版本和分片。")
         return preview
 
     def evaluate_offer(self, offer, probed, config, calibration, balanced=None):
+        if offer.get("model_id") == native.FLASH:
+            if offer["config"] is None:
+                return offer, self.preview_offer(offer, probed)
+            def preview_flash(cfg):
+                if self.closing:
+                    raise Error("closing", "Studio 正在退出。")
+                if balanced and cfg == balanced.config:
+                    return balanced
+                return self.preview_offer(dict(offer, config=cfg), probed)
+            boost = native.FLASH_IQ in probed[1] and "+cublas" in self.caps["engine"].split()
+            return studio_recommend.preview_flash(offer, balanced, preview_flash, boost=boost)
         if offer["kind"] != "fast" or offer["config"] is None:
             return offer, self.preview_offer(offer, probed)
         devices, help_text = probed
@@ -924,7 +946,8 @@ class Studio:
                     row["pin_offer"] = offer["pin_offer"]
                 if offer["kind"] == "balanced" and not preview.bunny["revision"]:
                     baseline = preview
-            if offer["kind"] == "fast" and baseline and offer.get("variant") != "iq3_xxs":
+            if (offer["kind"] == "fast" and baseline and offer.get("model_id") != native.FLASH
+                    and offer.get("variant") != "iq3_xxs"):
                 # Compare two-card Boost cuts against Boost with automatic cuts.
                 # Three/four-card and community trials retain the strict control.
                 control = rows[0]
@@ -976,12 +999,14 @@ class Studio:
             offer = next(row for row in offers if row["kind"] == args.recommend)
             baseline = None
             iq3 = offer.get("variant") == "iq3_xxs"
-            if args.recommend == "fast" and (iq3 or "qwen-stream-boost" in probed[1]):
-                balanced = self.preview_offer(offers[0], probed)
-                if not balanced.bunny["revision"]:
+            flash = offer.get("model_id") == native.FLASH
+            if args.recommend == "fast" and (flash or iq3 or "qwen-stream-boost" in probed[1]):
+                balanced = (studio_recommend.try_flash_preview(offers[0], lambda row: self.preview_offer(row, probed))
+                            if flash else self.preview_offer(offers[0], probed))
+                if balanced is not None and not balanced.bunny["revision"]:
                     baseline = balanced
             offer, preview = self.evaluate_offer(offer, probed, config, hardware["rows"], baseline)
-            if (not iq3 and getattr(args, "quick_tune", False) and args.recommend == "fast"
+            if (not (flash or iq3) and getattr(args, "quick_tune", False) and args.recommend == "fast"
                     and not preview.caps.get("bunny_v2")):
                 base = native.qwen_tuning_base(preview.config, preview.plan)
                 if base != preview.config:
@@ -994,9 +1019,12 @@ class Studio:
             self.caps, self.engine_help = preview.caps, preview.engine_help
             grant = self.config["gpus"][0]
             detail = offer["reason"].rstrip("。")
-            message = (f"已填入 Qwen4「{offer['title']}」方案，GPU {grant['gpu']} 显存上限 "
+            label = "Flash Next" if flash else "Qwen4"
+            message = (f"已填入 {label}「{offer['title']}」方案，GPU {grant['gpu']} 显存上限 "
                        f"{grant['vram_mib']:,} MiB。{detail}。请预览确认后启动。")
-            if getattr(args, "quick_tune", False) and iq3:
+            if getattr(args, "quick_tune", False) and flash:
+                message += "Flash Next 暂不参加首次实测调优。已填入静态推荐，不会自动启动测试。"
+            elif getattr(args, "quick_tune", False) and iq3:
                 message += "IQ3_XXS 暂不参加自动调优的整模对照，可在调优页标定本机算子。"
             elif getattr(args, "quick_tune", False):
                 print("首次实测 · 预览通过，独占所选显卡最多 180 秒、6 次。新方案需手动应用。", flush=True)
@@ -1249,7 +1277,10 @@ class Handler(BaseHTTPRequestHandler):
                 app = self.server.app
                 if data.get("mode") == "inspect":
                     info = app.download.control(data)
-                    info["qwen4"] = studio_recommend.qwen4_readiness(app.host, app.devices, variant=info["variant"])
+                    if info.get("model_id") == native.FLASH:
+                        info["readiness"] = studio_recommend.flash_readiness(app.host, app.devices)
+                    else:
+                        info["qwen4"] = studio_recommend.qwen4_readiness(app.host, app.devices, variant=info["variant"])
                 else:
                     with app.lock:
                         if app.closing:
@@ -1346,7 +1377,7 @@ def main():
     preset = parser.add_mutually_exclusive_group()
     preset.add_argument("--preset", help="prefill a saved deployment by name")
     preset.add_argument("--preset-file", type=Path, help="import portable budget preferences")
-    preset.add_argument("--recommend", choices=studio_recommend.TITLES, help="prefill one verified Qwen4 recommendation")
+    preset.add_argument("--recommend", choices=studio_recommend.TITLES, help="prefill one verified model recommendation")
     for name in RECOMMEND_LIMITS:
         parser.add_argument("--" + name.replace("_", "-"), type=int, metavar="N",
                             help="GPU index for --recommend" if name == "recommend_gpu" else "limit for --recommend")

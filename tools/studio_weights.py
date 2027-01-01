@@ -1,4 +1,4 @@
-"""Install one verified Qwen4 GGUF bundle at a time. No Hub client required."""
+"""Install one pinned GGUF bundle at a time. No Hub client required."""
 import hashlib
 from http.client import HTTPException
 import json
@@ -25,13 +25,19 @@ SOURCES = {
     "modelscope": ("ModelScope", "0cf55b45d14d0748b18b60b317acef3f8acf6091"),
 }
 DEFAULT_VARIANT = "q6_k_xl"
-VARIANTS = {DEFAULT_VARIANT: "UD-Q6_K_XL", "iq3_xxs": "UD-IQ3_XXS"}
+FLASH_VARIANT = "flash_q8g_iq3_s"
+FLASH_REPO = "rSalone/Qwen3.8-Flash-Next-GSQ-RCO-uncensored-q8g-GGUF"
+FLASH_REVISION = "148a8d27f94a3965e3acaf9044b15b49356ae839"
+FLASH_FOLDER = "Qwen3.8-Flash-Next-GSQ-RCO-uncensored-q8g"
+VARIANTS = {DEFAULT_VARIANT: "UD-Q6_K_XL", "iq3_xxs": "UD-IQ3_XXS", FLASH_VARIANT: "Q8G IQ3_S"}
 REVISIONS = {
     DEFAULT_VARIANT: {source: rev for source, (_, rev) in SOURCES.items()},
     "iq3_xxs": {
         "huggingface": "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda",
         "modelscope": "4f337fc72572913dbcadce9390076d255c6586e0",
     },
+    # Only the upstream Hugging Face revision has been independently verified.
+    FLASH_VARIANT: {"huggingface": FLASH_REVISION},
 }
 FOLDER = "Qwen4-35B-A3B-" + VARIANTS[DEFAULT_VARIANT]
 IQ3_FOLDER = "Qwen4-35B-A3B-" + VARIANTS["iq3_xxs"]
@@ -44,6 +50,12 @@ IQ3_SHARDS = (
     (IQ3_FOLDER + "-00001-of-00002.gguf", 17301864544, "0a55bfdb706aef740d138c4d1c4c0ac19ca4d715eaf5c37523bb0a028edc20e4"),
     (IQ3_FOLDER + "-00002-of-00002.gguf", 11520258240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),
 )
+# From the pinned Hugging Face tree's LFS metadata, not a fresh model download.
+# The second shard contains the matching PLE table; no separate PLE download.
+FLASH_SHARDS = (
+    (FLASH_FOLDER + "-IQ3_S-00001-of-00002.gguf", 55048292864, "d86514044309167f47127d2a3e06bc2cec2a293e9b85e059c312a4c268f38be2"),
+    (FLASH_FOLDER + "-IQ3_S-00002-of-00002.gguf", 28800138432, "316b46f3a2dbd68c900f43136ab9449f9dcc3725dfd8c794847c204bc161e113"),
+)
 BLOCK = 1 << 20
 
 
@@ -52,18 +64,26 @@ def shards(variant=DEFAULT_VARIANT):
         return SHARDS
     if variant == "iq3_xxs":
         return IQ3_SHARDS
-    raise ValueError("请选择有效的 Qwen4 量化版本。")
+    if variant == FLASH_VARIANT:
+        return FLASH_SHARDS
+    raise ValueError("请选择有效的量化版本。")
 
 
-def selected_source(data):
+def folder_name(variant):
+    return FLASH_FOLDER if variant == FLASH_VARIANT else "Qwen4-35B-A3B-" + VARIANTS[variant]
+
+
+def selected_source(data, variant=DEFAULT_VARIANT):
     source = data.get("source", DEFAULT_SOURCE)
-    if not isinstance(source, str) or source not in SOURCES:
-        raise ValueError("请选择有效的下载来源。")
+    if not isinstance(source, str) or source not in REVISIONS[variant]:
+        raise ValueError("请选择该权重版本支持的下载来源。")
     return source
 
 
 def shard_url(source, name, variant=DEFAULT_VARIANT):
     revision = REVISIONS[variant][source]
+    if variant == FLASH_VARIANT:
+        return f"https://huggingface.co/{FLASH_REPO}/resolve/{revision}/{name}"
     path = f"{VARIANTS[variant]}/{name}"
     if source == "modelscope":
         query = urlencode({"Revision": revision, "FilePath": path})
@@ -75,7 +95,7 @@ def target(parent, variant=DEFAULT_VARIANT):
     if not isinstance(parent, str) or not Path(parent).is_absolute() or parent.replace("\\", "/").startswith("//"):
         raise ValueError("请指定本机的绝对目录。")
     base = Path(parent).resolve()
-    folder = "Qwen4-35B-A3B-" + VARIANTS[variant]
+    folder = folder_name(variant)
     return base if base.name == folder else base / folder
 
 
@@ -184,6 +204,8 @@ class Download:
         return self.states[self.current]
 
     def receipt(self, variant):
+        if variant == FLASH_VARIANT:
+            return self.record.with_name("flash-next-q8g-download.json")
         return self.record if variant == DEFAULT_VARIANT else self.record.with_name(f"qwen4-{variant}-download.json")
 
     def restore(self, variant):
@@ -194,7 +216,7 @@ class Download:
         try:
             saved = json.loads(record.read_text(encoding="utf-8"))
             folder = target(saved["parent"], variant)
-            source = selected_source(saved)
+            source = selected_source(saved, variant)
             timestamp = record.stat().st_mtime_ns
             state.update(status="paused", source=source, parent=saved["parent"], folder=str(folder))
             if (saved.get("variant", DEFAULT_VARIANT) == variant and saved.get("revision") == REVISIONS[variant][source]
@@ -214,9 +236,17 @@ class Download:
         variant, source = state["variant"], state["source"]
         label, revisions = VARIANTS[variant], REVISIONS[variant]
         info = dict(folder="", phase="", done=0, bytes_s=0, error="", bytes=state["total"],
-                    label=label, quantization=label, experimental=variant != DEFAULT_VARIANT, mtp=True,
+                    label=label, quantization=label, experimental=variant != DEFAULT_VARIANT,
+                    model_id="qwen3.8-flash-next-q8g" if variant == FLASH_VARIANT else "qwen4-35b-a3b",
+                    mtp=variant != FLASH_VARIANT,
                     sources={k: SOURCES[k][0] for k in revisions},
                     revision=revisions[source], revisions=revisions.copy())
+        if variant == FLASH_VARIANT:
+            info.update(repository=FLASH_REPO,
+                        model_url=f"https://huggingface.co/{FLASH_REPO}/tree/{FLASH_REVISION}",
+                        license_url=f"https://huggingface.co/{FLASH_REPO}/blob/{FLASH_REVISION}/LICENSE",
+                        license_name="Qwen Community License 1.0",
+                        description="实验档 · 第三方 Q8G IQ3_S 两片 GGUF，含配套 PLE。RT 草稿可另行准备，普通推理无需草稿。下载及使用须遵守模型许可并保留许可声明。")
         info.update(state)
         return info
 
@@ -229,10 +259,10 @@ class Download:
             return self._snapshot()
 
     def control(self, data):
-        source = selected_source(data)
         variant = data.get("variant", DEFAULT_VARIANT)
         if not isinstance(variant, str) or variant not in VARIANTS:
-            raise ValueError("请选择有效的 Qwen4 量化版本。")
+            raise ValueError("请选择有效的量化版本。")
+        source = selected_source(data, variant)
         if data.get("mode") == "inspect":
             info = inspect(target(data.get("parent"), variant), variant)
             return self.describe(dict(info, source=source))
@@ -307,7 +337,8 @@ class Download:
                     self.save(folder, True)
             outcome = dict(status="ready" if base == self.state["total"] else "paused")
         except HTTPError as exc:
-            outcome = dict(status="error", error=f"{SOURCES[source][0]} 返回 HTTP {exc.code}，请稍后继续或切换来源。")
+            hint = "请检查网络后稍后继续。" if len(REVISIONS[self.current]) == 1 else "请稍后继续或切换来源。"
+            outcome = dict(status="error", error=f"{SOURCES[source][0]} 返回 HTTP {exc.code}，{hint}")
         except (URLError, HTTPException, TimeoutError, ConnectionError) as exc:
             outcome = dict(status="error", error=f"下载中断，请检查网络后继续。{exc}")
         except OSError as exc:

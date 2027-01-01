@@ -1,13 +1,30 @@
 'use strict';
 
 const qwenDownload = (() => {
-    let pending = false, lastCheck = 0, delay, previous, notify = false;
+    let pending = false, lastCheck = 0, delay, previous, notify = false, variant;
     const active = d => ['running','pausing'].includes(d?.status);
-    const label = d => ({ready:'使用已下载的 Qwen4',running:'查看下载',pausing:'查看下载',paused:'继续下载',error:'检查下载'}[d?.status] || '一键下载 Qwen4');
+    const FLASH = 'qwen3.8-flash-next-q8g', QWEN = 'qwen4-35b-a3b';
+    const model = d => d?.model_id || (d?.variant === 'flash_q8g_iq3_s' ? FLASH : QWEN);
+    const family = d => model(d) === FLASH ? 'Flash Next' : 'Qwen4';
+    const options = d => !d ? [] : d.variants?.length ? d.variants : [d];
+    const supports = (d,id) => options(d).some(v => model(v) === id);
+    const selected = d => options(d).find(v => v.variant === variant) || d;
+    const label = d => ({ready:'使用已下载的 ' + family(d),running:'查看下载',pausing:'查看下载',paused:'继续下载',error:'检查下载'}[d?.status] ||
+        (supports(d,FLASH) ? '准备模型权重' : '一键下载 Qwen4'));
     const parent = () => el('weight-parent').value.trim().replace(/^"(.+)"$/, '$1');
-    const modelPage = source => source === 'modelscope' ?
+    function trustedLink(raw) {
+        try {
+            const url = new URL(raw);
+            if (url.protocol === 'https:' && ['huggingface.co','modelscope.cn'].includes(url.hostname) &&
+                !url.username && !url.password && !url.port) return url.href;
+        } catch { /* invalid metadata */ }
+        return null;
+    }
+    const modelPage = (d, source) => model(d) === FLASH ? trustedLink(d.model_url) : source === 'modelscope' ?
         'https://modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF' :
-        'https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c/UD-Q6_K_XL';
+        'https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/' +
+            encodeURIComponent(d.revisions?.huggingface || '85a51187d937d87d799be9a10fa30732ee31432c') +
+            '/' + encodeURIComponent(d.quantization || 'UD-Q6_K_XL');
     const summary = d => d.status==='pausing' ? '正在暂停，保留进度…' :
         active(d) ? `${d.phase}　${decimal(pct(d.done,d.total),1)}% · ${usedOf(d.done,d.total)}${d.bytes_s ? " · "+decimal(d.bytes_s/2**20,1)+" MiB/s" : ""}` :
         d.status==='ready' ? '两片权重已通过 SHA-256 校验' :
@@ -26,12 +43,12 @@ const qwenDownload = (() => {
             ${hint?.message ? html`<br><span class="${hint.status==='warning' ? 'warm' : ''}">${hint.message}</span>` : ''}</p>`;
     }
     function use() {
-        const d = app.state.download;
+        const d = selected(app.state.download);
         if (d.status !== 'ready' || app.busy()) return;
         notify = false;
         el('modal').close();
         deploy.render(app.state);
-        deploy.picked(d.folder);
+        deploy.picked(d.folder, model(d));
         location.hash='deploy';
     }
     function check() {
@@ -42,10 +59,11 @@ const qwenDownload = (() => {
         delay = setTimeout(async () => {
             if (!el('weight-parent') || token !== lastCheck) return;
             try {
-                const info = await app.download('inspect',parent());
+                const chosen = variant;
+                const info = await app.download('inspect',parent(),undefined,chosen);
                 if (!app.state || !el('weight-parent') || token !== lastCheck) return;
                 const short = info.required > info.free;
-                write('weight-hardware',readiness(info.qwen4));
+                write('weight-hardware',readiness(info.readiness || info.flash || info.qwen4));
                 put('weight-folder',info.folder);
                 put('weight-room',`磁盘可用 ${memory(info.free)} · 还需下载 ${memory(info.required)}${short ? '，请换到空间足够的盘。' : ''}`);
                 put('weight-start',info.required===0 ? '校验已有权重' : info.required < info.total ? '继续下载' : '开始下载');
@@ -65,8 +83,8 @@ const qwenDownload = (() => {
         pending = true;
         form.querySelectorAll('button,input,select').forEach(b=>b.disabled=true);
         try {
-            const source = mode==='start' && app.state.download.sources ? el('weight-source').value : undefined;
-            await app.download(mode,parent(),source);
+            const source = mode==='start' && selected(app.state.download).sources ? el('weight-source').value : undefined;
+            await app.download(mode,parent(),source,variant);
         } catch (err) {
             if (el('weight-download')===form) put('weight-error',err.message);
             else notice(err.message);
@@ -78,18 +96,47 @@ const qwenDownload = (() => {
             }
         }
     }
-    function open() {
+    function choose(d) {
+        variant = d.variant;
+        const sources = Object.entries(d.sources || {huggingface:'Hugging Face'});
+        const source = el('weight-source');
+        write('weight-source', sources.map(([key,name])=>html`<option value="${key}">${name}</option>`));
+        source.value = d.source || sources[0][0];
+        el('weight-variant').value = variant || '';
+        el('weight-parent').value = d.parent;
+        const description = model(d) === FLASH ?
+            '第三方实验模型 · Q8G IQ3_S。两片共 ' + memory(d.total) + '（含主权重和 PLE）。建议先用严格单路预览，不包含可选 RT 草稿。' +
+            '许可：' + (d.license_name || '请查看发布者许可') + '，开始下载前请核对来源与许可条件，并保留许可声明。' :
+            'Unsloth · ' + (d.label || 'UD-Q6_K_XL') + ' · 两片 GGUF 共 ' + memory(d.total) +
+            (d.variant === 'iq3_xxs' ? '，实验性单卡单路。' : '，已含 Q8_0 嵌入表。');
+        put('weight-about', description);
+        source.onchange = () => {
+            const origin = el('weight-license'), exact = el('weight-license-exact');
+            const url = modelPage(d, source.value), license = trustedLink(d.license_url);
+            origin.hidden = !url;
+            if (url) origin.href = url; else origin.removeAttribute('href');
+            exact.hidden = !license;
+            if (license) exact.href = license; else exact.removeAttribute('href');
+        };
+        source.onchange();
+        el('weight-download').dataset.phase = '';
+        put('weight-error','');
+    }
+    function open(preferredModel) {
         const d=app.state?.download;
         if (!d) return;
-        const sources=Object.entries(d.sources || {huggingface:'Hugging Face'});
-        modal('Qwen4 35B A3B',html`<section id="weight-download">
-            <p>Unsloth · UD-Q6_K_XL · 两片 GGUF 共 ${memory(d.total)}，已含 Q8_0 嵌入表。</p>
+        const variants=options(d);
+        modal(supports(d,FLASH) ? '模型权重准备' : 'Qwen4 35B A3B',html`<section id="weight-download">
+            <label>模型与量化版本<select id="weight-variant">
+                ${variants.map(v => html`<option value="${v.variant || ''}">${family(v)} · ${v.label || 'UD-Q6_K_XL'} · ${memory(v.total)}</option>`)}
+            </select></label>
+            <p id="weight-about"></p>
             <div id="weight-hardware" aria-live="polite">${readiness()}</div>
             <p class="row hint" id="weight-origin">
                 <span class="reference">下载源<select id="weight-source" aria-label="下载源">
-                    ${sources.map(([key,name])=>html`<option value="${key}">${name}</option>`)}
                 </select></span>
-                <a id="weight-license" target="_blank" rel="noopener noreferrer">查看模型与许可 ↗</a>
+                <a id="weight-license" target="_blank" rel="noopener noreferrer">查看模型 ↗</a>
+                <a id="weight-license-exact" target="_blank" rel="noopener noreferrer" hidden>查看许可 ↗</a>
             </p>
             <label>保存到<input id="weight-parent" spellcheck="false" value="${d.parent}"></label>
             <div id="weight-folder" class="mono"></div>
@@ -104,11 +151,14 @@ const qwenDownload = (() => {
                 <button id="weight-use" class="primary" hidden>配置部署 ${icon('arrow')}</button>
             </div>
         </section>`);
-        const input=el('weight-parent'), source=el('weight-source');
-        source.value=d.source || sources[0][0];
-        source.onchange=()=>{el('weight-license').href=modelPage(source.value);};
-        source.onchange();
-        el('weight-download').dataset.phase='';
+        const input=el('weight-parent');
+        choose(active(d) ? d : preferredModel ? variants.find(v=>model(v)===preferredModel) || d :
+            ['paused','error','ready'].includes(d.status) ? d : variants.find(v=>v.variant==='q6_k_xl') || variants[0]);
+        el('weight-variant').onchange = () => {
+            if (pending || active(app.state.download)) return;
+            const v = options(app.state.download).find(x=>x.variant===el('weight-variant').value);
+            if (v) { choose(v); render(app.state.download); }
+        };
         input.oninput=()=>{put('weight-error',''); render(app.state.download);};
         if (el('weight-browse')) el('weight-browse').onclick=()=>app.act('pick_weights',{kind:'directory'},task=>{
             if (el('weight-parent')!==input) return;
@@ -121,17 +171,19 @@ const qwenDownload = (() => {
         render(d);
     }
     function render(d) {
-        const running=active(d);
+        const downloading=active(d);
         if (d && previous !== d.status) {
             notify = d.status==='error' || (d.status==='ready' && ['running','pausing'].includes(previous));
             previous = d.status;
         }
-        write('download-bar',running || (d && notify) ? html`<div class="banner"><div>Qwen4 · ${summary(d)}</div>
+        write('download-bar',downloading || (d && notify) ? html`<div class="banner"><div>${family(d)} · ${summary(d)}</div>
             <button data-qwen>${label(d)}</button></div>` : '');
         const form=el('weight-download');
         if (!d || !form || !el('modal').open || pending) return;
         notify = false;
-        const source=el('weight-source');
+        if (downloading && variant !== d.variant) choose(d);
+        d = selected(d);
+        const running = active(d), source=el('weight-source');
         if (running) {
             el('weight-parent').value=d.parent;
             if (d.source && source.value!==d.source) {
@@ -146,12 +198,13 @@ const qwenDownload = (() => {
         put('weight-progress',same ? summary(d) : '');
         el('weight-use').disabled=app.busy();
         if (el('weight-browse')) el('weight-browse').disabled=running || app.busy();
-        const key=d.status+':'+parent();
+        const key=JSON.stringify([variant,d.status,parent()]);
         if (form.dataset.phase===key) return;
         form.dataset.phase=key;
         ++lastCheck;
         el('weight-parent').disabled=running;
         source.disabled=running || source.options.length===1;
+        el('weight-variant').disabled=running || el('weight-variant').options.length===1;
         el('weight-origin').hidden=ready;
         el('weight-hardware').hidden=running || ready;
         el('weight-start').hidden=running || ready;
@@ -165,5 +218,5 @@ const qwenDownload = (() => {
                 `点「配置部署」自动填入权重目录。选好显卡后，${preview}，通过后再点「启动服务」。`);
         } else check();
     }
-    return {open,render,active,label};
+    return {open,render,active,label,supports};
 })();
