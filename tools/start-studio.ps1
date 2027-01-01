@@ -137,37 +137,50 @@ function Test-StudioNeedsVolta($compiler, $targets) {
 }
 
 function Resolve-StudioNvcc($compiler, $targets) {
-    $version = Get-CudaToolkitVersion $compiler
+    $hasCompiler = $compiler -and [IO.File]::Exists($compiler)
+    $version = if ($hasCompiler) { Get-CudaToolkitVersion $compiler } else { $null }
     $tooOld = -not $version -or $version -lt [version]'12.0'
     # Never silently override an explicit CUDACXX choice.
     if ($env:CUDACXX -and $tooOld) {
+        if (-not $hasCompiler) { throw "请检查 CUDACXX 指向的编译器。$env:CUDACXX" }
         if (-not $version) { throw "无法识别 CUDACXX 指向的 CUDA 编译器版本。$compiler" }
-        throw "CUDACXX 指向的 CUDA $($version.ToString(2)) 版本过旧。构建需要 CUDA 12.0 或更新版本（已验证 12.8）。"
+        throw "CUDACXX 指向的 CUDA $($version.ToString(2)) 版本过旧。最低要求 CUDA 12.0（12.0–12.7 未逐一实测，已验证 12.8）。"
     }
     $voltaProbe = if ($tooOld) { $null } else { $compiler }
     $needsVolta = Test-StudioNeedsVolta $voltaProbe $targets
     $missingVolta = $needsVolta -and ($tooOld -or -not (Test-StudioNvccVolta $compiler))
-    if (-not $tooOld -and -not $missingVolta) { return $compiler }
+    if (-not $tooOld -and -not $missingVolta) { return [IO.Path]::GetFullPath($compiler) }
     if ($env:CUDACXX) {
         throw "当前 nvcc 无法编译 Volta。请用 CUDACXX 指定 CUDA 12.8 或 12.9 的 nvcc.exe，或使用 Windows 预编译包。"
     }
     $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-    if ([IO.File]::Exists($compiler)) { [void]$seen.Add([IO.Path]::GetFullPath($compiler)) }
-    else { [void]$seen.Add($compiler) }
+    if ($hasCompiler) { [void]$seen.Add([IO.Path]::GetFullPath($compiler)) }
     $fallbacks = @(
+        if ($env:CUDA_PATH) { "$env:CUDA_PATH\bin\nvcc.exe" }
         Find-StudioTools nvcc.exe
         foreach ($toolkit in @($env:CUDA_PATH_V12_9, $env:CUDA_PATH_V12_8)) {
             if ($toolkit) { "$toolkit\bin\nvcc.exe" }
         }
     )
+    $fallbackLegacy = $null
+    $fallbackNoVolta = $false
     foreach ($other in $fallbacks) {
         if (-not $other -or -not [IO.File]::Exists($other)) { continue }
         $full = [IO.Path]::GetFullPath($other)
         if (-not $seen.Add($full)) { continue }
         $otherVersion = Get-CudaToolkitVersion $full
-        if (-not $otherVersion -or $otherVersion -lt [version]'12.0') { continue }
-        if ($needsVolta -and -not (Test-StudioNvccVolta $full)) { continue }
-        if ($tooOld) {
+        if (-not $otherVersion) { continue }
+        if ($otherVersion -lt [version]'12.0') {
+            if (-not $fallbackLegacy) { $fallbackLegacy = $otherVersion }
+            continue
+        }
+        if ($needsVolta -and -not (Test-StudioNvccVolta $full)) {
+            $fallbackNoVolta = $true
+            continue
+        }
+        if (-not $hasCompiler) {
+            Write-Host "使用 CUDA $($otherVersion.ToString(2))  $full"
+        } elseif ($tooOld) {
             $reason = if ($version) { "CUDA $($version.ToString(2))" } else { '不可用 nvcc' }
             Write-Host "跳过 $reason，改用 CUDA $($otherVersion.ToString(2))  $full"
         } else {
@@ -175,8 +188,17 @@ function Resolve-StudioNvcc($compiler, $targets) {
         }
         return $full
     }
+    if (-not $hasCompiler) {
+        if ($fallbackLegacy) {
+            throw "检测到 CUDA $($fallbackLegacy.ToString(2))，版本过旧。最低要求 CUDA 12.0（12.0–12.7 未逐一实测，已验证 12.8）。请用 CUDACXX 指定 CUDA 12.8+ 的 nvcc.exe，或设置 CUDA_PATH。"
+        }
+        if ($fallbackNoVolta) {
+            throw "当前 nvcc 无法编译 Volta。请用 CUDACXX 指定 CUDA 12.8 或 12.9 的 nvcc.exe，或使用 Windows 预编译包。"
+        }
+        throw '需要含 nvcc 与 cuBLAS 的 CUDA Toolkit（最低 12.0，已验证 12.8）。请设置 CUDA_PATH、CUDA_PATH_V12_8 或将 nvcc.exe 加入 PATH。'
+    }
     if (-not $version) { throw "无法识别当前 nvcc 版本。请设置 CUDA_PATH 或 CUDACXX 指向 CUDA 12.0+（已验证 12.8）。$compiler" }
-    if ($tooOld) { throw "当前 nvcc 为 CUDA $($version.ToString(2))，构建需要 CUDA 12.0 或更新版本（已验证 12.8）。请用 CUDACXX 指定 CUDA 12.8+ 的 nvcc.exe，或设置 CUDA_PATH。" }
+    if ($tooOld) { throw "当前 nvcc 为 CUDA $($version.ToString(2))，最低要求 CUDA 12.0（12.0–12.7 未逐一实测，已验证 12.8）。请用 CUDACXX 指定 CUDA 12.8+ 的 nvcc.exe，或设置 CUDA_PATH。" }
     throw "当前 nvcc 无法编译 Volta。请用 CUDACXX 指定 CUDA 12.8 或 12.9 的 nvcc.exe，或使用 Windows 预编译包。"
 }
 
@@ -313,24 +335,24 @@ try {
         } catch [IO.IOException] {
             throw "无法独占构建目录 $BuildDir。请检查另一个启动窗口是否在编译，或用 -BuildDir 指定其他目录。"
         }
-        Initialize-StudioHeaders
         Initialize-StudioCompiler
     }
 
-    $nvcc = $env:CUDACXX
-    if (-not $Exe -and $nvcc -and -not [IO.File]::Exists($nvcc)) { throw "请检查 CUDACXX 指向的编译器。$nvcc" }
-    if (-not $nvcc -and $env:CUDA_PATH) { $nvcc = "$env:CUDA_PATH\bin\nvcc.exe" }
-    if (-not $Exe -and (-not $nvcc -or -not (Test-Path -LiteralPath $nvcc -PathType Leaf))) {
-        $nvcc = Find-StudioTool nvcc.exe
-        if (-not $nvcc) {
-            throw '需要含 nvcc 与 cuBLAS 的 CUDA Toolkit（已验证 12.8）。请设置 CUDA_PATH 或将 nvcc.exe 加入 PATH。'
+    if ($Exe) {
+        $nvcc = $env:CUDACXX
+        if (-not $nvcc -and $env:CUDA_PATH) { $nvcc = "$env:CUDA_PATH\bin\nvcc.exe" }
+        if (-not $nvcc -or -not [IO.File]::Exists($nvcc)) { $nvcc = Find-StudioTool nvcc.exe }
+    } else {
+        $nvcc = $env:CUDACXX
+        if (-not $nvcc -and $env:CUDA_PATH) {
+            $candidate = "$env:CUDA_PATH\bin\nvcc.exe"
+            if ([IO.File]::Exists($candidate)) { $nvcc = $candidate }
         }
-    }
-    if (-not $Exe) {
         $cudaBlock = Get-StudioCudaBlockReason $root
         if ($cudaBlock) { throw $cudaBlock }
         $nvcc = Resolve-StudioNvcc $nvcc $Architectures
         Set-StudioEnvironment CUDA_PATH (Split-Path -Parent (Split-Path -Parent $nvcc))
+        Initialize-StudioHeaders
     }
     $bins = @(
         if ($nvcc) { Split-Path -Parent $nvcc }

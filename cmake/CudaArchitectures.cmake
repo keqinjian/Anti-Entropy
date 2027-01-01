@@ -1,3 +1,46 @@
+# Check the compiler version before enable_language(CUDA) so legacy toolkits
+# fail clearly instead of dying inside compiler initialization.
+# Minimum supported floor is CUDA 12.0 (12.0-12.7 not individually tested);
+# verified with CUDA 12.8 (SM70-SM89) and Linux T4 CUDA 13.0 (see docs/turing.md).
+macro(ae_check_cuda_compiler)
+  set(ae_cuda_probe "")
+  if(CMAKE_CUDA_COMPILER)
+    set(ae_cuda_probe "${CMAKE_CUDA_COMPILER}")
+    if(NOT EXISTS "${ae_cuda_probe}")
+      find_program(ae_cuda_probe "${CMAKE_CUDA_COMPILER}" NO_CACHE)
+    endif()
+  elseif(NOT "$ENV{CUDACXX}" STREQUAL "")
+    set(ae_cuda_probe "$ENV{CUDACXX}")
+    if(NOT EXISTS "${ae_cuda_probe}")
+      find_program(ae_cuda_probe "$ENV{CUDACXX}" NO_CACHE)
+    endif()
+  else()
+    set(ae_cuda_hints "")
+    foreach(ae_var IN ITEMS CUDA_PATH CUDA_PATH_V12_9 CUDA_PATH_V12_8)
+      if(NOT "$ENV{${ae_var}}" STREQUAL "")
+        list(APPEND ae_cuda_hints "$ENV{${ae_var}}/bin")
+      endif()
+    endforeach()
+    find_program(ae_cuda_probe nvcc HINTS ${ae_cuda_hints} NO_CACHE)
+    unset(ae_cuda_hints)
+  endif()
+  if(ae_cuda_probe AND EXISTS "${ae_cuda_probe}")
+    execute_process(COMMAND "${ae_cuda_probe}" --version
+      OUTPUT_VARIABLE ae_nvcc_out ERROR_QUIET RESULT_VARIABLE ae_nvcc_rc)
+    if(ae_nvcc_rc EQUAL 0 AND ae_nvcc_out MATCHES "release ([0-9]+\\.[0-9]+)")
+      if(CMAKE_MATCH_1 VERSION_LESS "12.0")
+        message(FATAL_ERROR
+          "Anti-Entropy requires CUDA Toolkit 12.0 or newer (found ${CMAKE_MATCH_1}; "
+          "12.0-12.7 untested, verified with CUDA 12.8). "
+          "Use CUDA 12.8 or 12.9 for Volta (SM70) compatibility.")
+      endif()
+    endif()
+  endif()
+  unset(ae_cuda_probe)
+  unset(ae_nvcc_out)
+  unset(ae_nvcc_rc)
+endmacro()
+
 # The compiler must first be enabled with a target supported by both CUDA 12
 # and 13. Once the toolkit version is known, add Volta when available.
 # A caller's explicit architecture list (including an existing cache) wins.
@@ -16,7 +59,8 @@ endmacro()
 macro(ae_finalize_cuda_architectures)
   if(CUDAToolkit_VERSION AND CUDAToolkit_VERSION VERSION_LESS "12.0")
     message(FATAL_ERROR
-      "Anti-Entropy requires CUDA Toolkit 12.0 or newer (found ${CUDAToolkit_VERSION}). "
+      "Anti-Entropy requires CUDA Toolkit 12.0 or newer (found ${CUDAToolkit_VERSION}; "
+      "12.0-12.7 untested, verified with CUDA 12.8). "
       "Use CUDA 12.8 or 12.9 for Volta (SM70) compatibility.")
   endif()
   if(ae_default_architectures AND CUDAToolkit_VERSION VERSION_LESS "13.0")

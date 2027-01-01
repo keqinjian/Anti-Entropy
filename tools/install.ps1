@@ -231,7 +231,7 @@ function Find-CudaCompiler {
         $version = Get-CudaToolkitVersion $env:CUDACXX
         if (-not $version) { throw "无法识别 CUDACXX 指向的 CUDA 编译器版本。$env:CUDACXX" }
         if ($version -lt [version]'12.0') {
-            throw "CUDACXX 指向的 CUDA $($version.ToString(2)) 版本过旧；构建需要 CUDA 12.0+（已验证 12.8）。$env:CUDACXX"
+            throw "CUDACXX 指向的 CUDA $($version.ToString(2)) 版本过旧；最低要求 CUDA 12.0（12.0–12.7 未逐一实测，已验证 12.8）。$env:CUDACXX"
         }
         return $env:CUDACXX
     }
@@ -499,7 +499,7 @@ try {
             if ($needVC) { Write-Host '缺少 Visual Studio 2022 C++ 桌面开发工具和 Windows SDK。https://aka.ms/vs/17/release/vs_BuildTools.exe' }
             if ($needCuda) {
                 if ($script:legacyCuda) {
-                    Write-Host "检测到 CUDA $($script:legacyCuda)，版本过旧；构建需要 CUDA 12.0+（含 nvcc 和 cuBLAS，已验证 12.8）。https://developer.nvidia.com/cuda-12-8-1-download-archive"
+                    Write-Host "检测到 CUDA $($script:legacyCuda)，版本过旧；最低要求 CUDA 12.0（12.0–12.7 未逐一实测，已验证 12.8，需含 nvcc 和 cuBLAS）。https://developer.nvidia.com/cuda-12-8-1-download-archive"
                 } else {
                     Write-Host '缺少 CUDA Toolkit（nvcc 和 cuBLAS）。https://developer.nvidia.com/cuda-12-8-1-download-archive'
                 }

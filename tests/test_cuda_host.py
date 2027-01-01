@@ -225,6 +225,110 @@ Write-Output 'OK'
             self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
             self.assertEqual(completed.stdout.strip().splitlines()[-1], "OK")
 
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell is required")
+    def test_windows_entrypoints_select_cuda_without_mocks(self):
+        repo = Path(__file__).resolve().parents[1]
+        powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        script = r"""
+$ErrorActionPreference = 'Stop'
+$base = [IO.Path]::GetFullPath($env:AE_TEST_BASE)
+$repo = $env:AE_TEST_REPO
+function New-StubExe([string] $path, [string] $body) {
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $path))
+    $src = "using System; class Program { static int Main(string[] args) { $body } }"
+    Add-Type -TypeDefinition $src -OutputAssembly $path -OutputType ConsoleApplication | Out-Null
+}
+function Invoke-Script([string] $file, [string[]] $arguments, [hashtable] $overrides) {
+    $saved = @{}
+    foreach ($k in $overrides.Keys) {
+        $saved[$k] = [Environment]::GetEnvironmentVariable($k)
+        Set-Item -LiteralPath "Env:$k" -Value $overrides[$k]
+    }
+    $prev = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $out = @(& $env:AE_PS_EXE -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $file @arguments 2>&1)
+        return @{ Code = $LASTEXITCODE; Text = ($out -join "`n") }
+    } finally {
+        $ErrorActionPreference = $prev
+        foreach ($k in $saved.Keys) {
+            if ($null -eq $saved[$k]) { Remove-Item -LiteralPath "Env:$k" -ErrorAction SilentlyContinue }
+            else { Set-Item -LiteralPath "Env:$k" -Value $saved[$k] }
+        }
+    }
+}
+function Assert-True([bool] $cond, [string] $label, [string] $text) {
+    if (-not $cond) { throw "$label FAILED:`n$text" }
+}
+
+$tools = Join-Path $base 'tools'
+$nvcc11 = Join-Path $base 'v11.6\bin\nvcc.exe'
+$nvcc12 = Join-Path $base 'v12.8\bin\nvcc.exe'
+$nvcc13 = Join-Path $base 'v13.0\bin\nvcc.exe'
+$smi = Join-Path $tools 'nvidia-smi.exe'
+New-StubExe (Join-Path $tools 'cl.exe') 'Console.WriteLine("cl"); return 0;'
+New-StubExe (Join-Path $tools 'cmake.exe') 'Console.WriteLine("cmake version 3.31.0"); return 0;'
+New-StubExe (Join-Path $tools 'ninja.exe') 'Console.WriteLine("1.12.0"); return 0;'
+New-StubExe $smi 'Console.WriteLine("7.0"); return 0;'
+New-StubExe $nvcc11 'if (args.Length > 0 && args[0] == "--list-gpu-code") { Console.WriteLine("sm_70"); } else { Console.WriteLine("Cuda compilation tools, release 11.6, V11.6.55"); } return 0;'
+New-StubExe $nvcc12 'if (args.Length > 0 && args[0] == "--list-gpu-code") { Console.WriteLine("sm_70"); Console.WriteLine("sm_75"); } else { Console.WriteLine("Cuda compilation tools, release 12.8, V12.8.61"); } return 0;'
+New-StubExe $nvcc13 'if (args.Length > 0 && args[0] == "--list-gpu-code") { Console.WriteLine("sm_75"); } else { Console.WriteLine("Cuda compilation tools, release 13.0, V13.0.88"); } return 0;'
+
+$emptyDeps = Join-Path $base 'empty-deps'
+$buildDir = Join-Path $base 'build'
+[void][IO.Directory]::CreateDirectory($emptyDeps)
+$sys32 = Join-Path $env:SystemRoot 'System32'
+$install = Join-Path $repo 'tools\install.ps1'
+$studio = Join-Path $repo 'tools\start-studio.ps1'
+$clean = @{
+    CUDACXX = $null; CUDA_PATH = $null; CUDA_PATH_V12_8 = $null; CUDA_PATH_V12_9 = $null
+    VSCMD_ARG_TGT_ARCH = $null; PATH = "$tools;$sys32"
+}
+
+# 1. install.ps1 -CheckOnly rejects sole CUDA 11.6 with clear version message.
+$e1 = $clean.Clone(); $e1.CUDA_PATH = Join-Path $base 'v11.6'
+$r1 = Invoke-Script $install @('-Offline', '-CheckOnly', '-BuildOnly') $e1
+Assert-True ($r1.Code -ne 0 -and $r1.Text -match '11\.6') 'install-sole-11.6' $r1.Text
+
+# 2. install.ps1 -CheckOnly skips CUDA 11.6 and picks V12_8 even with real executables.
+$e2 = $clean.Clone(); $e2.CUDA_PATH = (Join-Path $base 'v11.6') + '\'; $e2.CUDA_PATH_V12_8 = Join-Path $base 'v12.8'
+$r2 = Invoke-Script $install @('-Offline', '-CheckOnly', '-BuildOnly') $e2
+Assert-True ($r2.Text -match '11\.6' -and $r2.Text.Contains($nvcc12)) 'install-upgrade-12.8' $r2.Text
+
+# 3. start-studio.ps1 with NO CUDA_PATH and NO nvcc on PATH falls back to CUDA_PATH_V12_8.
+$e3 = $clean.Clone(); $e3.CUDA_PATH_V12_8 = Join-Path $base 'v12.8'
+$r3 = Invoke-Script $studio @('-BuildOnly', '-BuildDir', $buildDir, '-Deps', $emptyDeps, '-Architectures', 'native') $e3
+Assert-True ($r3.Text.Contains($nvcc12) -and $r3.Text -match 'cpp-httplib') 'studio-empty-to-v12.8' $r3.Text
+
+# 4. start-studio.ps1 on real stub Volta (7.0) skips 11.6 AND 13.0, selecting 12.8.
+$e4 = $clean.Clone()
+$e4.CUDA_PATH = Join-Path $base 'v11.6'
+$e4.PATH = "$(Join-Path $base 'v13.0\bin');$tools;$sys32"
+$e4.CUDA_PATH_V12_8 = Join-Path $base 'v12.8'
+$r4 = Invoke-Script $studio @('-BuildOnly', '-BuildDir', $buildDir, '-Deps', $emptyDeps, '-Architectures', 'native') $e4
+Assert-True ($r4.Text.Contains($nvcc12) -and -not $r4.Text.Contains($nvcc13) -and $r4.Text -match 'cpp-httplib') 'studio-volta-11-and-13-to-12.8' $r4.Text
+
+# 5. start-studio.ps1 on Volta (7.0) upgrades CUDA 13.0 to 12.8.
+$e5 = $clean.Clone(); $e5.CUDA_PATH = Join-Path $base 'v13.0'; $e5.CUDA_PATH_V12_8 = Join-Path $base 'v12.8'
+$r5 = Invoke-Script $studio @('-BuildOnly', '-BuildDir', $buildDir, '-Deps', $emptyDeps, '-Architectures', 'native') $e5
+Assert-True ($r5.Text.Contains($nvcc12) -and $r5.Text -match 'Volta' -and $r5.Text -match 'cpp-httplib') 'studio-volta-13-to-12.8' $r5.Text
+
+# 6. start-studio.ps1 never overrides explicit CUDACXX=11.6.
+$e6 = $clean.Clone(); $e6.CUDACXX = $nvcc11; $e6.CUDA_PATH_V12_8 = Join-Path $base 'v12.8'
+$r6 = Invoke-Script $studio @('-BuildOnly', '-BuildDir', $buildDir, '-Deps', $emptyDeps, '-Architectures', 'native') $e6
+Assert-True ($r6.Code -ne 0 -and $r6.Text -match '11\.6' -and -not $r6.Text.Contains($nvcc12)) 'studio-explicit-cudacxx-11.6' $r6.Text
+
+Write-Output 'OK'
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            env = dict(os.environ, AE_TEST_REPO=str(repo), AE_TEST_BASE=folder, AE_PS_EXE=str(powershell))
+            completed = subprocess.run([str(powershell), "-NoLogo", "-NoProfile", "-NonInteractive",
+                                        "-ExecutionPolicy", "Bypass", "-Command", script],
+                                       env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                       timeout=60)
+            self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+            self.assertEqual(completed.stdout.strip().splitlines()[-1], "OK")
+
     def test_inherited_mask(self):
         with (patch.object(local_service, "os", SimpleNamespace(name="nt")),
               patch.object(local_service, "_checkout_roots", return_value=[]),

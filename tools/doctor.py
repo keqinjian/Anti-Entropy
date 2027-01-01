@@ -92,7 +92,7 @@ def _is_source_checkout():
     return (ROOT / "CMakeLists.txt").is_file() and (ROOT / "src").is_dir()
 
 
-def _safe_cuda_version(root):
+def _cuda_version_from_root(root):
     version_file = root / "version.json"
     if version_file.is_file():
         try:
@@ -106,8 +106,71 @@ def _safe_cuda_version(root):
             pass
     if match := re.fullmatch(r"(?:v|cuda-)(\d{1,3}\.\d{1,3}(?:\.\d{1,3})?)", root.name, re.IGNORECASE):
         return match.group(1)
+    return "unknown"
+
+
+def _cuda_major(version):
+    return int(version.split(".", 1)[0]) if version and version[0:1].isdigit() else None
+
+
+def _discover_cuda_toolkit(env):
+    """Match install.ps1/start-studio.ps1 candidate order without subprocesses."""
     nvcc_name = "nvcc.exe" if os.name == "nt" else "nvcc"
-    return "unknown" if (root / "bin" / nvcc_name).is_file() else "missing"
+    search_path = env.get("PATH", "")
+    explicit_cxx = env.get("CUDACXX")
+    if explicit_cxx:
+        if explicit_cxx.startswith(("\\\\", "//")):
+            return "missing", None
+        candidate = Path(explicit_cxx)
+        if not candidate.is_absolute():
+            resolved = shutil.which(explicit_cxx, path=search_path)
+            candidate = Path(resolved) if resolved else None
+        if candidate and candidate.is_file():
+            return _cuda_version_from_root(candidate.parent.parent), None
+        return "missing", None
+
+    candidates = []
+    for var in ("CUDA_PATH",):
+        raw = env.get(var)
+        if raw and not raw.startswith(("\\\\", "//")) and Path(raw).is_absolute():
+            candidates.append((Path(raw) / "bin" / nvcc_name, True))
+    for entry in search_path.split(os.pathsep):
+        if entry and not entry.startswith(("\\\\", "//")) and Path(entry).is_absolute():
+            candidates.append((Path(entry) / nvcc_name, False))
+    for var in ("CUDA_PATH_V12_9", "CUDA_PATH_V12_8"):
+        raw = env.get(var)
+        if raw and not raw.startswith(("\\\\", "//")) and Path(raw).is_absolute():
+            candidates.append((Path(raw) / "bin" / nvcc_name, True))
+
+    seen = set()
+    legacy = None
+    saw_unknown = False
+    saw_incomplete = False
+    for nvcc, check_incomplete in candidates:
+        key = os.path.normcase(os.path.abspath(str(nvcc)))
+        if key in seen:
+            continue
+        seen.add(key)
+        if not nvcc.is_file():
+            if check_incomplete and (nvcc.parent.parent / "version.json").is_file():
+                saw_incomplete = True
+            continue
+        version = _cuda_version_from_root(nvcc.parent.parent)
+        major = _cuda_major(version)
+        if major is None:
+            saw_unknown = True
+            continue
+        if major >= 12:
+            return version, legacy
+        if legacy is None:
+            legacy = version
+    if legacy is not None:
+        return legacy, None
+    if saw_unknown:
+        return "unknown", None
+    if saw_incomplete:
+        return "incomplete", None
+    return "missing", None
 
 
 def build_tools(env):
@@ -117,29 +180,7 @@ def build_tools(env):
     def on_path(name):
         return shutil.which(name, path=search_path) is not None
 
-    cuda_root = None
-    explicit_cxx = env.get("CUDACXX")
-    if explicit_cxx:
-        if not explicit_cxx.startswith(("\\\\", "//")):
-            candidate = Path(explicit_cxx)
-            if not candidate.is_absolute():
-                resolved = shutil.which(explicit_cxx, path=search_path)
-                candidate = Path(resolved) if resolved else None
-            if candidate and candidate.is_file():
-                cuda_root = candidate.parent.parent
-    else:
-        raw_toolkit = env.get("CUDA_PATH")
-        if raw_toolkit and not raw_toolkit.startswith(("\\\\", "//")):
-            candidate = Path(raw_toolkit)
-            if candidate.is_absolute() and candidate.is_dir():
-                cuda_root = candidate
-        if cuda_root is None:
-            resolved = shutil.which("nvcc", path=search_path)
-            if resolved and not resolved.startswith(("\\\\", "//")):
-                candidate = Path(resolved)
-                if candidate.is_file():
-                    cuda_root = candidate.parent.parent
-    cuda_version = _safe_cuda_version(cuda_root) if cuda_root else "missing"
+    cuda_version, skipped_legacy = _discover_cuda_toolkit(env)
     tools_dir = ROOT / ".local/tools"
     cmake_glob = "cmake-*/*/bin/cmake.exe" if os.name == "nt" else "cmake-*/*/bin/cmake"
     ninja_glob = "ninja-*/ninja.exe" if os.name == "nt" else "ninja-*/ninja"
@@ -148,6 +189,8 @@ def build_tools(env):
     details = dict(cuda_toolkit=cuda_version,
                    cmake="present" if cmake_present else "missing",
                    ninja="present" if ninja_present else "missing")
+    if skipped_legacy is not None:
+        details["skipped_legacy_cuda"] = skipped_legacy
     if os.name == "nt":
         if on_path("cl"):
             details["msvc"] = "present"
@@ -155,9 +198,12 @@ def build_tools(env):
             pf86 = env.get("ProgramFiles(x86)") or env.get("PROGRAMFILES(X86)")
             vswhere = Path(pf86) / "Microsoft Visual Studio/Installer/vswhere.exe" if pf86 and not pf86.startswith(("\\\\", "//")) else None
             details["msvc"] = "vs_installer" if vswhere and vswhere.is_file() else "missing"
-    major = int(cuda_version.split(".", 1)[0]) if cuda_version[0:1].isdigit() else None
-    if major is not None and major < 12:
-        message = f"检测到旧版 CUDA {cuda_version}，源码构建需要 CUDA 12.0+（已验证 12.8）；可运行 Install.cmd -CheckOnly 查看全部缺项。"
+    major = _cuda_major(cuda_version)
+    if cuda_version == "incomplete":
+        message = "检测到 CUDA 目录或版本文件，但缺少 nvcc，无法用于源码构建；请重新安装 CUDA 12.0+（已验证 12.8）。"
+        status = "warning"
+    elif major is not None and major < 12:
+        message = f"检测到旧版 CUDA {cuda_version}，源码构建最低需要 CUDA 12.0（12.0–12.7 未逐一实测，已验证 12.8）；可运行 Install.cmd -CheckOnly 查看全部缺项。"
         status = "warning"
     elif cuda_version in ("missing", "unknown") or details["cmake"] != "present" or details["ninja"] != "present" or details.get("msvc") == "missing":
         message = "源码构建工具链未就绪。Windows 可运行 Install.cmd -CheckOnly 查看缺项（libraries.missing_msvc 仅检查运行库 DLL）。"
@@ -165,6 +211,9 @@ def build_tools(env):
     elif details.get("msvc") == "vs_installer":
         message = "检测到 Visual Studio 安装器，未在 PATH 中找到 cl.exe；请确认已安装 C++ 桌面开发工具。"
         status = "warning"
+    elif skipped_legacy is not None:
+        message = f"跳过旧版 CUDA {skipped_legacy}，检测到可用 CUDA {cuda_version}。可运行 Install.cmd 或 tools/start-studio.ps1 编译。"
+        status = "ok"
     else:
         message = "未发现明显的构建工具缺项。可运行 Install.cmd 或 tools/start-studio.ps1 编译。"
         status = "ok"
