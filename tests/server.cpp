@@ -782,6 +782,77 @@ void duet_handoff() {
     server.stop();
 }
 
+void cpu_precision() {
+    using namespace ae;
+    server::Options invalid;
+    invalid.key = "precision-test";
+    invalid.cpu_int8 = true;
+    const auto rejected = [&] {
+        try { server::validate(invalid); }
+        catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    check(rejected(), "CPU INT8 advertised for Qwen4");
+    invalid.features = {"qwen3.8-flash-next-q8g", true, true, false, true, true};
+    invalid.parallel = 2;
+    check(rejected(), "CPU INT8 advertised for multiple lanes");
+    invalid.parallel = 1;
+    invalid.matmul = MatmulMode::flash_iq;
+    check(rejected(), "CPU INT8 advertised with another matrix mode");
+    invalid.matmul = MatmulMode::strict;
+    invalid.duet = [](const auto&, const auto&, const auto&) { return Completion{}; };
+    check(rejected(), "CPU INT8 advertised with duet");
+    invalid.duet = {};
+    invalid.run_replica = [](const auto&, const auto&, int&) { return Completion{}; };
+    check(rejected(), "CPU INT8 advertised with replicas");
+
+    for (bool enabled : {false, true}) {
+        server::Options options;
+        options.port = 0;
+        options.model = "flash-precision";
+        options.features = invalid.features;
+        options.key = "precision-owner";
+        options.control_key = "precision-admin";
+        options.cpu_int8 = enabled;
+        std::atomic<bool> loaded{true};
+        options.set_loaded = [&](bool load) { loaded = load; };
+        Loopback loopback(options, [&](const server::Request& req, const Callbacks& cb) {
+            check(loaded && !req.native().cpu_int8, "client altered loaded precision");
+            return generate(req, cb);
+        });
+        const auto port = loopback.ready.get_future().get();
+        httplib::Client client("127.0.0.1", port), admin("127.0.0.1", port);
+        client.set_bearer_token_auth(options.key);
+        admin.set_bearer_token_auth(options.control_key);
+        const auto discovery = [&] {
+            const auto model = Json::parse(body(client.Get("/v1/models")))["data"][0];
+            check(model["cpu_int8"] == enabled && model["matmul"] == (enabled ? "cpu-int8" : "strict"),
+                  "Flash CPU precision discovery");
+        };
+        Json chat{{"model", options.model}, {"messages", {{{"role", "user"}, {"content", "test"}}}}};
+        auto post = [&](const Json& request, int expected = 200) {
+            body(client.Post("/v1/chat/completions", request.dump(), "application/json"), expected);
+        };
+        discovery();
+        auto override = chat;
+        override["cpu_int8"] = !enabled;
+        post(override, 400);
+        override = chat;
+        override["matmul"] = enabled ? "strict" : "cpu-int8";
+        post(override, 400);
+        post(chat);
+        body(admin.Post("/v1/admin/unload"));
+        check(!loaded, "precision runtime was not unloaded");
+        discovery();
+        post(chat, 503);
+        body(admin.Post("/v1/admin/load"));
+        check(loaded, "precision runtime was not reloaded");
+        discovery();
+        post(chat);
+        loopback.stop();
+    }
+}
+
 int main(int argc, char** argv) try {
     observations();
     draft_cost();
@@ -792,6 +863,7 @@ int main(int argc, char** argv) try {
     verified_prefix();
     checkpoint_handoff();
     duet_handoff();
+    cpu_precision();
     ae::server::Options options;
     options.port = 0;
     options.parallel = 2;

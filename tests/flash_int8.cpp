@@ -1,5 +1,6 @@
 #include "flash/matrix_int8.hpp"
 
+#include <cfenv>
 #include <iostream>
 #include <limits>
 #include <random>
@@ -60,6 +61,36 @@ static void packing() {
     x.fill(0);
     x[0]=std::numeric_limits<float>::denorm_min();
     check(!pack_int8(x.data(),32,2),"extremely small scale accepted");
+}
+
+static void rounding_modes() {
+    // Restore the caller's full floating-point environment even on failure.
+    struct Restore {
+        std::fenv_t env{};
+        bool saved=std::fegetenv(&env)==0;
+        ~Restore() { if (saved) std::fesetenv(&env); }
+    } restore;
+    if (!restore.saved) return;
+    std::array<float,32> x{};
+    x[0]=127.f; x[1]=-.5f;
+    auto directed=[&](int mode) {
+        if (std::fesetround(mode)!=0 || std::fegetround()!=mode) return;
+        check(!pack_int8(x.data(),32,1),"directed rounding should use FP32 fallback");
+        check(std::fegetround()==mode,"packing changed caller rounding mode");
+    };
+#ifdef FE_DOWNWARD
+    directed(FE_DOWNWARD);
+#endif
+#ifdef FE_UPWARD
+    directed(FE_UPWARD);
+#endif
+#ifdef FE_TOWARDZERO
+    directed(FE_TOWARDZERO);
+#endif
+#ifdef FE_TONEAREST
+    if (std::fesetround(FE_TONEAREST)==0 && std::fegetround()==FE_TONEAREST)
+        check(bool(pack_int8(x.data(),32,1)),"nearest rounding should allow INT8 packing");
+#endif
 }
 
 static void scales(const Codec& c,std::vector<Byte>& w,std::mt19937& rng) {
@@ -184,6 +215,7 @@ int main() try {
         return 0;
     }
     packing();
+    rounding_modes();
     q2_bytes();
     std::mt19937 rng(215);
     for (const auto& c:q::codecs) if (int8_codec(c)) projection(c,rng);

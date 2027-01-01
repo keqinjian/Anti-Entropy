@@ -247,6 +247,10 @@ void project(const Projection& p,unsigned lo,unsigned hi,const PackedInput& a,fl
 } // namespace
 
 std::optional<PackedInput> pack_int8_avx2(const float* x,unsigned cols,unsigned rows) {
+    // Magnitude division and signed division agree at quantization ties
+    // under round-to-nearest. Respect an embedding caller's directed rounding
+    // mode by using the existing FP32 fallback rather than changing MXCSR.
+    if (_MM_GET_ROUNDING_MODE()!=_MM_ROUND_NEAREST) return std::nullopt;
     PackedInput result{cols,rows,std::vector<Int8Block>(size_t(cols/32)*rows)};
     for (auto& b:result.blocks) {
         const float m=peak32(x);
