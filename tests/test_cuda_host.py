@@ -266,10 +266,11 @@ $nvcc11 = Join-Path $base 'v11.6\bin\nvcc.exe'
 $nvcc12 = Join-Path $base 'v12.8\bin\nvcc.exe'
 $nvcc13 = Join-Path $base 'v13.0\bin\nvcc.exe'
 $smi = Join-Path $tools 'nvidia-smi.exe'
+$smiLog = Join-Path $base 'smi-calls.log'
 New-StubExe (Join-Path $tools 'cl.exe') 'Console.WriteLine("cl"); return 0;'
 New-StubExe (Join-Path $tools 'cmake.exe') 'Console.WriteLine("cmake version 3.31.0"); return 0;'
 New-StubExe (Join-Path $tools 'ninja.exe') 'Console.WriteLine("1.12.0"); return 0;'
-New-StubExe $smi 'Console.WriteLine("7.0"); return 0;'
+New-StubExe $smi 'var log = Environment.GetEnvironmentVariable("AE_SMI_LOG"); if (!string.IsNullOrEmpty(log)) System.IO.File.AppendAllText(log, "hit\n"); Console.WriteLine("7.0"); return 0;'
 New-StubExe $nvcc11 'if (args.Length > 0 && args[0] == "--list-gpu-code") { Console.WriteLine("sm_70"); } else { Console.WriteLine("Cuda compilation tools, release 11.6, V11.6.55"); } return 0;'
 New-StubExe $nvcc12 'if (args.Length > 0 && args[0] == "--list-gpu-code") { Console.WriteLine("sm_70"); Console.WriteLine("sm_75"); } else { Console.WriteLine("Cuda compilation tools, release 12.8, V12.8.61"); } return 0;'
 New-StubExe $nvcc13 'if (args.Length > 0 && args[0] == "--list-gpu-code") { Console.WriteLine("sm_75"); } else { Console.WriteLine("Cuda compilation tools, release 13.0, V13.0.88"); } return 0;'
@@ -282,8 +283,10 @@ $install = Join-Path $repo 'tools\install.ps1'
 $studio = Join-Path $repo 'tools\start-studio.ps1'
 $clean = @{
     CUDACXX = $null; CUDA_PATH = $null; CUDA_PATH_V12_8 = $null; CUDA_PATH_V12_9 = $null
-    VSCMD_ARG_TGT_ARCH = $null; PATH = "$tools;$sys32"
+    VSCMD_ARG_TGT_ARCH = $null; PATH = "$tools;$sys32"; AE_SMI_LOG = $smiLog
 }
+function Reset-SmiLog { if ([IO.File]::Exists($smiLog)) { [IO.File]::Delete($smiLog) } }
+function Get-SmiCalls { if ([IO.File]::Exists($smiLog)) { return ([IO.File]::ReadAllLines($smiLog)).Count }; return 0 }
 
 # 1. install.ps1 -CheckOnly rejects sole CUDA 11.6 with clear version message.
 $e1 = $clean.Clone(); $e1.CUDA_PATH = Join-Path $base 'v11.6'
@@ -295,28 +298,38 @@ $e2 = $clean.Clone(); $e2.CUDA_PATH = (Join-Path $base 'v11.6') + '\'; $e2.CUDA_
 $r2 = Invoke-Script $install @('-Offline', '-CheckOnly', '-BuildOnly') $e2
 Assert-True ($r2.Text -match '11\.6' -and $r2.Text.Contains($nvcc12)) 'install-upgrade-12.8' $r2.Text
 
-# 3. start-studio.ps1 with NO CUDA_PATH and NO nvcc on PATH falls back to CUDA_PATH_V12_8.
+# 3. start-studio.ps1 with NO CUDA_PATH and NO nvcc on PATH falls back to CUDA_PATH_V12_8 without calling nvidia-smi.
+Reset-SmiLog
 $e3 = $clean.Clone(); $e3.CUDA_PATH_V12_8 = Join-Path $base 'v12.8'
 $r3 = Invoke-Script $studio @('-BuildOnly', '-BuildDir', $buildDir, '-Deps', $emptyDeps, '-Architectures', 'native') $e3
-Assert-True ($r3.Text.Contains($nvcc12) -and $r3.Text -match 'cpp-httplib') 'studio-empty-to-v12.8' $r3.Text
+Assert-True ($r3.Text.Contains($nvcc12) -and $r3.Text -match 'cpp-httplib' -and (Get-SmiCalls) -eq 0) 'studio-empty-to-v12.8' "$($r3.Text)`nsmi_calls=$(Get-SmiCalls)"
 
-# 4. start-studio.ps1 on real stub Volta (7.0) skips 11.6 AND 13.0, selecting 12.8.
+# 4. start-studio.ps1 on real stub Volta (7.0) skips 11.6 AND 13.0, calling nvidia-smi once, selecting 12.8.
+Reset-SmiLog
 $e4 = $clean.Clone()
 $e4.CUDA_PATH = Join-Path $base 'v11.6'
 $e4.PATH = "$(Join-Path $base 'v13.0\bin');$tools;$sys32"
 $e4.CUDA_PATH_V12_8 = Join-Path $base 'v12.8'
 $r4 = Invoke-Script $studio @('-BuildOnly', '-BuildDir', $buildDir, '-Deps', $emptyDeps, '-Architectures', 'native') $e4
-Assert-True ($r4.Text.Contains($nvcc12) -and -not $r4.Text.Contains($nvcc13) -and $r4.Text -match 'cpp-httplib') 'studio-volta-11-and-13-to-12.8' $r4.Text
+Assert-True ($r4.Text.Contains($nvcc12) -and -not $r4.Text.Contains($nvcc13) -and $r4.Text -match 'cpp-httplib' -and (Get-SmiCalls) -eq 1) 'studio-volta-11-and-13-to-12.8' "$($r4.Text)`nsmi_calls=$(Get-SmiCalls)"
 
-# 5. start-studio.ps1 on Volta (7.0) upgrades CUDA 13.0 to 12.8.
+# 5. start-studio.ps1 on Volta (7.0) upgrades CUDA 13.0 to 12.8, calling nvidia-smi once.
+Reset-SmiLog
 $e5 = $clean.Clone(); $e5.CUDA_PATH = Join-Path $base 'v13.0'; $e5.CUDA_PATH_V12_8 = Join-Path $base 'v12.8'
 $r5 = Invoke-Script $studio @('-BuildOnly', '-BuildDir', $buildDir, '-Deps', $emptyDeps, '-Architectures', 'native') $e5
-Assert-True ($r5.Text.Contains($nvcc12) -and $r5.Text -match 'Volta' -and $r5.Text -match 'cpp-httplib') 'studio-volta-13-to-12.8' $r5.Text
+Assert-True ($r5.Text.Contains($nvcc12) -and $r5.Text -match 'Volta' -and $r5.Text -match 'cpp-httplib' -and (Get-SmiCalls) -eq 1) 'studio-volta-13-to-12.8' "$($r5.Text)`nsmi_calls=$(Get-SmiCalls)"
 
-# 6. start-studio.ps1 never overrides explicit CUDACXX=11.6.
+# 6. start-studio.ps1 never overrides explicit CUDACXX=11.6 and never probes nvidia-smi.
+Reset-SmiLog
 $e6 = $clean.Clone(); $e6.CUDACXX = $nvcc11; $e6.CUDA_PATH_V12_8 = Join-Path $base 'v12.8'
 $r6 = Invoke-Script $studio @('-BuildOnly', '-BuildDir', $buildDir, '-Deps', $emptyDeps, '-Architectures', 'native') $e6
-Assert-True ($r6.Code -ne 0 -and $r6.Text -match '11\.6' -and -not $r6.Text.Contains($nvcc12)) 'studio-explicit-cudacxx-11.6' $r6.Text
+Assert-True ($r6.Code -ne 0 -and $r6.Text -match '11\.6' -and -not $r6.Text.Contains($nvcc12) -and (Get-SmiCalls) -eq 0) 'studio-explicit-cudacxx-11.6' "$($r6.Text)`nsmi_calls=$(Get-SmiCalls)"
+
+# 7. start-studio.ps1 with PATH-only CUDA 12.8 selects it with zero nvidia-smi calls.
+Reset-SmiLog
+$e7 = $clean.Clone(); $e7.PATH = "$(Join-Path $base 'v12.8\bin');$tools;$sys32"
+$r7 = Invoke-Script $studio @('-BuildOnly', '-BuildDir', $buildDir, '-Deps', $emptyDeps, '-Architectures', 'native') $e7
+Assert-True ($r7.Text.Contains($nvcc12) -and $r7.Text -match 'cpp-httplib' -and (Get-SmiCalls) -eq 0) 'studio-path-only-12.8-no-smi' "$($r7.Text)`nsmi_calls=$(Get-SmiCalls)"
 
 Write-Output 'OK'
 """

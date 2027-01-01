@@ -41,3 +41,99 @@ set(CMAKE_CUDA_ARCHITECTURES "80-real;89-virtual")
 ae_select_cuda_architectures()
 ae_finalize_cuda_architectures()
 check_architectures("80-real;89-virtual")
+
+# Regression coverage for CUDA < 12 rejection without a GPU or real toolkit.
+set(ae_probe_dir "${CMAKE_CURRENT_BINARY_DIR}/ae_cuda_probe_test")
+file(REMOVE_RECURSE "${ae_probe_dir}")
+file(MAKE_DIRECTORY "${ae_probe_dir}/cuda11/bin" "${ae_probe_dir}/cuda12/bin")
+
+set(ae_finalize_script "${ae_probe_dir}/finalize.cmake")
+file(WRITE "${ae_finalize_script}"
+  "include(\"${CMAKE_CURRENT_LIST_DIR}/../cmake/CudaArchitectures.cmake\")\n"
+  "ae_select_cuda_architectures()\n"
+  "set(CUDAToolkit_VERSION \"11.6\")\n"
+  "ae_finalize_cuda_architectures()\n")
+execute_process(COMMAND "${CMAKE_COMMAND}" -P "${ae_finalize_script}"
+  RESULT_VARIABLE ae_fin_rc ERROR_VARIABLE ae_fin_err)
+if(ae_fin_rc EQUAL 0 OR NOT ae_fin_err MATCHES "11\\.6")
+  message(FATAL_ERROR "finalize 11.6: expected rejection, got rc=${ae_fin_rc} err=${ae_fin_err}")
+endif()
+
+if(NOT WIN32)
+  set(ae_nvcc11 "${ae_probe_dir}/cuda11/bin/nvcc")
+  set(ae_nvcc12 "${ae_probe_dir}/cuda12/bin/nvcc")
+  file(WRITE "${ae_nvcc11}" "#!/bin/sh\necho 'Cuda compilation tools, release 11.6, V11.6.55'\n")
+  file(WRITE "${ae_nvcc12}" "#!/bin/sh\necho 'Cuda compilation tools, release 12.8, V12.8.61'\n")
+  file(CHMOD "${ae_nvcc11}" "${ae_nvcc12}" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE)
+
+  set(ae_check_script "${ae_probe_dir}/check.cmake")
+  file(WRITE "${ae_check_script}"
+    "include(\"${CMAKE_CURRENT_LIST_DIR}/../cmake/CudaArchitectures.cmake\")\n"
+    "ae_check_cuda_compiler()\n")
+
+  set(ae_saved_path "$ENV{PATH}")
+  set(ae_saved_cudacxx "$ENV{CUDACXX}")
+  set(ae_saved_cuda_path "$ENV{CUDA_PATH}")
+  set(ae_saved_v12_9 "$ENV{CUDA_PATH_V12_9}")
+  set(ae_saved_v12_8 "$ENV{CUDA_PATH_V12_8}")
+
+  macro(reset_cuda_env)
+    set(ENV{PATH} "/usr/bin:/bin")
+    set(ENV{CUDACXX} "")
+    set(ENV{CUDA_PATH} "")
+    set(ENV{CUDA_PATH_V12_9} "")
+    set(ENV{CUDA_PATH_V12_8} "")
+  endmacro()
+
+  macro(check_cuda_probe_case label expect_fail)
+    execute_process(COMMAND "${CMAKE_COMMAND}" ${ARGN} -P "${ae_check_script}"
+      RESULT_VARIABLE ae_rc OUTPUT_VARIABLE ae_out ERROR_VARIABLE ae_err)
+    if(${expect_fail})
+      if(ae_rc EQUAL 0 OR NOT ae_err MATCHES "11\\.6")
+        message(FATAL_ERROR "${label}: expected CUDA 11.6 rejection, got rc=${ae_rc} err=${ae_err}")
+      endif()
+    else()
+      if(NOT ae_rc EQUAL 0)
+        message(FATAL_ERROR "${label}: expected success, got rc=${ae_rc} err=${ae_err}")
+      endif()
+    endif()
+  endmacro()
+
+  # 1. Explicit absolute CMAKE_CUDA_COMPILER
+  reset_cuda_env()
+  check_cuda_probe_case("explicit-abs-11.6" TRUE "-DCMAKE_CUDA_COMPILER=${ae_nvcc11}")
+
+  # 2. Explicit bare CMAKE_CUDA_COMPILER resolved from PATH
+  reset_cuda_env()
+  set(ENV{PATH} "${ae_probe_dir}/cuda11/bin:/usr/bin:/bin")
+  check_cuda_probe_case("explicit-bare-11.6" TRUE "-DCMAKE_CUDA_COMPILER=nvcc")
+
+  # 3. Bare CUDACXX resolved from PATH
+  reset_cuda_env()
+  set(ENV{PATH} "${ae_probe_dir}/cuda11/bin:/usr/bin:/bin")
+  set(ENV{CUDACXX} "nvcc")
+  check_cuda_probe_case("cudacxx-bare-11.6" TRUE)
+
+  # 4. PATH auto-discovery
+  reset_cuda_env()
+  set(ENV{PATH} "${ae_probe_dir}/cuda11/bin:/usr/bin:/bin")
+  check_cuda_probe_case("path-auto-11.6" TRUE)
+
+  # 5. CUDA_PATH hint directory (not on PATH)
+  reset_cuda_env()
+  set(ENV{CUDA_PATH} "${ae_probe_dir}/cuda11")
+  check_cuda_probe_case("cuda-path-hint-11.6" TRUE)
+
+  # 6. CUDA 12.8 hint directory passes
+  reset_cuda_env()
+  set(ENV{CUDA_PATH} "${ae_probe_dir}/cuda12")
+  check_cuda_probe_case("cuda-path-hint-12.8" FALSE)
+
+  set(ENV{PATH} "${ae_saved_path}")
+  set(ENV{CUDACXX} "${ae_saved_cudacxx}")
+  set(ENV{CUDA_PATH} "${ae_saved_cuda_path}")
+  set(ENV{CUDA_PATH_V12_9} "${ae_saved_v12_9}")
+  set(ENV{CUDA_PATH_V12_8} "${ae_saved_v12_8}")
+endif()
+
+file(REMOVE_RECURSE "${ae_probe_dir}")
