@@ -144,6 +144,38 @@ class DoctorTest(unittest.TestCase):
         legacy = doctor.inventory(json.dumps(dict(host, cuda_targets="70,75,80,86,89")))
         self.assertNotIn("blackwell_build", legacy)
 
+    def test_hopper_inventory_distinguishes_generic_cubin_ptx_and_unknown(self):
+        host = dict(physical_cores=8, ram_bytes=128 << 30, available_bytes=100 << 30,
+                    devices=[dict(gpu=i, sm=sm, vram_bytes=80 << 30)
+                             for i, sm in enumerate((89, 90, 100))])
+        for targets, expected in (
+            ("89,90,100", "configured"),
+            ("90-real,100-real", "configured"),
+            ("90-virtual,90a-real,100-real", "not_listed"),
+            ("89", "not_listed"),
+            ("native", "unknown"),
+            ("all-major", "unknown"),
+            (None, "unknown"),
+            (PRIVATE, "unknown"),
+        ):
+            with self.subTest(targets=targets):
+                report = doctor.inventory(json.dumps(dict(host, cuda_targets=targets)))
+                self.assertEqual(report["status"], "warning")
+                self.assertIn("Hopper", report["message"])
+                self.assertIn("Blackwell", report["message"])
+                self.assertEqual(report["devices"][1]["native_target"], expected)
+                self.assertIn("hopper_build", report)
+                self.assertIn("blackwell_build", report)
+                self.assertNotIn("native_target", report["devices"][0])
+                self.assertNotIn(PRIVATE, json.dumps(report))
+
+        flash = doctor.inventory(json.dumps(dict(host, cuda_targets="90-real")),
+                                 model_id="qwen3.8-flash-next-q8g")
+        self.assertIn("Hopper", flash["message"])
+        self.assertEqual(flash["devices"][1]["native_target"], "configured")
+        host["devices"] = host["devices"][:1]
+        self.assertNotIn("hopper_build", doctor.inventory(json.dumps(host)))
+
     def test_missing_gpu_and_invalid_inventory_are_blocked_without_driver_output(self):
         host = dict(physical_cores=4, ram_bytes=32 << 30, available_bytes=16 << 30, cuda=PRIVATE, devices=[])
         for raw in (json.dumps(host).encode(), PRIVATE.encode()):

@@ -39,7 +39,7 @@ macro(ae_check_cuda_compiler)
 endmacro()
 
 # The compiler must first be enabled with a target supported by both CUDA 12
-# and 13. Once the compiler is known, add Volta and Blackwell targets
+# and 13. Once the compiler is known, add Volta, Hopper and Blackwell targets
 # only on toolchains that provide those offline targets.
 # A caller's explicit architecture list (including an existing cache) wins.
 macro(ae_select_cuda_architectures)
@@ -76,6 +76,9 @@ macro(ae_finalize_cuda_architectures)
     # Preserve their earlier defaults unless the caller sets explicit targets.
     if(CMAKE_CUDA_COMPILER_ID AND NOT CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
       set(_ae_cuda_arch_version "0")
+    else()
+      # Generic SM90 is available throughout the supported CUDA 12+ floor.
+      list(APPEND CMAKE_CUDA_ARCHITECTURES 90)
     endif()
     # CUDA 12.8 introduced B200 (SM100) and RTX 50/PRO (SM120).
     # CUDA 12.9 added B300 (SM103) and GB10 (SM121).

@@ -356,7 +356,7 @@ class RecommendApiTest(unittest.TestCase):
                         flash_fused_fp32=False, ssd_backing_bytes=0, mtp_max=0, lookup_max=0, adaptive_mtp=False)
 
         for sm, marker in ((89, "qwen-stream-boost"), (70, "qwen-stream-boost"),
-                           (75, "qwen-stream-boost"), (100, "qwen-stream-boost"),
+                           (75, "qwen-stream-boost"), (90, "qwen-stream-boost"), (100, "qwen-stream-boost"),
                            (103, "qwen-stream-boost"), (120, "qwen-stream-boost"),
                            (121, "qwen-stream-boost"), (89, "")):
             with self.subTest(sm=sm, marker=marker):

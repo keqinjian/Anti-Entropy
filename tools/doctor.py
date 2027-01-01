@@ -251,7 +251,7 @@ def windows_memory():
     return {}
 
 
-def blackwell_build(host, cards):
+def architecture_build(host, cards, family, sms, rebuild):
     """Configured architecture coverage, not proof of CUDA execution.
 
     Only expose numeric targets (or documented CMake selectors), never raw
@@ -262,33 +262,44 @@ def blackwell_build(host, cards):
             r"(?:[0-9]{2,3}(?:a|f)?(?:-real|-virtual)?)(?:,[0-9]{2,3}(?:a|f)?(?:-real|-virtual)?)*|native|all|all-major|OFF",
             targets):
         targets = None
-    blackwell = [card for card in cards if card["sm"] in (100, 103, 120, 121)]
-    if not blackwell:
+    matching = [card for card in cards if card["sm"] in sms]
+    if not matching:
         return None
     exact = set(targets.split(",")) if targets else set()
     known = targets is not None and targets not in ("native", "all", "all-major", "OFF")
-    for card in blackwell:
+    for card in matching:
         sm = str(card["sm"])
         # PTX-only targets and architecture-specific a/f code do not prove
         # that this generic architecture's native cubin was built.
         card["native_target"] = ("configured" if sm in exact or sm + "-real" in exact else
                                  "not_listed" if known else "unknown")
-    if any(card["native_target"] == "not_listed" for card in blackwell):
-        message = ("Blackwell 原生编译目标未全部显式列出，可能依赖兼容代码或 PTX 即时编译。"
-                   "推荐 CUDA 12.8+（SM100/120）或 12.9+（SM103/121），重新构建并核对 cubin。")
-    elif any(card["native_target"] == "unknown" for card in blackwell):
-        message = ("检测到 Blackwell，但无法从当前引擎确认原生编译目标。"
+    if any(card["native_target"] == "not_listed" for card in matching):
+        message = (f"{family} 原生编译目标未全部显式列出，可能依赖兼容代码或 PTX 即时编译。"
+                   + rebuild)
+    elif any(card["native_target"] == "unknown" for card in matching):
+        message = (f"检测到 {family}，但无法从当前引擎确认原生编译目标。"
                    "请核对构建配置及 cuobjdump 的 cubin 列表。")
     else:
-        message = "Blackwell 对应原生构建目标已配置；这不代表实卡运行或性能验收通过。"
+        message = f"{family} 对应原生构建目标已配置；这不代表实卡运行或性能验收通过。"
     return dict(status="warning", message=message, targets=targets)
 
 
+def blackwell_build(host, cards):
+    return architecture_build(host, cards, "Blackwell", (100, 103, 120, 121),
+                              "推荐 CUDA 12.8+（SM100/120）或 12.9+（SM103/121），重新构建并核对 cubin。")
+
+
+def hopper_build(host, cards):
+    return architecture_build(host, cards, "Hopper", (90,),
+                              "推荐 CUDA 12.0+，重新构建 SM90 通用原生目标并核对 cubin。")
+
+
 def device_advice(host, cards, details, advice):
-    if blackwell := blackwell_build(host, cards):
-        details["blackwell_build"] = blackwell
-        advice = dict(status="warning" if advice["status"] == "ok" else advice["status"],
-                      message=advice["message"] + " " + blackwell["message"])
+    for name, probe in (("blackwell_build", blackwell_build), ("hopper_build", hopper_build)):
+        if result := probe(host, cards):
+            details[name] = result
+            advice = dict(status="warning" if advice["status"] == "ok" else advice["status"],
+                          message=advice["message"] + " " + result["message"])
     return check("devices", advice["status"], advice["message"], **details)
 
 
