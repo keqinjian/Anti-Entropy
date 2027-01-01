@@ -8,6 +8,7 @@
 
 namespace {
 using ae::detail::clamp_cgroup_memory;
+using ae::detail::clamp_cgroup_cpu;
 using Values=std::map<std::string,std::string>;
 using Budget=std::pair<std::uint64_t,std::uint64_t>;
 
@@ -198,6 +199,107 @@ void no_mapping() {
     check("memory controller must be exact","3:memory:/job\n",
           "1 0 0:1 / /quota rw - cgroup none rw,notmemory\n",{}, {64,40},{64,40},true);
 }
+
+void check_cpu(const char* name,const char* member,const char* mounts,const Values& files,
+               unsigned expected,unsigned cores=16,bool no_reads=false) {
+    std::istringstream membership(member),mountinfo(mounts);
+    unsigned reads=0;
+    auto read=[&](const std::filesystem::path& path)->std::optional<std::string> {
+        ++reads;
+        auto it=files.find(path.string());
+        if (it==files.end()) return {};
+        return it->second;
+    };
+    clamp_cgroup_cpu(membership,mountinfo,read,cores);
+    if (cores!=expected || (no_reads && reads))
+        throw std::runtime_error(std::string(name)+": unexpected CPU budget or mount access");
+}
+
+void cpu_v2() {
+    constexpr auto member="0::/team/job\n";
+    constexpr auto mount="12 1 0:3 / /quota rw shared:7 - cgroup2 none rw\n";
+    check_cpu("v2 leaf quota",member,mount,{{"/quota/team/job/cpu.max","250000 100000\n"}},3);
+    check_cpu("v2 narrower ancestor",member,mount,{
+        {"/quota/team/job/cpu.max","400000 100000"},
+        {"/quota/team/cpu.max","70000 50000"},
+        {"/quota/cpu.max","max 100000"}
+    },2);
+    check_cpu("v2 unlimited leaf",member,mount,{
+        {"/quota/team/job/cpu.max","max 100000"},
+        {"/quota/team/cpu.max","50000 100000"}
+    },1);
+    check_cpu("v2 missing leaf",member,mount,{{"/quota/team/cpu.max","300000 100000"}},3);
+    check_cpu("v2 affinity already lower",member,mount,{{"/quota/team/job/cpu.max","800000 100000"}},4,4);
+    check_cpu("v2 no finite limit",member,mount,{
+        {"/quota/team/job/cpu.max","max 100000"},{"/quota/team/cpu.max","max 100000"}
+    },16);
+    check_cpu("v2 malformed and zero",member,mount,{
+        {"/quota/team/job/cpu.max","200000 100000 extra"},
+        {"/quota/team/cpu.max","200000 0"},{"/quota/cpu.max","0 100000"}
+    },16);
+    check_cpu("v2 overflow and missing period",member,mount,{
+        {"/quota/team/job/cpu.max","18446744073709551616 100000"},
+        {"/quota/team/cpu.max","1"}
+    },16);
+    check_cpu("v2 large ratio",member,mount,{{"/quota/team/job/cpu.max","18446744073709551615 1"}},16);
+    check_cpu("v2 multiple mounts",member,
+        "12 1 0:3 /team/job /job-view rw - cgroup2 none rw\n"
+        "13 1 0:3 / /whole rw - cgroup2 none rw\n",{
+        {"/job-view/cpu.max","800000 100000"},{"/whole/team/cpu.max","300000 100000"}
+    },3);
+    check_cpu("v2 namespace root","0::/\n",mount,{{"/quota/cpu.max","150000 100000"}},2);
+    check_cpu("v2 escaped subtree","0::/slice with space/job\\name\n",
+        "12 1 0:3 /slice\\040with\\040space /quota\\040mount rw - cgroup2 none rw\n",{
+        {"/quota mount/job\\name/cpu.max","500000 100000"},
+        {"/quota mount/cpu.max","100000 100000"}
+    },1);
+}
+
+void cpu_v1() {
+    constexpr auto member="3:cpu,cpuacct:/team/job\n4:memory:/other\n0::/unified\n";
+    constexpr auto mount="7 1 0:4 /unified /v2 rw - cgroup2 none rw\n"
+                         "8 1 0:5 / /cpu-mount rw - cgroup none rw,cpu,cpuacct\n"
+                         "9 1 0:6 / /memory rw - cgroup none rw,memory\n";
+    check_cpu("hybrid CPU uses v1",member,mount,{
+        {"/v2/cpu.max","1000 100000"},
+        {"/memory/team/job/cpu.cfs_quota_us","1000"},
+        {"/memory/team/job/cpu.cfs_period_us","100000"},
+        {"/cpu-mount/team/job/cpu.cfs_quota_us","450000"},
+        {"/cpu-mount/team/job/cpu.cfs_period_us","100000"},
+        {"/cpu-mount/team/cpu.cfs_quota_us","250000"},
+        {"/cpu-mount/team/cpu.cfs_period_us","100000"}
+    },3);
+    check_cpu("v1 unlimited leaf",member,mount,{
+        {"/cpu-mount/team/job/cpu.cfs_quota_us","-1"},
+        {"/cpu-mount/team/job/cpu.cfs_period_us","100000"},
+        {"/cpu-mount/team/cpu.cfs_quota_us","150000"},
+        {"/cpu-mount/team/cpu.cfs_period_us","100000"}
+    },2);
+    check_cpu("v1 malformed quota and absent period",member,mount,{
+        {"/cpu-mount/team/job/cpu.cfs_quota_us","400000"},
+        {"/cpu-mount/team/cpu.cfs_quota_us","-2"},
+        {"/cpu-mount/team/cpu.cfs_period_us","100000"}
+    },16);
+    check_cpu("hybrid CPU uses unified when only memory v1",
+        "4:memory:/other\n0::/unified\n",mount,{{"/v2/cpu.max","250000 100000"}},3);
+    check_cpu("v1 namespace subtree",member,
+        "9 1 0:5 /team /local rw - cgroup none rw,cpu\n",{
+        {"/local/cpu.cfs_quota_us","100000"},{"/local/cpu.cfs_period_us","100000"}
+    },1);
+}
+
+void cpu_no_mapping() {
+    check_cpu("no membership","","1 0 0:1 / / rw - cgroup2 none rw\n",{},16,16,true);
+    check_cpu("unrelated view","0::/team/job\n",
+        "1 0 0:1 /teamwork /quota rw - cgroup2 none rw\n",{},16,16,true);
+    check_cpu("unresolvable namespace mount root","0::/\n",
+        "1 0 0:1 /.. /quota rw - cgroup2 none rw\n",{},16,16,true);
+    check_cpu("exact CPU controller","3:cpu:/job\n",
+        "1 0 0:1 / /quota rw - cgroup none rw,cpuacct\n",{},16,16,true);
+    check_cpu("not a cgroup mount","0::/team/job\n",
+        "1 0 0:1 / /quota rw - tmpfs none rw\n",{},16,16,true);
+}
+
 }
 
 int main() try {
@@ -205,7 +307,10 @@ int main() try {
     cache_estimate();
     v1();
     no_mapping();
-    std::cout<<"Linux cgroup memory budget tests passed\n";
+    cpu_v2();
+    cpu_v1();
+    cpu_no_mapping();
+    std::cout<<"Linux cgroup resource budget tests passed\n";
 } catch (const std::exception& e) {
     std::cerr<<e.what()<<'\n';
     return 1;

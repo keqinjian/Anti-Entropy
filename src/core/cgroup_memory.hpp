@@ -16,5 +16,10 @@ using CgroupReader=std::function<std::optional<std::string>(const std::filesyste
 void clamp_cgroup_memory(std::istream& membership,std::istream& mounts,const CgroupReader& read,
                          std::uint64_t page_size,std::uint64_t& total,std::uint64_t& free);
 void clamp_cgroup_memory(std::uint64_t& total,std::uint64_t& free);
+// Clamp affinity-visible cores to the tightest visible CPU bandwidth quota.
+// Fractional quotas are rounded up to preserve useful parallelism.
+void clamp_cgroup_cpu(std::istream& membership,std::istream& mounts,const CgroupReader& read,
+                      unsigned& cores);
+void clamp_cgroup_cpu(unsigned& cores);
 }
 #endif

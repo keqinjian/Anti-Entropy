@@ -22,7 +22,7 @@ import unittest
 # routed encodings that the GGUF container itself can still parse.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from test_gguf_qwen4 import directory, qwen_metadata, tensor
-from tools import gguf_qwen4 as gguf
+from tools import doctor, gguf_qwen4 as gguf
 
 GiB = 1 << 30
 BLOCKS = gguf.BLOCKS | {10: (256, 84), 11: (256, 110), 16: (256, 66),
@@ -402,6 +402,23 @@ class CompatCli(unittest.TestCase):
         self.assertEqual(report["groups"]["other"]["bytes"], 4)
         self.assertFalse(report["legacy_geometry_valid"])
         self.assertFalse(report["weight_only_budgets"])
+
+    def test_manual_directory_block_geometry_matches_native(self):
+        # Every encoded block size in Doctor must agree with the native
+        # reader, without treating parseable weights as an executable model.
+        for kind, (block, stride) in gguf.BLOCKS.items():
+            with self.subTest(kind=kind):
+                path = self.folder / f"manual-{kind}.gguf"
+                write_gguf(path, {"general.architecture": "qwen35"}, [("weight", (kind, block))])
+                report = self.report(path, expected="unsupported")
+                self.assertEqual(report["payload_bytes"], stride)
+                checked = doctor.weights_check(path)
+                self.assertEqual(checked["status"], "ok", checked)
+                self.assertNotIn("model_id", checked)
+                with path.open("r+b") as stream:
+                    stream.truncate(path.stat().st_size - 1)
+                self.assertEqual(doctor.weights_check(path)["status"], "blocked")
+                self.assertNotEqual(self.invoke(path).returncode, 0)
 
     def test_invalid_utf8_label_is_valid_json(self):
         # A GGUF metadata value is raw bytes in the container. The report must

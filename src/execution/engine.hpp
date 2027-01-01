@@ -24,7 +24,6 @@ bool has_native_draft(const Model&,const Request&);
 // resulting concrete recipe for the lifetime of the model.
 std::optional<MatmulMode> boost_matmul(const Model&, const Host&, const Limits&, const Request&);
 
-#ifdef AE_CUDA
 // A single submitter owns both lanes. Claim only after shape and memory
 // checks. Each connection retires independently at a wave boundary.
 struct Duet {
@@ -36,7 +35,6 @@ struct Duet {
     std::function<unsigned(unsigned)> short_rows;
     std::function<void(unsigned)> lend;
 };
-#endif
 
 // Opt-in native selection. A set flag allows changing exactly that knob.
 // Capacity, devices, thread limits, sampling and numerical precision stay fixed.

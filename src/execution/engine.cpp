@@ -1,4 +1,5 @@
 #include "execution/engine.hpp"
+#include "execution/engine_model.hpp"
 #include "execution/window_choice.hpp"
 #include <cstdlib>
 #include <string_view>
@@ -12,21 +13,8 @@
 
 namespace ae {
 namespace {
-enum class Family { qwen4, bonsai, flash_next };
-Family identify(const Model& model) {
-    if (flash::matches(model)) return Family::flash_next;
-    if (bonsai::supports(model)) return Family::bonsai;
-    if (!model.parts.empty()) {
-        const auto& meta=model.parts.front().meta;
-        auto arch=meta.find("general.architecture");
-        if (arch!=meta.end() && arch->second=="qwen4exp") {
-            if (auto layers=meta.find("qwen4exp.block_count"); layers!=meta.end() && layers->second=="41")
-                return Family::qwen4;
-            throw std::invalid_argument("unsupported qwen4exp architecture or layer count");
-        }
-    }
-    throw std::invalid_argument("unsupported model: expected Qwen4 35B A3B, Flash Next Q8G or Ternary Bonsai 2B / 27B");
-}
+using detail::Family;
+using detail::identify;
 
 Family identify_request(const Model& m,const Request& r) {
     const auto family=identify(m);
@@ -61,14 +49,6 @@ Family identify_request(const Model& m,const Request& r) {
         throw std::invalid_argument("Bonsai 27B supports representation, 2B requires baseline");
     return family;
 }
-}
-
-ModelFeatures features(const Model& model) {
-    const auto family=identify(model);
-    if (family==Family::flash_next) return {"qwen3.8-flash-next-q8g",true,true,false,true,true};
-    if (family==Family::bonsai)
-        return {bonsai::is_27b(model) ? "ternary-bonsai-2.5-27b" : "ternary-bonsai-2-2b",false,false,false};
-    return {"qwen4-35b-a3b",true,true,true};
 }
 
 std::optional<MatmulMode> boost_matmul(const Model& model,const Host& host,const Limits& limits,const Request& r) {
@@ -109,14 +89,6 @@ Completion infer_once(const Model& m,const Host& h,const Limits& l,const Request
     const auto generate=family==Family::flash_next ? flash::generate :
                         family==Family::bonsai ? bonsai::generate : qwen::generate;
     return generate(m,h,l,r,cb);
-}
-
-bool has_native_draft(const Model& model,const Request& r) {
-    const auto family=identify(model);
-    if (family==Family::bonsai) return r.parallel==1 && !r.batch_decode && bonsai::has_nextn(model);
-    return family==Family::qwen4 && std::ranges::any_of(model.parts,[](const auto& part) {
-        return std::ranges::any_of(part.tensors,[](const auto& t) { return t.name=="blk.40.nextn.hnorm.weight"; });
-    });
 }
 
 Request recommend(const Model& model, const Host& host, const Limits& limits, Request r,

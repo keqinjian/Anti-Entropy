@@ -1,15 +1,15 @@
 """Model inventory fixtures have GGUF headers only. No engine or downloads."""
 from pathlib import Path
-import struct
 from tempfile import TemporaryDirectory
 from threading import Event
 import unittest
 from unittest.mock import patch
 
 from tools import studio_models as models, studio_weights, studio_server
+from test_gguf_qwen4 import manual_gguf, directory, tensor
 
 
-GGUF = struct.pack("<4sIQQ", b"GGUF", 3, 1, 1) + bytes(64)
+GGUF = manual_gguf()
 IDLE = dict(variants=[])
 
 
@@ -47,6 +47,7 @@ class LibraryTests(unittest.TestCase):
         for name in ("q-00002-of-00002.gguf", "q.GGUF", "q-00001-of-00002.gguf.part",
                      "bad-00003-of-00002.gguf"):
             (nested / name).write_bytes(GGUF)
+        (nested / "q-00002-of-00002.gguf").write_bytes(manual_gguf(1))
         (nested / "broken.gguf").write_bytes(b"GGUF")
         self.library.control(dict(mode="add", path=str(self.folder)))
         items = self.wait()["items"]
@@ -55,11 +56,20 @@ class LibraryTests(unittest.TestCase):
         first = nested / "q-00001-of-00002.gguf"
         part = next(m for m in items if m["weights"] == str(first))
         self.assertIn("缺少", part["issue"])
-        first.write_bytes(GGUF)
+        first.write_bytes(manual_gguf(0))
         self.library.control(dict(mode="scan"))
         group = next(m for m in self.wait()["items"] if m["weights"] == str(first))
         self.assertTrue(group["ready"])
-        self.assertEqual((group["parts"], group["total"], group["bytes"]), (2, 2, len(GGUF)*2))
+        self.assertEqual((group["parts"], group["total"], group["bytes"]), (2, 2, len(manual_gguf(0)) + len(manual_gguf(1))))
+
+    def test_generic_rank_zero_is_not_selectable(self):
+        malformed = self.folder / "malformed.gguf"
+        data = directory({"general.architecture": "llama"}, [tensor("broken", 0, ())])
+        malformed.write_bytes(data + bytes(32))
+        self.library.control(dict(mode="add", path=str(self.folder)))
+        item, = self.wait()["items"]
+        self.assertFalse(item["ready"])
+        self.assertIn("维数", item["issue"])
 
     def test_persist_relocate_remove_and_deduplicate(self):
         local = self.folder / "nested"

@@ -68,7 +68,7 @@ struct Membership {
     bool v2;
 };
 
-std::optional<Membership> memory_member(std::istream& input) {
+std::optional<Membership> controller_member(std::istream& input,std::string_view controller) {
     std::optional<Membership> legacy,unified;
     for (std::string line;std::getline(input,line);) {
         const auto a=line.find(':');
@@ -77,7 +77,7 @@ std::optional<Membership> memory_member(std::istream& input) {
         if (b==line.npos) return {};
         const auto controllers=std::string_view(line).substr(a+1,b-a-1);
         const auto path=line.substr(b+1);
-        if (includes(controllers,"memory")) {
+        if (includes(controllers,controller)) {
             if (legacy) return {};
             legacy=Membership{path,false};
         } else if (controllers.empty() && line.substr(0,a)=="0") {
@@ -85,7 +85,7 @@ std::optional<Membership> memory_member(std::istream& input) {
             unified=Membership{path,true};
         }
     }
-    // In a hybrid hierarchy the memory controller belongs to v1 OR v2.
+    // In a hybrid hierarchy each controller belongs to v1 OR v2.
     auto member=legacy ? legacy : unified;
     if (member && !absolute_path(member->path)) return {};
     return member;
@@ -97,6 +97,27 @@ std::optional<std::string_view> relative_member(std::string_view root,std::strin
     if (member.starts_with(root) && member.size()>root.size() && member[root.size()]=='/')
         return member.substr(root.size()+1);
     return {};
+}
+
+template<class Visit>
+void visit_mounts(std::istream& mounts,const Membership& member,std::string_view controller,Visit visit) {
+    // Traverse every matching mount: a wider view may expose a limiting
+    // ancestor hidden by another mount of the same hierarchy.
+    for (std::string line;std::getline(mounts,line);) {
+        std::istringstream in(line);
+        std::string id,parent,device,root,point,options,field,fs,source,super;
+        if (!(in>>id>>parent>>device>>root>>point>>options)) continue;
+        while (in>>field && field!="-") {}
+        if (!(in>>fs>>source>>super)) continue;
+        if (member.v2 ? fs!="cgroup2" : (fs!="cgroup" || !includes(super,controller))) continue;
+        auto from=mount_path(root),to=mount_path(point);
+        if (!from || !to) continue;
+        auto relative=relative_member(*from,member.path);
+        if (!relative) continue;
+        const Path mount=*to;
+        const Path group=relative->empty() ? mount : mount/Path(*relative);
+        visit(mount,group);
+    }
 }
 
 std::optional<u64> number(std::string_view value) {
@@ -219,31 +240,51 @@ void sample(Bounds& bounds,std::map<Path,Charge>& charges,const CgroupReader& re
         if (group==mount) break;
     }
 }
+
+std::optional<std::string> read_control(const Path& path) {
+    // A mount can be covered by another filesystem. Never interpret an
+    // ordinary file with a familiar name as a kernel resource counter.
+    struct statfs fs{};
+    if (statfs(path.c_str(),&fs) ||
+        (fs.f_type!=CGROUP_SUPER_MAGIC && fs.f_type!=CGROUP2_SUPER_MAGIC)) return {};
+    std::ifstream file(path);
+    if (!file) return {};
+    std::string text,line;
+    while (std::getline(file,line)) { text+=line; text+='\n'; }
+    if (file.bad() || !file.eof()) return {};
+    return text;
+}
+
+// CPU bandwidth is hierarchical on both v1 and v2. Ignore malformed or
+// unlimited counters, but still inspect every visible ancestor.
+std::optional<u64> cpu_quota(const CgroupReader& read,const Path& group,bool v2) {
+    std::optional<u64> quota,period;
+    if (v2) {
+        if (auto text=read(group/"cpu.max")) {
+            std::istringstream in(*text);
+            std::string quota_text,period_text,extra;
+            if (!(in>>quota_text>>period_text) || in>>extra) return {};
+            quota=number(quota_text);
+            period=number(period_text);
+        }
+    } else {
+        quota=control_number(read,group/"cpu.cfs_quota_us");
+        period=control_number(read,group/"cpu.cfs_period_us");
+    }
+    if (!quota || !period || !*quota || !*period) return {};
+    return 1+(*quota-1)/(*period);
+}
 }
 
 void clamp_cgroup_memory(std::istream& membership,std::istream& mounts,const CgroupReader& read,
                          u64 page,u64& total,u64& free) {
-    auto member=memory_member(membership);
+    auto member=controller_member(membership,"memory");
     if (!member || !page) return;
     Bounds bounds;
     std::map<Path,Charge> charges;
-    // Traverse every matching mount: a wider view may expose a limiting
-    // ancestor hidden by another mount of the same hierarchy.
-    for (std::string line;std::getline(mounts,line);) {
-        std::istringstream in(line);
-        std::string id,parent,device,root,point,options,field,fs,source,super;
-        if (!(in>>id>>parent>>device>>root>>point>>options)) continue;
-        while (in>>field && field!="-") {}
-        if (!(in>>fs>>source>>super)) continue;
-        if (member->v2 ? fs!="cgroup2" : (fs!="cgroup" || !includes(super,"memory"))) continue;
-        auto from=mount_path(root),to=mount_path(point);
-        if (!from || !to) continue;
-        auto relative=relative_member(*from,member->path);
-        if (!relative) continue;
-        const Path mount=*to;
-        const Path group=relative->empty() ? mount : mount/Path(*relative);
+    visit_mounts(mounts,*member,"memory",[&](const Path& mount,const Path& group) {
         sample(bounds,charges,read,mount,group,Path(member->path),member->v2,page);
-    }
+    });
     std::optional<u64> credit,leaf_used;
     if (const auto leaf=charges.find(Path(member->path));leaf!=charges.end() && leaf->second.used) {
         leaf_used=leaf->second.used;
@@ -271,20 +312,26 @@ void clamp_cgroup_memory(u64& total,u64& free) {
     if (!membership || !mounts) return;
     const auto page=sysconf(_SC_PAGESIZE);
     if (page<=0) return;
-    auto read=[](const Path& path)->std::optional<std::string> {
-        // A mount can be covered by another filesystem. Never interpret an
-        // ordinary file with a familiar name as a kernel memory counter.
-        struct statfs fs{};
-        if (statfs(path.c_str(),&fs) ||
-            (fs.f_type!=CGROUP_SUPER_MAGIC && fs.f_type!=CGROUP2_SUPER_MAGIC)) return {};
-        std::ifstream file(path);
-        if (!file) return {};
-        std::string text,line;
-        while (std::getline(file,line)) { text+=line; text+='\n'; }
-        if (file.bad() || !file.eof()) return {};
-        return text;
-    };
-    clamp_cgroup_memory(membership,mounts,read,static_cast<u64>(page),total,free);
+    clamp_cgroup_memory(membership,mounts,read_control,static_cast<u64>(page),total,free);
 }
+
+void clamp_cgroup_cpu(std::istream& membership,std::istream& mounts,const CgroupReader& read,unsigned& cores) {
+    const auto member=controller_member(membership,"cpu");
+    if (!member) return;
+    visit_mounts(mounts,*member,"cpu",[&](const Path& mount,const Path& group) {
+        for (Path ancestor=group;;ancestor=ancestor.parent_path()) {
+            if (const auto cap=cpu_quota(read,ancestor,member->v2))
+                cores=static_cast<unsigned>(std::min<u64>(cores,*cap));
+            if (ancestor==mount) break;
+        }
+    });
+}
+
+void clamp_cgroup_cpu(unsigned& cores) {
+    std::ifstream membership("/proc/self/cgroup"),mounts("/proc/self/mountinfo");
+    if (!membership || !mounts) return;
+    clamp_cgroup_cpu(membership,mounts,read_control,cores);
+}
+
 }
 #endif
