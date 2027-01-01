@@ -3,7 +3,7 @@
 namespace decode_index {
 
 template<int rows>
-__global__ void score(const __grid_constant__ QsaLane span) {
+__global__ void score(const AE_GRID_CONSTANT QsaLane span) {
     const int start = span.cursor ? *span.cursor : span.position;
     const int valid = (start + rows) / 4;
     const int first = (blockIdx.x * blockDim.x + threadIdx.x) / 32 * 4;
@@ -140,7 +140,7 @@ __device__ __forceinline__ void rank(const float* scores, int groups, int* ids) 
     }
 }
 
-__global__ __launch_bounds__(threads) void select(const __grid_constant__ QsaLane span) {
+__global__ __launch_bounds__(threads) void select(const AE_GRID_CONSTANT QsaLane span) {
     const Step step = at(span);
     const int groups = (step.position() + 1) / 4;
     if (groups <= qsa_selected) return;

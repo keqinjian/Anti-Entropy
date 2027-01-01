@@ -5,7 +5,6 @@
 
 namespace ae::cuda {
 namespace {
-using namespace nvcuda;
 
 // Direct GGUF route. A CTA unpacks a 128-wide Q6_K stripe just once
 // for up to 64 routes. The output aliases the exhausted input tiles.
@@ -14,6 +13,7 @@ __global__ void q6_half(const detail::Q6* w,const float* x,float* y,
                         int k,int m,const int* offsets,const int* order,
                         const int* slots,int divisor) {
 #if __CUDA_ARCH__ >= 700
+    using namespace nvcuda;
     constexpr int M=64,K=128,S=K+8;
     static_assert(N%(16*NW)==0);
     const int lane=threadIdx.x, warp=threadIdx.y;

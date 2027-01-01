@@ -1,5 +1,6 @@
 #pragma once
 #include "draft_ops.cuh"
+#include "backends/warp.cuh"
 #include "codec/winner_filter.cuh"
 #include "codec/matvec.detail.cuh"
 #include <cuda_runtime.h>
@@ -154,7 +155,7 @@ __global__ void estimate(const Tile* bank,const Input* x,float* y,int vocab) {
             const float scale=d*(j<4 ? s.x : s.y);
             #pragma unroll
             for (int t=0;t<n;++t) {
-                const int v=__dp4a(w,x[t].q[g*8+j],0);
+                const int v=cuda::signed_byte_dot(w,x[t].q[g*8+j],0);
                 scores[t]=fmaf(scale*x[t].factor[g],float(v),scores[t]);
             }
         }

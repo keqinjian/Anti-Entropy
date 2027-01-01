@@ -294,8 +294,18 @@ def hopper_build(host, cards):
                               "推荐 CUDA 12.0+，重新构建 SM90 通用原生目标并核对 cubin。")
 
 
+def pascal_build(host, cards):
+    result = architecture_build(host, cards, "Pascal", (60, 61),
+                                "请按 Pascal 源码构建指南重新编译并核对 cubin。")
+    if result is not None:
+        result["message"] += (" Pascal 仅严格矩阵模式；推荐 CUDA 12.8/12.9 显式构建，"
+                              "CUDA 13 不支持该目标。")
+    return result
+
+
 def device_advice(host, cards, details, advice):
-    for name, probe in (("blackwell_build", blackwell_build), ("hopper_build", hopper_build)):
+    for name, probe in (("blackwell_build", blackwell_build), ("hopper_build", hopper_build),
+                        ("pascal_build", pascal_build)):
         if result := probe(host, cards):
             details[name] = result
             advice = dict(status="warning" if advice["status"] == "ok" else advice["status"],

@@ -138,7 +138,7 @@ __global__ void pack(Block* packed, const float* keys, const float* values, cons
 
 __global__ __launch_bounds__(32 * warps, 2)
 void run(const Block* __restrict__ packed, const float* __restrict__ query, float* __restrict__ output,
-         const __grid_constant__ QsaLane rows, int begin, int end, int kv, const Order* order) {
+         const AE_GRID_CONSTANT QsaLane rows, int begin, int end, int kv, const Order* order) {
 #if __CUDA_ARCH__ >= 800
     const int row = begin + blockIdx.x * warps + threadIdx.x / 32;
     if (row >= end) return;

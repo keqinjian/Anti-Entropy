@@ -86,6 +86,22 @@ function Test-StudioNvccVolta([string] $compiler) {
     finally { $ErrorActionPreference = $prev }
 }
 
+# Explicit Pascal targets need both a CUDA 12.x toolkit and the requested
+# native architecture support. Do not probe or infer native GPU selection.
+function Test-StudioNvccPascal([string] $compiler, [string[]] $pascalTargets) {
+    $prev = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $codes = @(& $compiler --list-gpu-code)
+        if ($LASTEXITCODE -ne 0) { return $false }
+        foreach ($target in $pascalTargets) {
+            if ($codes -notcontains "sm_$target") { return $false }
+        }
+        return $true
+    } catch { return $false }
+    finally { $ErrorActionPreference = $prev }
+}
+
 function Test-StudioPython([string] $file, [string[]] $extra = @()) {
     if (-not $file -or -not [IO.File]::Exists($file)) { return $false }
     try { & $file @extra -B -I -S -c 'import sys; sys.exit(sys.version_info < (3, 10))' *> $null }
@@ -140,6 +156,9 @@ function Resolve-StudioNvcc($compiler, $targets) {
     # For explicit Blackwell targets, reject an older toolkit before asking
     # CMake to discover the compiler. Keep native/all selectors and other
     # target syntax with CMake; do not add extra nvidia-smi probes.
+    $pascalTargets = @($targets -split ';' | Where-Object { $_ -match '^(60|61)(-real|-virtual)?$' } |
+        ForEach-Object { ($_ -split '-')[0] } | Select-Object -Unique)
+    $pascalError = 'Pascal (SM60/61) 需要支持所选目标的 CUDA 12.x（建议 12.8 或 12.9）。请设置 CUDA_PATH 或 CUDACXX。'
     $blackwellFloor = $null
     if ($targets -match '(^|;)(103|121)(-real|-virtual)?(;|$)') { $blackwellFloor = [version]'12.9' }
     elseif ($targets -match '(^|;)(100|120)(-real|-virtual)?(;|$)') { $blackwellFloor = [version]'12.8' }
@@ -155,6 +174,9 @@ function Resolve-StudioNvcc($compiler, $targets) {
         }
         if ($blackwellFloor -and $version -lt $blackwellFloor) {
             throw "CUDACXX 指向的 CUDA $($version.ToString(2)) 无法编译所选 Blackwell 目标。至少需要 CUDA $($blackwellFloor.ToString(2))；请显式更换 CUDACXX。"
+        }
+        if ($pascalTargets.Count -gt 0 -and ($version -ge [version]'13.0' -or -not (Test-StudioNvccPascal $compiler $pascalTargets))) {
+            throw $pascalError
         }
         if (-not (Test-StudioNvccVolta $compiler) -and (Test-StudioNeedsVolta $null $targets)) {
             throw "当前 nvcc 无法编译 Volta。请用 CUDACXX 指定 $voltaHint 的 nvcc.exe，或使用 Windows 预编译包。"
@@ -177,6 +199,7 @@ function Resolve-StudioNvcc($compiler, $targets) {
     $legacyVersion = $null
     $sawNoVolta = $false
     $oldForBlackwell = $null
+    $sawNoPascal = $false
     foreach ($candidate in $candidates) {
         if (-not $candidate -or -not [IO.File]::Exists($candidate)) { continue }
         $full = [IO.Path]::GetFullPath($candidate)
@@ -190,6 +213,10 @@ function Resolve-StudioNvcc($compiler, $targets) {
         }
         if ($blackwellFloor -and $version -lt $blackwellFloor) {
             if (-not $oldForBlackwell) { $oldForBlackwell = $version }
+            continue
+        }
+        if ($pascalTargets.Count -gt 0 -and ($version -ge [version]'13.0' -or -not (Test-StudioNvccPascal $full $pascalTargets))) {
+            $sawNoPascal = $true
             continue
         }
         # Only probe nvidia-smi lazily when a >= 12.0 candidate actually lacks sm_70.
@@ -206,6 +233,8 @@ function Resolve-StudioNvcc($compiler, $targets) {
                 Write-Host "跳过 $reason，改用 CUDA $($version.ToString(2))  $full"
             } elseif ($blackwellFloor -and $firstVersion -lt $blackwellFloor) {
                 Write-Host "为 Blackwell 选用 CUDA $($version.ToString(2))  $full"
+            } elseif ($pascalTargets.Count -gt 0) {
+                Write-Host "为 Pascal 选择支持所需目标的 CUDA $($version.ToString(2))  $full"
             } else {
                 Write-Host "为 Volta 选择支持 sm_70 的编译器  $full"
             }
@@ -220,6 +249,7 @@ function Resolve-StudioNvcc($compiler, $targets) {
         }
         return $full
     }
+    if ($sawNoPascal) { throw $pascalError }
     if ($sawNoVolta) {
         throw "当前 nvcc 无法编译 Volta。请用 CUDACXX 指定 $voltaHint 的 nvcc.exe，或使用 Windows 预编译包。"
     }

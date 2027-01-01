@@ -195,7 +195,7 @@ __device__ __forceinline__ int compact(const Bucket* bounds, int groups, unsigne
 }
 
 template<int threads>
-__global__ __launch_bounds__(threads) void refine(const __grid_constant__ QsaLane span, int begin) {
+__global__ __launch_bounds__(threads) void refine(const AE_GRID_CONSTANT QsaLane span, int begin) {
     const int row = blockIdx.x, t = threadIdx.x, lane = t % 32;
     const int groups = (span.position + begin + row + 1) / 4;
     const auto& idx = span.index;
@@ -264,7 +264,7 @@ __global__ __launch_bounds__(threads) void refine(const __grid_constant__ QsaLan
 // Reuse the original tile scorer only for stripes containing an overflow.
 // Shortlists are separate from scores and survive a neighboring row's retry.
 __global__ __launch_bounds__(stripe_cols, 2)
-void retry(const __grid_constant__ QsaLane span, int begin, int count) {
+void retry(const AE_GRID_CONSTANT QsaLane span, int begin, int count) {
     const auto* lists = reinterpret_cast<const Candidates*>(span.index.partials);
     const int row = (blockIdx.z * stripe_blocks + blockIdx.x) * stripe_rows;
     if (!__syncthreads_or(threadIdx.x < stripe_rows && row + threadIdx.x < count &&

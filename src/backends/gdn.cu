@@ -1,3 +1,4 @@
+#include "backends/kernel_params.cuh"
 #include "gdn.cuh"
 #include "memory.hpp"
 
@@ -132,7 +133,7 @@ __device__ __forceinline__ Sequence select(Indexed memory) {
 // keep all 256 values in registers and commit only the final rows.
 template<bool single, class Shape, bool resume, class Memory>
 __global__ void recur(const float* x, const float* ba, const float* conv,
-                      const float* decay_w, const float* bias, const __grid_constant__ Memory memory,
+                      const float* decay_w, const float* bias, const AE_GRID_CONSTANT Memory memory,
                       float* out, int n) {
     constexpr int heads = Shape::heads, values = Shape::values, input_width = Shape::input_width;
     const Sequence seq = select(memory);
@@ -241,7 +242,7 @@ __global__ void recur(const float* x, const float* ba, const float* conv,
 }
 
 template<class Shape, class Memory>
-__global__ void finish(const float* x, const float* norm, const __grid_constant__ Memory memory,
+__global__ void finish(const float* x, const float* norm, const AE_GRID_CONSTANT Memory memory,
                        float* out, __half* packed) {
     constexpr int values = Shape::values, input_width = Shape::input_width, channels = Shape::channels;
     float* history = select(memory).history;
@@ -285,7 +286,7 @@ __global__ void finish(const float* x, const float* norm, const __grid_constant_
 // One launch covers all layers and accepted draft lengths. The recurrence
 // state is contiguous after the three history rows of each layer.
 template<class Shape, bool matrix_only = false>
-__global__ void commit_updates(const __grid_constant__ GdnPrefix prefix,
+__global__ void commit_updates(const AE_GRID_CONSTANT GdnPrefix prefix,
                                const GdnRecord<Shape::heads>* updates, int steps) {
     constexpr int channels = Shape::channels, cells = Shape::values * width;
     const int id = blockIdx.z, count = prefix.accepted[id];
@@ -318,7 +319,7 @@ __global__ void commit_updates(const __grid_constant__ GdnPrefix prefix,
 
 // Each thread consumes its sample before recycling the same element.
 // The original factors remain available for a matrix-only drain.
-__global__ void defer_pair(const __grid_constant__ GdnPrefix prefix, GdnUpdate* updates) {
+__global__ void defer_pair(const AE_GRID_CONSTANT GdnPrefix prefix, GdnUpdate* updates) {
     constexpr int channels = Qwen4::channels;
     const int id = blockIdx.z, layer = blockIdx.y;
     if (!prefix.accepted[id]) return;

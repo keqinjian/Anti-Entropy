@@ -124,7 +124,7 @@ __global__ void project(const void* __restrict__ weights, const Input* __restric
                 #pragma unroll
                 for (int d = 0; d < digits; ++d) {
                     const int2 a = x[t].q[g][d][lane];
-                    dot[t][r][d] += gain[r] * __dp4a(codes[r].y, a.y, __dp4a(codes[r].x, a.x, 0));
+                    dot[t][r][d] += gain[r] * signed_byte_dot(codes[r].y, a.y, signed_byte_dot(codes[r].x, a.x, 0));
                 }
             }
         }
