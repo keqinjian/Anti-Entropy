@@ -26,6 +26,8 @@ Download the [Windows build (v0.1.0-preview)](https://github.com/keqinjian/Anti-
 
 If your build includes **`Update.cmd`**, double-click it to update. You can also press **Ctrl+K** in Studio and search for **Update** (检查更新). The updater verifies the download and installs it alongside your current version. Your existing installation, weights and settings stay in place.
 
+To connect a client, open **运行 → API 接入** in Studio. Create a local key and copy the inference URL and model ID. The [DeepSeek Harness guide](docs/server.md#deepseek-harness-与控制台) walks you through reasoning levels and your first request.
+
 Start with **Qwen4 35B A3B**. On first launch, use the setup guide to download weights or select an existing directory. The default is UD-Q6_K_XL. For smaller VRAM budgets, [UD-IQ3_XXS](docs/preview.md#iq3) is a 26.84 GiB download with native MTP on a single GPU and one stream. The **?** button reopens the guide.
 
 For a manual download, put both [Unsloth UD-Q6_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c/UD-Q6_K_XL) GGUF shards in one directory. Together they occupy 48.63 GiB, including the Q8_0 embedding table. Select the directory under **Deploy** (部署) or drag it onto `Install.cmd`.

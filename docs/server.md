@@ -6,7 +6,11 @@ v0.1 主推 [Qwen4 35B A3B UD-Q6_K_XL 双分片](preview.md#practice)。[UD-IQ3_
 
 ## 启动
 
-在解压目录打开 PowerShell。客户端和服务端共用一份 `AE_API_KEY`。已有密钥时沿用，没有时可在当前会话生成。
+**Studio**　打开「运行 → API 接入」，创建本机密钥。正在运行的模型立即可用。把推理地址、模型 ID 和密钥分别复制到客户端。选用自动端口时，服务重启后地址可能变化，长期接入建议在「部署」里固定推理端口。使用 DSH 可直接跟随[三步引导](#deepseek-harness-与控制台)。
+
+默认密钥是临时的。创建后 Windows 用当前用户的 DPAPI 加密保存，其他系统使用仅当前用户可读写的文件。重置或撤销前，请先停止使用此密钥的所有服务实例，单独卸载模型会保留监听端口。新密钥需同步给客户端。
+
+**命令行或自备密钥**　在解压目录打开 PowerShell。客户端和服务端共用一份 `AE_API_KEY`。已有密钥时沿用，没有时可在当前会话生成。
 
 ```powershell
 if (-not $env:AE_API_KEY) {
@@ -18,7 +22,7 @@ if (-not $env:AE_API_KEY) {
 
 需要从另一个终端发请求时，可在启动服务前运行 `Start-Process powershell.exe`，让新终端继承密钥。回到原终端，选择以下一种方式启动。
 
-**通过 Studio 部署**　默认双击启动时 Studio 使用独立的临时凭据。要让其他客户端接入，请先退出原工作台，再运行下列命令。在「部署」页预览并启动，去「运行」页复制 API 地址。此时 `-Port` 指定工作台端口，推理端口在部署页设置。
+**通过 Studio 使用自备密钥**　退出原工作台，再运行下列命令。外部密钥由启动环境管理，Studio 不提供复制或重置。`-Port` 指定工作台端口，推理端口在部署页设置。
 
 ```powershell
 .\Install.cmd -UseApiKey -Weights 'D:\models\Qwen4'
@@ -259,12 +263,14 @@ print(call('requests')['recent'][0])
 | 至少调用一次 | `"required"` | `"required"` |
 | 只调用一次指定函数 | `{"type":"function","function":{"name":"read_sensor"}}` | `{"type":"function","name":"read_sensor"}` |
 
-默认允许并行调用。设置 `parallel_tool_calls: false` 后，`auto` 最多调用一次，`required` 恰好调用一次。指定函数时，模型只会看到该函数。强制调用会加入系统指令，计入输入词元。缺少必需的工具定义、指定未声明的名称、使用错误的对象格式或设置 `strict: true` 均返回 HTTP 400。
+默认允许并行调用。设置 `parallel_tool_calls: false` 后，`auto` 最多调用一次，`required` 恰好调用一次。指定函数时，模型只会看到该函数。强制调用会加入系统指令，计入输入词元。工具的 `strict: true` 使用下文的 Schema 子集，在调用完成前校验整组参数。定义有误返回 400，模型生成的参数不符合要求时返回 502。客户端应等到正常结束再执行。
 
 - **Chat**　将原始 assistant 消息追加到 `messages`，再为每次调用追加一条 `role: "tool"` 消息。用 `tool_call_id` 对应 `tool_calls[].id`，结果放在 `content`。
 - **Responses**　将本轮 `output` 按原顺序追加到历史 `input` 数组，保留调用前后或调用之间的助手文本。随后逐条追加 `{"type":"function_call_output","call_id":"…","output":"17.8"}`。用调用的 `call_id` 配对。
 
-同一轮的结果可以乱序，必须紧跟整组输出且每个 ID 只回填一次。下一轮需要直接作答时改用 `tool_choice: "none"`。历史由客户端保管，服务不支持 `store: true` 或 `previous_response_id`。
+同一轮的结果可以乱序，必须紧跟整组输出且每个 ID 只回填一次。下一轮需要直接作答时改用 `tool_choice: "none"`。
+
+**Responses 续聊**　默认由客户端携带历史。要让服务暂存，在该轮显式传 `store: true`，下一轮用 `previous_response_id` 指向已完成的响应，只提交新增输入或工具回填。每轮单独指定 `instructions`、工具和是否保存。用同一密钥 `GET` 或 `DELETE /v1/responses/{id}` 查询或删除。历史只保留在服务进程内，最多 128 条、合计 64 MiB，先淘汰最早的记录。单条累计输入上限 4 MiB。每条记录独立，删除父项不会删除已保存的后续对话。
 
 模型自然停止却未按要求调用时返回 HTTP 502（`missing_tool_call`）。函数名或参数无效为 `invalid_tool_call`，不允许的额外调用为 `unexpected_tool_call`。流已开始时，错误通过流内 `error` 返回。等整轮正常结束再执行工具，取消、截断和报错时放弃本轮调用。
 
@@ -288,7 +294,18 @@ if response['status'] == 'completed':
 
 需要顶层数组时用逆熵扩展 `json_array`。两种格式都能配合该模型支持的思考档，解码器只约束最终正文。可先查询 `/v1/models` 的 `response_formats` 和 `json_with_reasoning`。Flash 和 Bonsai 的结构化请求由主机筛选词表，普通文本仍用原采样路径。
 
-**工具回填后要 JSON**，可保留合法的 `tools` 列表并显式设置 `tool_choice: "none"`。仍启用工具、工具定义无效、输入含图片或指定 `json_schema` 时返回 HTTP 400。嵌套最多 256 层。字段名、重复键、类型和取值由调用方校验。流式调用应在正常结束后拼接正文再解析。思考与正文共享输出上限，达到上限或取消时可能只收到前缀。
+**按字段约束生成**　Chat 和 Responses 使用同一套 `json_schema` 约束。下面的例子将字段限定为整数。
+
+```python
+spec = dict(name='config', strict=True, schema=dict(type='object',
+    properties={'parallel': {'type': 'integer'}}, required=['parallel'], additionalProperties=False))
+chat_format = dict(type='json_schema', json_schema=spec)   # response_format
+response_text = dict(format=dict(type='json_schema', **spec))  # text
+```
+
+支持对象或数组根、嵌套属性与必填项、数组长度、标量类型、枚举、常量、本地 `#/$defs/name` 引用和 `anyOf(T, null)`。对象只生成声明过的属性。最多 16 层、512 个节点，每个对象或枚举最多 64 项。超出支持范围会返回 400。
+
+工具回填后要 JSON，可保留工具列表并设置 `tool_choice: "none"`。结构化正文要求纯文本输入且本轮关闭工具。流式调用应在正常结束后拼接正文再解析。思考与正文共享输出上限，达到上限或取消时可能只收到前缀。
 
 ## 用 OpenAI Python SDK 复验
 
@@ -299,33 +316,28 @@ python -m pip install "openai==3.22.1"
 python tests/sdk_smoke.py --base-url http://127.0.0.1:8080/v1 --model qwen4-35b-a3b
 ```
 
-[复验脚本](../tests/sdk_smoke.py)只连接本机，先核对模型 ID，再逐笔检查回答和词元用量。SDK 3.22.1 实测七笔通过，末行显示 `SDK smoke passed`。
+[复验脚本](../tests/sdk_smoke.py)只连接本机，核对模型 ID、回答和词元用量。通过后末行显示 `SDK smoke passed`。
 
 - **Chat Completions 四笔**　普通问答、流式追问、流式工具调用、回填结果后作答。
-- **Responses 三笔**　流式工具调用、回填后流式作答、追问并返回 JSON 对象。
+- **Responses**　流式调用与回填、JSON 对象、严格工具、存储与续聊、嵌套类型解析和删除。
 
 工具由客户端模拟。脚本核对 `read_sensor` 的参数是 `bay3`，再带上原始调用和对应的 `tool_call_id`（Chat）或 `call_id`（Responses）回填 `17.8`，无需真实传感器。
 
 ## DeepSeek Harness 与控制台
 
-选 OpenAI Chat Completions，地址填 `http://127.0.0.1:8080/v1`，模型填服务返回的 ID。DSH 的模型发现会读取 `context_length` 和 `max_tokens`，后者是 `ae serve --max-tokens` 指定的默认输出预算，单次请求可覆盖。DSH 的 pi-ai 适配还会从估算余量中预留 4096 token，建议起步使用 8192 或更大的上下文。
+1. 在 DSH 的「设置 → 模型 → 添加模型提供商 → 自定义模型 API」选择 OpenAI Chat Completions。Provider ID 可填 `anti-entropy`，地址使用 Studio 显示的推理地址（含 `/v1`）。填入密钥，获取模型并更新列表。
+2. 展开对应模型的「模型选项 → 推理等级」。Qwen4 使用 `off`、`low`、`high`、`xhigh`。每行两栏填相同的值，关闭档也要填 `off`。其他模型按 Studio 显示的档位设置。
+3. 打开 Studio 接入向导的「验证请求」，从 DSH 发一条短消息。回执显示本机服务最近完成的新请求及其实际思考档位。建议使用至少 8192 token 上下文，DSH 会预留 4096 token。
 
-此版 DSH 不从模型列表导入四档思考。按以下片段填写 Qwen4 的模型条目，让关闭挡也显式发送 `off`。
-
-```json
-{
-  "id": "qwen4-35b-a3b",
-  "reasoningEfforts": {"off": "off", "low": "low", "high": "high", "xhigh": "xhigh"},
-  "compat": {"thinkingFormat": "openai", "supportsReasoningEffort": true}
-}
-```
+可用 [DSH 验收脚本](../tests/dsh_smoke.py) 在临时工作区复测文件读取、工具结果回填和跨进程续聊。安装 DSH CLI 并配置 `AE_API_KEY` 后执行 `python tests/dsh_smoke.py --port 8080 --context 32768 --effort low`，按部署配置替换端口和上下文。
 
 控制台同时传顶层 `reasoning_effort` 和 `chat_template_kwargs` 时，两处要一致。工具结果如附带 `name`，须与对应 `tool_call_id` 的函数名一致。查看 `/v1/requests` 的 `recent` 可核对实际解析的 `reasoning_effort` 和 `max_tokens`。两者与实际已生成的 `reasoning_tokens`、`output_tokens` 分开记录。输入与输出预算合计超窗时返回 `context_length_exceeded`，已开始的流会发送错误事件。
 
 ## 参数与限制
 
 - 思考支持 off、low、high、xhigh。Chat 使用 reasoning_effort，Responses 使用 reasoning.effort。兼容别名 none、medium、max 分别映射到 off、high、xhigh。Chat 的 `reasoning_content` 与正文分离。默认剥离旧轮思考，若要保留可传 `chat_template_kwargs.preserve_thinking`。采样支持 temperature、top_p、top_k、seed。
-- [函数工具](#tools)支持自动、禁用、强制和指定函数。不支持托管工具。Chat 每次只生成一个候选（`n=1`）。
+- 两种接口都支持 `presence_penalty`、`frequency_penalty`（−2 到 2）、`repetition_penalty`（正数）与 `min_p`（0 到 1）。惩罚只统计本次已确认的生成 token。`penalty_last_n` 默认 −1 统计全部，正整数限定最近窗口，0 关闭历史惩罚。
+- Chat 文本请求可设 `n=1..8`。多候选逐个排队，依次递增种子，流式按 `index` 区分。HTTP 用量只计一次输入，各候选分别进入本地执行记录。图片与项目草稿要求 `n=1`。
 - Windows 可加 `--vision-reader D:\bin\strata-vision.exe --mmproj D:\Qwen4\mmproj-F16.gguf --image-tokens 512`。需要可信的独立 SVE1 视觉塔，支持省略 --model、设置 --min-tokens 和 --max-tokens。CPU 双线程，额外预留 2 GiB 主存，一笔请求的各图依次经过同一视觉塔，投影期间允许其它文本调用。此模式关闭图片请求的前缀复用和草稿验证。
 - 每个请求允许至多四张用户消息内联图，计入历史图片。`--image-tokens` 是整笔额度，按图均分，每张至少 4 个位置。Chat 内容片段用 `{"type":"image_url","image_url":{"url":"data:image/png;base64,..."}}`，Responses 用 `{"type":"input_image","image_url":"data:image/jpeg;base64,..."}`。仅 PNG/JPEG，解码前的图像文件 ≤2 MiB，宽高分别 ≤8192，像素总数 ≤1600 万。整笔请求 ≤4 MiB。仅支持 detail=auto。禁用网络图片及本地路径。
 

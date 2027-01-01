@@ -328,10 +328,11 @@ struct Runtime::Impl {
                         (r.sampling.temperature && r.sampling.top_k!=1)))
             throw std::invalid_argument("Project draft unavailable for this request.");
         std::array<cuda::Draw,max_verify_rows> tickets;
-        const bool device=!config.cpu_sampling && !r.cpu_sampling && !cb.on_sample;
+        const bool gpu_scores=!config.cpu_sampling && !r.cpu_sampling && !cb.on_sample;
+        const bool device=gpu_scores && !r.sampling.host_selection();
         const bool guarded=constrained && device && (r.sampling.temperature==0 || r.sampling.top_k==1);
         std::vector<detail::RankedRow> candidates;
-        if (constrained && device && !guarded && r.sampling.top_k && r.sampling.top_k<=rank_limit)
+        if (gpu_scores && !guarded && (constrained || !device) && r.sampling.can_rank())
             candidates.resize(verify_rows(config));
         auto draws=[&](unsigned count,bool direct=false) -> std::span<const cuda::Draw> {
             if (!count || !device || (constrained && !direct)) return {};

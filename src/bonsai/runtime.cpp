@@ -138,7 +138,8 @@ struct Runtime::Impl {
         Lanes::Lease lease(lanes, history, r.principal);
         auto& saved = lease.history();
         const bool cache = settings.prefix_cache;
-        const bool device_draw = !cb.on_sample && !force_cpu && !r.cpu_sampling && !grammar.active();
+        const bool device_draw = !cb.on_sample && !force_cpu && !r.cpu_sampling && !grammar.active()
+                                 && !r.sampling.host_selection();
         struct Commit {
             qwen::detail::History& saved;
             bool keep = false;

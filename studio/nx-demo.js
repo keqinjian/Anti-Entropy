@@ -90,7 +90,7 @@ window.nxDemo = (() => {
         host:{physical_cores:16, ram_bytes:64 * GiB, available_bytes:41.3 * GiB, cuda:'CUDA 12.8 · 驱动 572.16'},
         devices, config:structuredClone(config), plan, trial_plan:null, command:command(config), codec_baseline:null,
         service:{status:'ok', port, model:'Qwen4 35B A3B', active:0, queued:0, config:structuredClone(config), plan, incarnation:++incarnation,
-            capabilities:{reasoning_efforts:['low','high','xhigh'], response_formats:['json_object','json_array'], json_with_reasoning:false, max_tokens:8192},
+            capabilities:{reasoning_efforts:['off','low','high','xhigh'], response_formats:['json_object','json_array'], json_with_reasoning:false, max_tokens:8192},
             restart_required:false, load_trace:{prepare_ms:820, ready_ms:5400, serving_ms:5610, elapsed_ms:5610, segments:[]}},
         requests:[], recent, presets:[
             preset('4090 长文 32K', {...config, gpus:[{gpu:0, vram_mib:21504}], goal:'prefill', parallel:1}),
@@ -150,7 +150,7 @@ window.nxDemo = (() => {
 
     const replies = [
         `## 逆熵的分层调度\n\n引擎会先读取每张卡的**实际可用显存**，再按层把权重切开：\n\n- 主卡负责嵌入、前段层和采样\n- 辅卡承担后段层，并在长文预填时分担窗口\n- 中间激活通过 \`handoff\` 缓冲交接\n\n\`\`\`text\nGPU0  L0 ─────── L28   21.0 GiB\nGPU1  L29 ────── L47   13.8 GiB\n\`\`\`\n\n预算方案锁定后，所有优化都在你设定的上限之内进行。`,
-        `可以。下面是一个最小的 OpenAI 兼容调用示例：\n\n\`\`\`python\nimport os\nfrom openai import OpenAI\n\nclient = OpenAI(base_url="http://127.0.0.1:${port}/v1", api_key=os.environ["AE_API_KEY"])\nreply = client.chat.completions.create(\n    model=client.models.list().data[0].id,\n    messages=[{"role": "user", "content": "你好"}],\n)\nprint(reply.choices[0].message.content)\n\`\`\`\n\n1. \`base_url\` 指向本机服务地址\n2. 设置 \`AE_API_KEY\` 后用 \`Install.cmd -UseApiKey\` 启动 Studio，客户端使用同一密钥\n3. 流式输出把 \`stream\` 设为 \`True\` 即可`,
+        `可以。下面是一个最小的 OpenAI 兼容调用示例：\n\n\`\`\`python\nimport os\nfrom openai import OpenAI\n\nclient = OpenAI(base_url="http://127.0.0.1:${port}/v1", api_key=os.environ["AE_API_KEY"])\nreply = client.chat.completions.create(\n    model=client.models.list().data[0].id,\n    messages=[{"role": "user", "content": "你好"}],\n)\nprint(reply.choices[0].message.content)\n\`\`\`\n\n1. \`base_url\` 指向本机服务地址\n2. 在「运行 → API 接入」创建并复制密钥，客户端通过环境变量 \`AE_API_KEY\` 读取\n3. 流式输出把 \`stream\` 设为 \`True\` 即可`,
         `这段代码的问题在于**锁的粒度**：\n\n> 每次写入都持有全局锁，导致并发请求在同一个临界区排队。\n\n建议改为按请求分片的锁，或者用无锁环形缓冲区承接日志。改动后，四路并发的尾延迟预计会明显下降，但仍需要实测确认。`,
     ];
     function chat(args) {

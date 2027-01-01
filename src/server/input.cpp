@@ -1,4 +1,6 @@
 #include "protocol.hpp"
+#include "execution/json_schema_compile.hpp"
+#include "response_store.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -78,12 +80,13 @@ void configure_thinking(Request& input, const Json& j) {
             if (choice && *choice != other) invalid("Conflicting reasoning_effort settings.");
             choice = other;
         }
-        if (opts.contains("enable_thinking")) {
+        if (provided(opts, "enable_thinking")) {
             const bool other = opts.at("enable_thinking").get<bool>();
             if (enabled && *enabled != other) invalid("Conflicting enable_thinking settings.");
             enabled = other;
         }
-        input.preserve_thinking = opts.value("preserve_thinking", input.preserve_thinking);
+        if (provided(opts, "preserve_thinking"))
+            input.preserve_thinking = opts.at("preserve_thinking").get<bool>();
     }
     if (enabled && choice && *enabled == (*choice == qwen::Effort::off))
         invalid("enable_thinking conflicts with reasoning_effort.");
@@ -91,7 +94,7 @@ void configure_thinking(Request& input, const Json& j) {
     else if (enabled) input.effort = *enabled ? qwen::Effort::high : qwen::Effort::off;
 }
 
-OutputFormat output_format(const Call& call, const Json& body) {
+OutputFormat output_format(Call& call, const Json& body) {
     const bool chat = call.api == Api::chat;
     const auto field = body.find(chat ? "response_format" : "text");
     if (field == body.end() || field->is_null()) return OutputFormat::text;
@@ -100,13 +103,27 @@ OutputFormat output_format(const Call& call, const Json& body) {
         if (!provided(*field, "format")) return OutputFormat::text;
     }
     const auto& format = chat ? *field : field->at("format");
-    fields(format, {"type"});
     const auto& type = format.at("type");
+    if (type == "json_schema") {
+        if (chat) fields(format, {"type", "json_schema"});
+        else fields(format, {"type", "name", "description", "schema", "strict"});
+        const auto& spec = chat ? format.at("json_schema") : format;
+        if (chat) fields(spec, {"name", "description", "schema", "strict"});
+        const auto& name = spec.at("name").get_ref<const std::string&>();
+        if (name.empty() || name.size() > 64 ||
+            name.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-") != name.npos)
+            invalid("Invalid json_schema name.");
+        if (provided(spec, "strict") && !spec.at("strict").is_boolean()) invalid("Expected boolean strict.");
+        if (provided(spec, "description") && !spec.at("description").is_string())
+            invalid("Expected a schema description string.");
+        call.input.json_schema = std::make_shared<JsonSchema>(compile_json_schema(spec.at("schema")));
+    } else fields(format, {"type"});
     if (type == "text") return OutputFormat::text;
-    if (type != "json_object" && type != "json_array")
-        invalid("Supported output formats: text, json_object and json_array.");
+    if (!call.input.json_schema && type != "json_object" && type != "json_array")
+        invalid("Supported output formats: text, json_object, json_array and json_schema.");
     if (!call.input.tools.empty()) invalid("JSON output does not support tools.");
     if (!call.images.empty()) invalid("JSON output requires text input without images.");
+    if (call.input.json_schema) return call.input.json_schema->format();
     return type == "json_array" ? OutputFormat::json_array : OutputFormat::json_object;
 }
 
@@ -255,8 +272,9 @@ void responses_history(Call& call, const Json& items) {
 }
 
 Call parse(Api api, std::string_view body, const Options& options,
-           std::shared_ptr<draft::ProjectDraft> project) try {
-    const auto j = read_json(body);
+           std::shared_ptr<draft::ProjectDraft> project,
+           const ResponseStore* records, std::string_view principal) try {
+    auto j = read_json(body);
     const bool chat = api == Api::chat;
     if (chat)
         fields(j, {"model", "messages", "stream", "stream_options", "temperature", "top_p", "top_k",
@@ -264,22 +282,32 @@ Call parse(Api api, std::string_view body, const Options& options,
                    "tools", "tool_choice", "parallel_tool_calls", "chat_template_kwargs", "enable_thinking",
                    "presence_penalty", "frequency_penalty", "repetition_penalty", "penalty_last_n", "min_p"});
     else
-        fields(j, {"model", "instructions", "input", "stream", "temperature", "top_p", "top_k", "seed",
+        fields(j, {"model", "instructions", "input", "previous_response_id", "stream", "temperature", "top_p", "top_k", "seed",
+                   "presence_penalty", "frequency_penalty", "repetition_penalty", "penalty_last_n", "min_p",
                    "max_output_tokens", "reasoning", "text", "store", "tools", "tool_choice", "parallel_tool_calls"});
     if (j.at("model") != options.model) throw Error{404, "model_not_found", "Unknown model."};
-    if (j.value("store", false)) invalid("Stored responses are unavailable. Send the history with each call.");
-    if (j.contains("n") && integer(j.at("n"), "n") != 1) invalid("Only n=1 is supported.");
-    for (auto key : {"presence_penalty", "frequency_penalty", "repetition_penalty", "min_p"})
-        if (j.contains(key) && j.at(key) != (std::string_view(key) == "repetition_penalty" ? 1 : 0))
-            invalid(std::string("Only the neutral setting is supported for ") + key);
-    if (j.contains("penalty_last_n")) integer(j.at("penalty_last_n"), "penalty_last_n", 1);
-
+    // SDKs may serialize unset options as null. Keep required fields and message payloads intact.
+    for (auto it = j.begin(); it != j.end();) {
+        if (it->is_null() && it.key() != "messages" && it.key() != "input") it = j.erase(it);
+        else ++it;
+    }
+    const bool store = j.value("store", false);
+    if (chat && store) invalid("Use /v1/responses for stored conversations.");
     Call call{api, {}};
+    if (provided(j, "n")) {
+        auto n = integer(j.at("n"), "n", 1);
+        if (n > 8) invalid("Expected n in 1..8.");
+        if (n > 1) {
+            call.choices = std::make_shared<Choices>();
+            call.choices->count = n;
+        }
+    }
     call.stream = j.value("stream", false);
     if (j.contains("stream_options")) {
         if (!call.stream) invalid("stream_options requires stream=true.");
         fields(j.at("stream_options"), {"include_usage"});
-        call.include_usage = j.at("stream_options").value("include_usage", false);
+        const auto& opts = j.at("stream_options");
+        call.include_usage = provided(opts, "include_usage") && opts.at("include_usage").get<bool>();
     }
     auto& input = call.input;
     input.max_tokens = options.max_tokens;
@@ -297,20 +325,46 @@ Call parse(Api api, std::string_view body, const Options& options,
     auto& s = input.sampling;
     if (j.contains("seed")) s.seed = integer(j.at("seed"), "seed");
     if (j.contains("top_k")) s.top_k = integer(j.at("top_k"), "top_k");
-    for (auto key : {"temperature", "top_p"})
+    if (j.contains("penalty_last_n")) {
+        const auto& n = j.at("penalty_last_n");
+        if (!n.is_number_integer() || n < -1 || n > std::numeric_limits<int>::max())
+            invalid("penalty_last_n must be -1 or a nonnegative integer.");
+        s.penalty_last_n = n.get<int>();
+    }
+    for (auto key : {"temperature", "top_p", "presence_penalty", "frequency_penalty", "repetition_penalty", "min_p"})
         if (j.contains(key) && !j.at(key).is_number()) invalid(std::string("Expected a number: ") + key);
     s.temperature = j.value("temperature", s.temperature);
     s.top_p = j.value("top_p", s.top_p);
-    if (!(s.temperature >= 0 && s.temperature <= 2 && s.top_p > 0 && s.top_p <= 1))
-        invalid("Expected temperature in [0,2] and top_p in (0,1].");
+    s.presence_penalty = j.value("presence_penalty", s.presence_penalty);
+    s.frequency_penalty = j.value("frequency_penalty", s.frequency_penalty);
+    s.repetition_penalty = j.value("repetition_penalty", s.repetition_penalty);
+    s.min_p = j.value("min_p", s.min_p);
+    if (s.temperature > 2) invalid("Expected temperature in [0,2].");
+    try { s.validate(); } catch (const std::invalid_argument& e) { invalid(e.what()); }
     configure_thinking(input, j);
     if (!options.features.graded_reasoning && input.effort != qwen::Effort::off &&
         input.effort != qwen::Effort::high) invalid("This model supports reasoning off or high.");
     configure_tools(call, j);
     if (!options.features.tools && !input.tools.empty()) invalid("This model does not support tools.");
-    if (j.contains("instructions"))
+    if (provided(j, "instructions"))
         input.messages.push_back({"system", j.at("instructions").get<std::string>(), {}});
     auto& items = j.at(chat ? "messages" : "input");
+    if (!chat && (store || provided(j, "previous_response_id"))) {
+        if (items.is_string()) items = Json::array({{{"role", "user"}, {"content", items}}});
+        if (!items.is_array() || items.empty()) invalid("Expected a nonempty input.");
+        if (provided(j, "previous_response_id")) {
+            call.previous_id = j.at("previous_response_id").get<std::string>();
+            if (call.previous_id.empty() || !records) invalid("Invalid previous_response_id.");
+            auto history = records->history(principal, call.previous_id);
+            for (auto& item : items) history.push_back(std::move(item));
+            items = std::move(history);
+        }
+        if (store) {
+            call.stored_input = encode(items);
+            if (call.stored_input.size() > (4u << 20))
+                throw Error{413, "history_too_large", "Stored input exceeds 4 MiB. Start a shorter history."};
+        }
+    }
     if (!chat && items.is_string()) input.messages.push_back({"user", items.get<std::string>(), {}});
     else {
         if (!items.is_array() || items.empty()) invalid("Expected a nonempty message array.");
@@ -318,6 +372,8 @@ Call parse(Api api, std::string_view body, const Options& options,
         else responses_history(call, items);
     }
     s.format = output_format(call, j);
+    if (call.choices && (!call.images.empty() || project))
+        invalid("Images and project drafts require n=1.");
     if (call.images.size() * 4 > options.image_tokens) invalid("Insufficient image token budget.");
     if (!call.images.empty() && options.vision_reader.empty())
         throw Error{400, "vision_unavailable", "This instance has no configured vision reader and projector."};

@@ -224,6 +224,14 @@ const nx = (() => {
         if (mode !== 'inspect') await sync();
         return data;
     }
+    async function apiKey(action) {
+        const data = await request('api-key', {
+            method:'POST', headers:{'Content-Type':'application/json', 'X-Studio-CSRF':state.csrf},
+            body:JSON.stringify({action}), signal:AbortSignal.timeout(10000)
+        });
+        if (action !== 'copy') await sync();
+        return data;
+    }
 
     // ---------- chrome ----------
     function notice(message) {
@@ -294,7 +302,10 @@ const nx = (() => {
         }
         if (!state || view !== 'deploy') nxGuide.render(state);
         if (state) nxDownload.render(state);
-        if ($('nx-modal').open) renderUpdate();
+        if ($('nx-modal').open) {
+            renderUpdate();
+            nxApi.refresh(state);
+        }
     }
     function route() {
         const page = location.hash.slice(1);
@@ -626,7 +637,7 @@ const nx = (() => {
         start:() => { boot(); route(); sync(); },
         get state() { return state; },
         get view() { return view; },
-        file, act, busy, sync, paint, notice, modal, confirm, copy, log, download, palette,
+        file, act, busy, sync, paint, notice, modal, confirm, copy, log, download, apiKey, palette,
         palettes, setPalette,
     };
 })();

@@ -59,6 +59,7 @@ struct Request {
     qwen::Effort effort = qwen::Effort::off;
     Sampling sampling;
     unsigned max_tokens = 0;
+    std::shared_ptr<const ae::JsonSchema> json_schema;
 
     ae::Request native() const {
         ae::Request r;
@@ -69,6 +70,7 @@ struct Request {
         r.effort=effort;
         r.sampling=sampling;
         r.max_tokens=max_tokens;
+        r.json_schema=json_schema;
         return r;
     }
 };

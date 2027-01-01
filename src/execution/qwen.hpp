@@ -19,6 +19,7 @@
 #include <string_view>
 
 namespace ae::draft { struct ProjectDraft; }
+namespace ae { struct JsonSchema; }
 
 namespace ae::qwen {
 // At 32 rows dense prefill uses another reduction order. A speculative
@@ -100,6 +101,7 @@ struct Request {
     bool flash_ahead=false; // Preview the next verified batch on the idle front stage.
     bool auto_codec=false; // Boost may select a layout when no codec was specified.
     std::vector<unsigned> stage_cuts; // Exclusive Qwen4 layer ends in GPU grant order, excluding the last stage.
+    std::shared_ptr<const JsonSchema> json_schema;
 };
 
 struct Completion {

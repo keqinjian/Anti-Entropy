@@ -1,4 +1,6 @@
 #include "protocol.hpp"
+#include "response_store.hpp"
+#include "execution/json_schema.hpp"
 
 #include <chrono>
 
@@ -39,10 +41,12 @@ std::string encode(const Json& data) {
 }
 
 Output::Output(const Call& request, const std::string& model_id, Write writer)
-    : call(request), id(call.input.id), model(model_id), chat(call.api == Api::chat),
+    : call(request), id(call.choices ? call.choices->id : call.input.id), model(model_id), chat(call.api == Api::chat),
       include_usage(call.include_usage),
-      created(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now())),
-      send(std::move(writer)), thinking(call.input.effort != qwen::Effort::off) {}
+      created(call.index ? call.choices->created : std::chrono::system_clock::to_time_t(std::chrono::system_clock::now())),
+      send(std::move(writer)), thinking(call.input.effort != qwen::Effort::off) {
+    if (call.choices && !call.index) call.choices->created = created;
+}
 
 void Output::event(std::string_view name, Json data) {
     if (!send || !open) return;
@@ -64,11 +68,13 @@ Json Output::chunk(Json choices) const {
 }
 
 void Output::delta(Json fields) {
-    event({}, chunk({{{"index", 0}, {"delta", std::move(fields)}, {"finish_reason", nullptr}}}));
+    event({}, chunk({{{"index", call.index}, {"delta", std::move(fields)}, {"finish_reason", nullptr}}}));
 }
 
 Json Output::response(std::string_view state) const {
     return {{"id", id}, {"object", "response"}, {"created_at", created}, {"model", model}, {"status", state},
+            {"parallel_tool_calls", call.parallel}, {"tool_choice", call.tool_choice}, {"tools", call.response_tools},
+            {"store", !call.stored_input.empty()}, {"previous_response_id", call.previous_id.empty() ? Json(nullptr) : Json(call.previous_id)},
             {"output", Json::array()}, {"usage", nullptr}, {"error", nullptr}, {"incomplete_details", nullptr}};
 }
 
@@ -105,14 +111,16 @@ void Output::append(std::string_view bytes) {
         items.push_back(std::move(item));
     }
     value += bytes;
-    if (send)
-        event(thinking ? "response.reasoning_text.delta" : "response.output_text.delta",
-              {{"item_id", items.back().at("id")}, {"output_index", items.size() - 1},
-               {"content_index", 0}, {"delta", bytes}});
+    if (send) {
+        Json data{{"item_id", items.back().at("id")}, {"output_index", items.size() - 1},
+                  {"content_index", 0}, {"delta", bytes}};
+        if (!thinking) data["logprobs"] = Json::array();
+        event(thinking ? "response.reasoning_text.delta" : "response.output_text.delta", std::move(data));
+    }
 }
 
 void Output::finish_part(bool truncated) {
-    append(pending);
+    if (!after_tool) append(pending);
     pending.clear();
     if (chat) return;
     auto& value = thinking ? thoughts : text;
@@ -138,9 +146,16 @@ void Output::emit_tool(std::string_view bytes) {
     const auto old = fn.arguments.size();
     const bool done = bytes == "</tool_call>";
     fn.push(bytes, call.schemas);
+    if (done) {
+        if (auto it = call.strict_tools.find(fn.name); it != call.strict_tools.end()) {
+            JsonSchemaConstraint check(*it->second);
+            if (!check.push(fn.arguments) || !check.complete())
+                throw Error{502, "invalid_tool_call", "Generated arguments do not match the function schema."};
+        }
+    }
     if (fn.name.empty() || (!fresh && !done && old == fn.arguments.size())) return;
     const auto index = chat ? calls.size() : fresh ? items.size() : items.size() - 1;
-    const auto suffix = id + "_" + std::to_string(index);
+    const auto suffix = call.input.id + "_" + std::to_string(index);
     const auto call_id = "call_" + suffix;
     const auto item_id = "fc_" + suffix;
     if (fresh && chat && send) {
@@ -165,6 +180,7 @@ void Output::emit_tool(std::string_view bytes) {
                                {"function", {{"name", fn.name}, {"arguments", fn.arguments}}}});
     else finish_function(false);
     ++functions;
+    after_tool = true;
     tool.reset();
 }
 
@@ -199,8 +215,15 @@ void Output::token(std::string_view bytes) {
         finish_part(false);
         tool.emplace();
         return;
-    } else if (functions && bytes.find_first_not_of("\r\n\t ") == bytes.npos) return;
+    }
     pending += bytes;
+    if (after_tool) {
+        // Hold separators until we know whether another call or indented text follows.
+        if (bytes.find_first_not_of("\r\n\t ") == bytes.npos) return;
+        if (pending.starts_with("\r\n")) pending.erase(0, 2);
+        else if (pending.starts_with('\n')) pending.erase(0, 1);
+        after_tool = false;
+    }
     const auto n = complete_prefix(pending);
     append(std::string_view(pending).substr(0, n));
     pending.erase(0, n);
@@ -214,12 +237,19 @@ void Output::validate(qwen::Completion& result) const {
     if (functions) result.reason = "tool_calls";
 }
 
-Json Output::finish(const qwen::Completion& result, std::size_t output_tokens) {
+Json Output::finish(const qwen::Completion& result, std::size_t output_tokens, ResponseStore* records) {
     if (result.reason == "cancelled" && chat) throw Error{409, "cancelled", "Request cancelled."};
     finish_part(result.reason == "length" || result.reason == "cancelled");
-    auto cost = usage(result, output_tokens, reasoning, chat);
+    auto total_reasoning = reasoning;
+    if (auto& batch = call.choices) {
+        if (!call.index) batch->cached = result.cached_tokens;
+        output_tokens = batch->tokens += output_tokens;
+        total_reasoning = batch->thinking += reasoning;
+    }
+    auto cost = usage(result, output_tokens, total_reasoning, chat);
+    if (call.choices) cost["prompt_tokens_details"]["cached_tokens"] = call.choices->cached;
     if (chat) {
-        Json choice{{"index", 0}, {"finish_reason", result.reason}};
+        Json choice{{"index", call.index}, {"finish_reason", result.reason}};
         if (!send) {
             Json message{{"role", "assistant"}, {"content", text}};
             if (!thoughts.empty()) message["reasoning_content"] = thoughts;
@@ -228,11 +258,14 @@ Json Output::finish(const qwen::Completion& result, std::size_t output_tokens) {
                 if (text.empty()) message["content"] = nullptr;
             }
             choice["message"] = std::move(message);
+            if (call.choices) call.choices->results.push_back(std::move(choice));
+            if (call.more()) return {};
             return {{"id", id}, {"object", "chat.completion"}, {"created", created}, {"model", model},
-                    {"choices", Json::array({choice})}, {"usage", cost}};
+                    {"choices", call.choices ? std::move(call.choices->results) : Json::array({choice})}, {"usage", cost}};
         }
         choice["delta"] = Json::object();
         event({}, chunk(Json::array({choice})));
+        if (call.more()) return {};
         if (include_usage) {
             auto last = chunk(Json::array());
             last["usage"] = cost;
@@ -248,6 +281,8 @@ Json Output::finish(const qwen::Completion& result, std::size_t output_tokens) {
     out["output"] = std::move(items);
     out["usage"] = cost;
     if (state == "incomplete") out["incomplete_details"] = {{"reason", "max_output_tokens"}};
+    // A client may start the next turn as soon as the terminal SSE event arrives.
+    if (records && !call.stored_input.empty() && state != "cancelled") records->save(call, out);
     if (send) event("response." + state, {{"response", out}});
     return out;
 }

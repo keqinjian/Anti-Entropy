@@ -419,7 +419,7 @@ qwen::Completion Runtime::run(const qwen::Request& request,const qwen::Callbacks
     stats.prefill_relay.window=step;
     std::span<detail::PrefixMark> marks;
     const bool device=!layout.stages.empty() && !cb.on_sample && !state.cpu_sampling && !request.cpu_sampling &&
-                      !grammar.active();
+                      !grammar.active() && !request.sampling.host_selection();
     const bool greedy=device && greedy_request && layout.graph;
 #ifdef AE_CUDA
     if (cache) marks=state.prepare_marks(stats.cached_tokens,stats.prompt_tokens,step);

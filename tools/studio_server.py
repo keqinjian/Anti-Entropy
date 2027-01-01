@@ -19,7 +19,7 @@ import webbrowser
 if __package__:
     from . import studio_runtime as native, studio_bunny as tuning, studio_presets as library
     from . import doctor, studio_weights, studio_recommend, studio_calibration, studio_partition, studio_layout_trial
-    from . import studio_benchmark, studio_observatory, studio_optimization, studio_update
+    from . import studio_benchmark, studio_observatory, studio_optimization, studio_update, studio_keys
 else:
     import studio_runtime as native
     import studio_bunny as tuning
@@ -33,6 +33,7 @@ else:
     import studio_observatory
     import studio_optimization
     import studio_update
+    import studio_keys
     import doctor
 
 
@@ -89,7 +90,8 @@ def problem(exc):
 
 class Studio:
     def __init__(self, ae, state, weights="", api_key=None, cases=()):
-        self.ae, self.root, self.key, self.cases = ae, state, api_key, cases
+        self.ae, self.root, self.cases = ae, state, cases
+        self.inference_key = studio_keys.InferenceKey(state, api_key)
         self.lock = threading.Lock()
         self.closing = False
         self.csrf = secrets.token_hex(24)
@@ -136,8 +138,7 @@ class Studio:
                     prefill_helper=False, prefill_cuts=False, flash_rt_context_max=0, flash_rt_max_proposals=1,
                     flash_rt_fixed_pair=False,
                     goals=native.GOALS, profiles=tuning.PROFILES, trial_goals=tuning.GOALS,
-                    single_profiles=tuning.SINGLE, dual_profiles=tuning.DUAL, codec_policies=["baseline"],
-                    api_key="external" if self.key else "temporary")
+                    single_profiles=tuning.SINGLE, dual_profiles=tuning.DUAL, codec_policies=["baseline"])
         with self.lock:
             if self.config and (self.config.get("kv_format") == "adaptive" or
                                 native.matmul(self.config) in native.BOOST_MODES or
@@ -248,7 +249,8 @@ class Studio:
         with self.lock:
             svc, adviser = self.service, self.adviser
             task = {**self.task, "events": list(self.task["events"])} if self.task else None
-            caps = dict(self.caps, observatory=True, benchmark=studio_benchmark.eligible(self.config, self.plan),
+            caps = dict(self.caps, api_key=self.inference_key.mode, observatory=True,
+                        benchmark=studio_benchmark.eligible(self.config, self.plan),
                         update=WINDOWS_UPDATE, update_running=self.update_running(), current_version=studio_update.ENGINE)
             state = dict(version=1, csrf=self.csrf, capabilities=caps, host=self.host, hardware=self.hardware,
                          community=self.observatory.status, optimization=self.optimizer.state(self),
@@ -278,6 +280,13 @@ class Studio:
         state["observations"] = self.observatory.reports
         state["prefill_advice"] = adviser.read(state) if adviser else None
         return state
+
+    def manage_key(self, data):
+        # A copied value must never pass through tasks, diagnostics or the state poll.
+        with self.lock:
+            if self.closing or (data.get("action") != "copy" and self.task and self.task["status"] == "running"):
+                raise Error("busy", "请等待当前操作结束后再管理密钥。")
+            return self.inference_key.control(data.get("action"), self.service)
 
     def submit(self, data):
         action = data.get("action")
@@ -1022,7 +1031,7 @@ class Studio:
             with self.lock:
                 if self.closing:
                     raise Error("closing", "Studio 正在退出。")
-                self.service = svc = native.Service(cfg, cmd, self.key, **({"ops": table} if table else {}))
+                self.service = svc = native.Service(cfg, cmd, self.inference_key.load(), **({"ops": table} if table else {}))
                 svc.studio_scope = (workspace.scope, current["revision"])
                 svc.approved_plan = self.plan
                 self.adviser = None
@@ -1140,7 +1149,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.local() or not self.signed_in():
             return
-        if self.path not in (API + "/action", API + "/download"):
+        if self.path not in (API + "/action", API + "/download", API + "/api-key"):
             return self.reject("not_found", "未知管理接口。", HTTPStatus.NOT_FOUND)
         if not secrets.compare_digest(self.headers.get("X-Studio-CSRF", ""), self.server.app.csrf):
             return self.reject("csrf", "会话已变化，请刷新页面。")
@@ -1161,6 +1170,8 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, RecursionError):
             return self.reject("invalid_json", "请提交不超过 2 MiB 的 JSON 对象。", HTTPStatus.BAD_REQUEST)
         try:
+            if self.path == API + "/api-key":
+                return self.send(200, self.server.app.manage_key(data))
             if self.path == API + "/download":
                 app = self.server.app
                 info = app.download.control(data)

@@ -161,7 +161,7 @@ const nxGuide = (() => {
             <h2 id="ng-title" tabindex="-1">${row ? '你的模型已答复' : online ? '发送第一条消息' : L.service[s.service.status]}</h2>
             ${row ? html`<div class="ng-spec">${metric('首字时间',fmt.num(receipt.first_answer_ms) + ' ms')}
                     ${metric('输出',fmt.num(row.output_tokens) + ' token')}${metric('生成速度',fmt.dec(row.decode_tps,1) + ' tok/s')}
-                    ${button('recent','查看请求剖面')}</div>` :
+                    ${button('recent','查看请求剖面')}${button('api','接入 DSH')}</div>` :
                 online ? html`<p>选一条示例填到下方，修改后按 Ctrl + Enter 发送。</p>
                 <div class="row">${['打个招呼','解释概念','写段代码'].map((label,i) => button('sample'+i,label,false,nx.busy()))}
                     ${button('prompt','自己提问',true,nx.busy())}</div>` :
@@ -240,6 +240,7 @@ const nxGuide = (() => {
         if (action === 'quick') return nxTuning.quickRun(nx.state, true);
         if (action === 'start') return nxDeploy.start();
         if (action === 'recent') return nxXray.detail(receipt.row);
+        if (action === 'api') return nxApi.open();
         const area = $('rt-prompt');
         if (action.startsWith('sample')) {
             if (area.value && !samples.includes(area.value)) nx.notice('已保留你输入的内容。清空输入框后即可填入示例。');

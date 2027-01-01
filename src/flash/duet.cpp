@@ -111,7 +111,8 @@ std::array<qwen::Completion,2> Runtime::pair(std::array<const qwen::Request*,2> 
         tx.stats->prompt_tokens=unsigned(l.ids.size());
         tx.stats->prefill_relay.window=cold_window(layout,tx.stats->prompt_tokens,r.max_tokens);
         const auto k=r.sampling.top_k;
-        const bool device=!cb.on_sample && !state.cpu_sampling && !r.cpu_sampling && !l.filter.active();
+        const bool device=!cb.on_sample && !state.cpu_sampling && !r.cpu_sampling && !l.filter.active() &&
+                          !r.sampling.host_selection();
         const bool greedy=device && (!r.sampling.temperature || k==1);
         if (device && !greedy && k && k<=rank_limit) tx.targets.keep=k+1;
         if (!greedy && !tx.targets.keep) {
