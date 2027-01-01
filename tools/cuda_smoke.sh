@@ -41,7 +41,7 @@ def compiler(lang):
 
 # Fingerprint the same source subset in a full checkout and a source-only transfer.
 source = hashlib.sha256()
-paths = ['CMakeLists.txt', 'cmake/AntiEntropyConfig.cmake.in', 'apps/ae.cpp', 'src/**/*', 'include/**/*',
+paths = ['CMakeLists.txt', 'cmake/**/*', 'apps/ae.cpp', 'src/**/*', 'include/**/*',
          'tools/calibrate*', 'tools/opbench*.hpp', 'tools/bunny_local/*', 'tools/cuda_smoke.sh']
 for pattern in paths + [f'tests/{t}.*' for t in passed]:
     for path in sorted(Path('.').glob(pattern)):

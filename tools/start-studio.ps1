@@ -137,6 +137,13 @@ function Test-StudioNeedsVolta($compiler, $targets) {
 }
 
 function Resolve-StudioNvcc($compiler, $targets) {
+    # For explicit Blackwell targets, reject an older toolkit before asking
+    # CMake to discover the compiler. Keep native/all selectors and other
+    # target syntax with CMake; do not add extra nvidia-smi probes.
+    $blackwellFloor = $null
+    if ($targets -match '(^|;)(103|121)(-real|-virtual)?(;|$)') { $blackwellFloor = [version]'12.9' }
+    elseif ($targets -match '(^|;)(100|120)(-real|-virtual)?(;|$)') { $blackwellFloor = [version]'12.8' }
+    $voltaHint = if ($blackwellFloor -eq [version]'12.9') { 'CUDA 12.9' } else { 'CUDA 12.8 或 12.9' }
     $hasExplicit = [bool]$env:CUDACXX
     $hasCompiler = $compiler -and [IO.File]::Exists($compiler)
     if ($hasExplicit) {
@@ -146,8 +153,11 @@ function Resolve-StudioNvcc($compiler, $targets) {
         if ($version -lt [version]'12.0') {
             throw "CUDACXX 指向的 CUDA $($version.ToString(2)) 版本过旧。最低要求 CUDA 12.0（12.0–12.7 未逐一实测，已验证 12.8）。"
         }
+        if ($blackwellFloor -and $version -lt $blackwellFloor) {
+            throw "CUDACXX 指向的 CUDA $($version.ToString(2)) 无法编译所选 Blackwell 目标。至少需要 CUDA $($blackwellFloor.ToString(2))；请显式更换 CUDACXX。"
+        }
         if (-not (Test-StudioNvccVolta $compiler) -and (Test-StudioNeedsVolta $null $targets)) {
-            throw "当前 nvcc 无法编译 Volta。请用 CUDACXX 指定 CUDA 12.8 或 12.9 的 nvcc.exe，或使用 Windows 预编译包。"
+            throw "当前 nvcc 无法编译 Volta。请用 CUDACXX 指定 $voltaHint 的 nvcc.exe，或使用 Windows 预编译包。"
         }
         return [IO.Path]::GetFullPath($compiler)
     }
@@ -166,6 +176,7 @@ function Resolve-StudioNvcc($compiler, $targets) {
     $firstVersion = $null
     $legacyVersion = $null
     $sawNoVolta = $false
+    $oldForBlackwell = $null
     foreach ($candidate in $candidates) {
         if (-not $candidate -or -not [IO.File]::Exists($candidate)) { continue }
         $full = [IO.Path]::GetFullPath($candidate)
@@ -175,6 +186,10 @@ function Resolve-StudioNvcc($compiler, $targets) {
         if (-not $version) { continue }
         if ($version -lt [version]'12.0') {
             if (-not $legacyVersion) { $legacyVersion = $version }
+            continue
+        }
+        if ($blackwellFloor -and $version -lt $blackwellFloor) {
+            if (-not $oldForBlackwell) { $oldForBlackwell = $version }
             continue
         }
         # Only probe nvidia-smi lazily when a >= 12.0 candidate actually lacks sm_70.
@@ -189,12 +204,16 @@ function Resolve-StudioNvcc($compiler, $targets) {
             if (-not $firstVersion -or $firstVersion -lt [version]'12.0') {
                 $reason = if ($firstVersion) { "CUDA $($firstVersion.ToString(2))" } else { '不可用 nvcc' }
                 Write-Host "跳过 $reason，改用 CUDA $($version.ToString(2))  $full"
+            } elseif ($blackwellFloor -and $firstVersion -lt $blackwellFloor) {
+                Write-Host "为 Blackwell 选用 CUDA $($version.ToString(2))  $full"
             } else {
                 Write-Host "为 Volta 选择支持 sm_70 的编译器  $full"
             }
         } elseif (-not $firstFull) {
             if ($legacyVersion) {
                 Write-Host "跳过 CUDA $($legacyVersion.ToString(2))，改用 CUDA $($version.ToString(2))  $full"
+            } elseif ($oldForBlackwell) {
+                Write-Host "跳过 CUDA $($oldForBlackwell.ToString(2))，为 Blackwell 选用 CUDA $($version.ToString(2))  $full"
             } else {
                 Write-Host "使用 CUDA $($version.ToString(2))  $full"
             }
@@ -202,7 +221,10 @@ function Resolve-StudioNvcc($compiler, $targets) {
         return $full
     }
     if ($sawNoVolta) {
-        throw "当前 nvcc 无法编译 Volta。请用 CUDACXX 指定 CUDA 12.8 或 12.9 的 nvcc.exe，或使用 Windows 预编译包。"
+        throw "当前 nvcc 无法编译 Volta。请用 CUDACXX 指定 $voltaHint 的 nvcc.exe，或使用 Windows 预编译包。"
+    }
+    if ($oldForBlackwell) {
+        throw "CUDA $($oldForBlackwell.ToString(2)) 无法编译所选 Blackwell 目标。至少需要 CUDA $($blackwellFloor.ToString(2))；请设置 CUDA_PATH 或 CUDACXX。"
     }
     if ($legacyVersion) {
         throw "检测到 CUDA $($legacyVersion.ToString(2))，版本过旧。最低要求 CUDA 12.0（12.0–12.7 未逐一实测，已验证 12.8）。请用 CUDACXX 指定 CUDA 12.8+ 的 nvcc.exe，或设置 CUDA_PATH。"

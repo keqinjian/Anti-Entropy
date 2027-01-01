@@ -86,6 +86,12 @@ if(AE_CUDA)
   enable_language(CUDA)
   find_package(CUDAToolkit REQUIRED)
   ae_finalize_cuda_architectures()
+  # Report the configured targets, not a runtime claim that kernels have
+  # been loaded on every detected GPU. Keep the definition local to inventory.
+  string(REPLACE ";" "," ae_cuda_targets "${CMAKE_CUDA_ARCHITECTURES}")
+  set_property(SOURCE src/planner/inspect.cpp APPEND PROPERTY
+               COMPILE_DEFINITIONS "AE_CUDA_TARGETS=\"${ae_cuda_targets}\"")
+  unset(ae_cuda_targets)
   set_target_properties(ae_core PROPERTIES CUDA_STANDARD 17 CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}" CUDA_RUNTIME_LIBRARY Static)
   set(CMAKE_CUDA_RUNTIME_LIBRARY Static)
   # The operator probe and inference executable share these exact kernel objects.

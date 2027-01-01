@@ -265,6 +265,8 @@ $tools = Join-Path $base 'tools'
 $nvcc11 = Join-Path $base 'v11.6\bin\nvcc.exe'
 $nvcc12 = Join-Path $base 'v12.8\bin\nvcc.exe'
 $nvcc13 = Join-Path $base 'v13.0\bin\nvcc.exe'
+$nvcc127 = Join-Path $base 'v12.7\bin\nvcc.exe'
+$nvcc129 = Join-Path $base 'v12.9\bin\nvcc.exe'
 $smi = Join-Path $tools 'nvidia-smi.exe'
 $smiLog = Join-Path $base 'smi-calls.log'
 New-StubExe (Join-Path $tools 'cl.exe') 'Console.WriteLine("cl"); return 0;'
@@ -274,6 +276,8 @@ New-StubExe $smi 'var log = Environment.GetEnvironmentVariable("AE_SMI_LOG"); if
 New-StubExe $nvcc11 'if (args.Length > 0 && args[0] == "--list-gpu-code") { Console.WriteLine("sm_70"); } else { Console.WriteLine("Cuda compilation tools, release 11.6, V11.6.55"); } return 0;'
 New-StubExe $nvcc12 'if (args.Length > 0 && args[0] == "--list-gpu-code") { Console.WriteLine("sm_70"); Console.WriteLine("sm_75"); } else { Console.WriteLine("Cuda compilation tools, release 12.8, V12.8.61"); } return 0;'
 New-StubExe $nvcc13 'if (args.Length > 0 && args[0] == "--list-gpu-code") { Console.WriteLine("sm_75"); } else { Console.WriteLine("Cuda compilation tools, release 13.0, V13.0.88"); } return 0;'
+New-StubExe $nvcc127 'if (args.Length > 0 && args[0] == "--list-gpu-code") { Console.WriteLine("sm_70"); } else { Console.WriteLine("Cuda compilation tools, release 12.7, V12.7.1"); } return 0;'
+New-StubExe $nvcc129 'if (args.Length > 0 && args[0] == "--list-gpu-code") { Console.WriteLine("sm_70"); Console.WriteLine("sm_103"); Console.WriteLine("sm_121"); } else { Console.WriteLine("Cuda compilation tools, release 12.9, V12.9.86"); } return 0;'
 
 $emptyDeps = Join-Path $base 'empty-deps'
 $buildDir = Join-Path $base 'build'
@@ -330,6 +334,30 @@ Reset-SmiLog
 $e7 = $clean.Clone(); $e7.PATH = "$(Join-Path $base 'v12.8\bin');$tools;$sys32"
 $r7 = Invoke-Script $studio @('-BuildOnly', '-BuildDir', $buildDir, '-Deps', $emptyDeps, '-Architectures', 'native') $e7
 Assert-True ($r7.Text.Contains($nvcc12) -and $r7.Text -match 'cpp-httplib' -and (Get-SmiCalls) -eq 0) 'studio-path-only-12.8-no-smi' "$($r7.Text)`nsmi_calls=$(Get-SmiCalls)"
+
+# 8. Explicit Blackwell targets never fall back to an incompatible CUDACXX.
+Reset-SmiLog
+$e8 = $clean.Clone(); $e8.CUDACXX = $nvcc127; $e8.CUDA_PATH_V12_8 = Join-Path $base 'v12.8'
+$r8 = Invoke-Script $studio @('-BuildOnly', '-BuildDir', $buildDir, '-Deps', $emptyDeps, '-Architectures', '120-real') $e8
+Assert-True ($r8.Code -ne 0 -and $r8.Text -match 'Blackwell' -and $r8.Text -match '12\.8' -and (Get-SmiCalls) -eq 0) 'studio-blackwell-explicit-old' $r8.Text
+
+# 9. Automatic compiler discovery skips a toolkit below the requested floor.
+Reset-SmiLog
+$e9 = $clean.Clone(); $e9.CUDA_PATH = Join-Path $base 'v12.7'; $e9.CUDA_PATH_V12_8 = Join-Path $base 'v12.8'
+$r9 = Invoke-Script $studio @('-BuildOnly', '-BuildDir', $buildDir, '-Deps', $emptyDeps, '-Architectures', '100-real;120-real') $e9
+Assert-True ($r9.Text.Contains($nvcc12) -and $r9.Text -match 'Blackwell' -and $r9.Text -match 'cpp-httplib' -and (Get-SmiCalls) -eq 0) 'studio-blackwell-auto-12.8' $r9.Text
+
+# 10. SM103/121 need 12.9; a Volta mix must also retain SM70 support.
+Reset-SmiLog
+$e10 = $clean.Clone(); $e10.CUDA_PATH = Join-Path $base 'v13.0'; $e10.CUDA_PATH_V12_8 = Join-Path $base 'v12.8'; $e10.CUDA_PATH_V12_9 = Join-Path $base 'v12.9'
+$r10 = Invoke-Script $studio @('-BuildOnly', '-BuildDir', $buildDir, '-Deps', $emptyDeps, '-Architectures', '70-real;103-real;121-real') $e10
+Assert-True ($r10.Text.Contains($nvcc129) -and $r10.Text -match 'Volta' -and $r10.Text -match 'cpp-httplib' -and (Get-SmiCalls) -eq 0) 'studio-mixed-70-103-121' $r10.Text
+
+# 11. Missing a compatible compiler is an actionable error, not a CMake failure downstream.
+Reset-SmiLog
+$e11 = $clean.Clone(); $e11.CUDA_PATH = Join-Path $base 'v12.8'
+$r11 = Invoke-Script $studio @('-BuildOnly', '-BuildDir', $buildDir, '-Deps', $emptyDeps, '-Architectures', '103;121') $e11
+Assert-True ($r11.Code -ne 0 -and $r11.Text -match 'Blackwell' -and $r11.Text -match '12\.9' -and (Get-SmiCalls) -eq 0) 'studio-missing-12.9' $r11.Text
 
 Write-Output 'OK'
 """

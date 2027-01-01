@@ -163,6 +163,9 @@ uint64_t gpu_budget(const Device& d, uint64_t cap, uint64_t reserve) {
 void print_host(const Host& h, bool inventory) {
     cout << "{\"physical_cores\":" << h.cores << ",\"ram_bytes\":" << h.total_ram
          << ",\"available_bytes\":" << h.free_ram << ",\"cuda\":" << quote(h.gpu_status)
+#ifdef AE_CUDA_TARGETS
+         << ",\"cuda_targets\":" << quote(AE_CUDA_TARGETS)
+#endif
          << ",\"devices\":[";
     bool first=true;
     for (const auto& d : h.devices) {

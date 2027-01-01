@@ -39,7 +39,8 @@ macro(ae_check_cuda_compiler)
 endmacro()
 
 # The compiler must first be enabled with a target supported by both CUDA 12
-# and 13. Once the toolkit version is known, add Volta when available.
+# and 13. Once the compiler is known, add Volta and Blackwell targets
+# only on toolchains that provide those offline targets.
 # A caller's explicit architecture list (including an existing cache) wins.
 macro(ae_select_cuda_architectures)
   set(ae_default_architectures FALSE)
@@ -60,7 +61,33 @@ macro(ae_finalize_cuda_architectures)
       "12.0-12.7 untested, verified with CUDA 12.8). "
       "Use CUDA 12.8 or 12.9 for Volta (SM70) compatibility.")
   endif()
-  if(ae_default_architectures AND CUDAToolkit_VERSION VERSION_LESS "13.0")
-    set(CMAKE_CUDA_ARCHITECTURES 70 75 80 86 89)
+  if(ae_default_architectures)
+    # Use the compiler that will actually emit the device code; the toolkit
+    # found for linkage need not be from exactly the same minor release.
+    set(_ae_cuda_arch_version "${CUDAToolkit_VERSION}")
+    if(CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA" AND CMAKE_CUDA_COMPILER_VERSION)
+      set(_ae_cuda_arch_version "${CMAKE_CUDA_COMPILER_VERSION}")
+    endif()
+    set(CMAKE_CUDA_ARCHITECTURES 75 80 86 89)
+    if(_ae_cuda_arch_version VERSION_LESS "13.0" AND CUDAToolkit_VERSION VERSION_LESS "13.0")
+      list(PREPEND CMAKE_CUDA_ARCHITECTURES 70)
+    endif()
+    # Other CUDA compilers may not implement nvcc's target timeline.
+    # Preserve their earlier defaults unless the caller sets explicit targets.
+    if(CMAKE_CUDA_COMPILER_ID AND NOT CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
+      set(_ae_cuda_arch_version "0")
+    endif()
+    # CUDA 12.8 introduced B200 (SM100) and RTX 50/PRO (SM120).
+    # CUDA 12.9 added B300 (SM103) and GB10 (SM121).
+    # Keep generic (not architecture-specific *a/*f) code and PTX.
+    # Do not implicitly advertise newer targets with older runtime libraries.
+    if(_ae_cuda_arch_version VERSION_GREATER_EQUAL "12.8" AND CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.8")
+      list(APPEND CMAKE_CUDA_ARCHITECTURES 100 120)
+    endif()
+    if(_ae_cuda_arch_version VERSION_GREATER_EQUAL "12.9" AND CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.9")
+      list(APPEND CMAKE_CUDA_ARCHITECTURES 103 121)
+      list(SORT CMAKE_CUDA_ARCHITECTURES COMPARE NATURAL)
+    endif()
+    unset(_ae_cuda_arch_version)
   endif()
 endmacro()

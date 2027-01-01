@@ -72,6 +72,17 @@ static bool check_iq_policy() {
     if (flash::iq_devices(host,limits)) return false;
     limits.gpus={2,0};
     if (flash::iq_devices(host,limits)) return false;
+    // Capability admission is deliberately not a claim of a resident plan
+    // or RT acceleration. Generic Blackwell SMs can use the same SM80+ path.
+    for (int sm:{100,103,120,121}) {
+        host.devices={{3,sm},{7,70},{8,61}};
+        limits.gpus={3};
+        if (!flash::iq_devices(host,limits)) return false;
+        limits.gpus={3,7};
+        if (!flash::iq_devices(host,limits)) return false;
+        limits.gpus={3,8};
+        if (flash::iq_devices(host,limits)) return false;
+    }
 
     qwen::Plan p{};
     p.window=512;
