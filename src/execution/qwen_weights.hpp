@@ -7,6 +7,7 @@
 #include "codec/winner.cuh"
 #include "codec/dense.cuh"
 #include "planner/inspect.hpp"
+#include "model/qwen4_profile.hpp"
 #include <array>
 #include <cstdlib>
 #include <exception>
@@ -17,7 +18,6 @@
 
 namespace ae::qwen {
 inline constexpr uint64_t host_reserve=256*MiB; // tokenizer, row cache, staging, logits and sampler
-inline constexpr int vocab=248320, blocks=40, width=2048;
 inline constexpr int mixer_panel_rows=1024;
 inline constexpr uint64_t expert_bytes=210ull*2048*512/256; // One Q6_K projection
 inline constexpr uint64_t bundle_bytes=3*8*expert_bytes;

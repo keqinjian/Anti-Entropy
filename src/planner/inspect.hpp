@@ -23,5 +23,6 @@ Model read_model(std::span<const std::filesystem::path> paths);
 std::string quote(std::string_view s);
 void print_host(const Host&, bool inventory);
 void print_plan(const Host&, const Limits&, const Model&, std::string_view tensor, unsigned rows);
+void print_compat(const Model&);
 uint64_t gpu_budget(const Device&, uint64_t cap, uint64_t reserve);
 }

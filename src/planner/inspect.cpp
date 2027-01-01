@@ -1,5 +1,6 @@
 #include "planner/inspect.hpp"
 #include "codec/ple.hpp"
+#include "model/qwen4_profile.hpp"
 #ifdef AE_CUDA
 #include "codec/matrix_path.cuh"
 #endif
@@ -250,4 +251,219 @@ void print_plan(const Host& host, const Limits& b, const Model& m, std::string_v
     }
     cout << "],\"rule\":\"filter gaps, minimize transfer for the same destination; latency unmeasured\"}\n";
 }
+
+namespace {
+struct StorageCount {
+    size_t tensors=0;
+    uint64_t bytes=0;
+
+    void include(const Tensor& t) {
+        if (t.bytes>UINT64_MAX-bytes) throw std::runtime_error("tensor byte count overflow");
+        ++tensors;
+        bytes+=t.bytes;
+    }
+};
+struct StorageGroup {
+    StorageCount total;
+    std::map<std::string,StorageCount> types;
+};
+
+std::string_view role_name(qwen::WeightRole role) {
+    using enum qwen::WeightRole;
+    switch (role) {
+    case routed: return "routed";
+    case ple: return "ple";
+    case mtp: return "mtp";
+    case embedding: return "embedding";
+    case head: return "head";
+    case backbone: return "backbone";
+    case other: return "other";
+    }
+    throw std::logic_error("unknown weight role");
+}
+
+std::string_view profile_name(qwen::WeightProfile profile) {
+    using enum qwen::WeightProfile;
+    switch (profile) {
+    case uniform_q6: return "uniform_q6";
+    case mixed_iq: return "mixed_iq";
+    case unsupported: return "unsupported";
+    }
+    throw std::logic_error("unknown weight profile");
+}
+
+std::string_view compatibility_name(qwen::WeightCompatibility compatibility) {
+    using enum qwen::WeightCompatibility;
+    switch (compatibility) {
+    case compatible: return "legacy_compatible";
+    case unsupported: return "unsupported";
+    case invalid: return "invalid";
+    }
+    throw std::logic_error("unknown weight compatibility");
+}
+
+// GGUF labels are read as bytes. Keep the compatibility report valid UTF-8
+// even when the metadata contains a malformed label (legacy inspect unchanged).
+std::string compat_quote(std::string_view text) {
+    constexpr size_t max_label_bytes=4096;
+    const bool truncated=text.size()>max_label_bytes;
+    text=text.substr(0,max_label_bytes);
+    std::string valid;
+    valid.reserve(text.size());
+    for (size_t i=0;i<text.size();) {
+        const auto lead=static_cast<unsigned char>(text[i]);
+        const size_t n=lead<0x80 ? 1 : lead>=0xc2 && lead<=0xdf ? 2 :
+                       lead>=0xe0 && lead<=0xef ? 3 : lead>=0xf0 && lead<=0xf4 ? 4 : 0;
+        bool ok=n && n<=text.size()-i;
+        for (size_t j=1;ok && j<n;++j) {
+            const auto c=static_cast<unsigned char>(text[i+j]);
+            ok=c>=0x80 && c<=0xbf;
+            if (j==1) ok=ok && !(lead==0xe0 && c<0xa0) && !(lead==0xed && c>=0xa0) &&
+                                  !(lead==0xf0 && c<0x90) && !(lead==0xf4 && c>=0x90);
+        }
+        if (!ok) { valid+="\xef\xbf\xbd"; ++i; }
+        else { valid.append(text.substr(i,n)); i+=n; }
+    }
+    if (truncated) valid+="...";
+    return quote(valid);
+}
+
+const char* boolean(bool value) { return value ? "true" : "false"; }
+
+void print_storage(const StorageCount& count) {
+    cout << "\"tensors\":" << count.tensors << ",\"bytes\":" << count.bytes;
+}
+} // namespace
+
+void print_compat(const Model& m) {
+    // The same capability check used by the runtime; the report never has
+    // its own allowlist or opens a tensor payload to inspect a weight value.
+    const auto profile=qwen::inspect_weight_profile(m);
+    std::map<std::string_view,StorageGroup> groups;
+    for (const char* group:{"routed","ple","mtp","embedding","head","backbone","other"})
+        groups.try_emplace(group);
+    StorageCount total;
+    std::vector<const qwen::WeightFact*> routed;
+    for (const auto& fact:profile.facts) {
+        const auto& t=*fact.tensor;
+        auto& group=groups.at(role_name(fact.role));
+        group.total.include(t);
+        group.types[t.type].include(t);
+        total.include(t);
+        if (fact.role==qwen::WeightRole::routed) routed.push_back(&fact);
+    }
+    if (total.tensors!=m.count || total.bytes!=m.bytes)
+        throw std::logic_error("weight role accounting does not match model inventory");
+    constexpr size_t detail_limit=256;
+    const auto shown_routed=std::min(routed.size(),detail_limit);
+    const auto shown_issues=profile.issues.size();
+    std::partial_sort(routed.begin(),routed.begin()+shown_routed,routed.end(),[](const auto* a,const auto* b) {
+        if (a->layer!=b->layer) return a->layer<b->layer;
+        return a->tensor->name<b->tensor->name;
+    });
+    uint64_t file_bytes=0;
+    for (const auto& part:m.parts) {
+        const auto size=fs::file_size(part.path);
+        if (size>UINT64_MAX-file_bytes) throw std::runtime_error("model file size overflow");
+        file_bytes+=size;
+    }
+    const auto& meta=m.parts.front().meta;
+    auto arch=meta.find("general.architecture");
+    cout << "{\"schema\":1,\"kind\":\"qwen4_weight_compat\",\"scope\":" << compat_quote(m.scope)
+         << ",\"format\":" << compat_quote(m.parts.front().format)
+         << ",\"architecture\":" << (arch==meta.end()?"null":compat_quote(arch->second))
+         << ",\"parts\":" << m.parts.size() << ",\"tensors\":" << total.tensors
+         << ",\"payload_bytes\":" << total.bytes << ",\"file_bytes\":" << file_bytes
+         << ",\"status\":" << compat_quote(compatibility_name(profile.compatibility))
+         << ",\"profile\":" << compat_quote(profile_name(profile.profile))
+         << ",\"role_scope\":" << compat_quote(profile.qwen4_role_scope ? "qwen4_41_layer_names" : "unclassified")
+         << ",\"legacy_geometry_valid\":" << boolean(profile.geometry_valid)
+         << ",\"ple_type\":" << compat_quote(profile.ple_type)
+         << ",\"cuda_build\":"
+#ifdef AE_CUDA
+         << "true"
+#else
+         << "false"
+#endif
+         << ",\"metadata_only\":true,\"runtime_verified\":false"
+         << ",\"note\":\"Header, shard and tensor-range checks only. Legacy layout compatibility is not "
+            "a complete loader, operator, numerical or device verification. Malformed UTF-8 labels are replaced; "
+            "labels longer than 4096 bytes are shortened. File bytes are selected shard lengths, not allocated disk bytes. "
+            "Shard provenance is not authenticated. Use ae run --plan for deployment.\""
+         << ",\"issue_count\":" << profile.issue_count
+         << ",\"issues_truncated\":" << boolean(shown_issues!=profile.issue_count)
+         << ",\"issues\":[";
+    bool first=true;
+    for (size_t i=0;i<shown_issues;++i) {
+        const auto& issue=profile.issues[i];
+        if (!first) cout << ',';
+        first=false;
+        cout << "{\"code\":" << compat_quote(issue.code) << ",\"status\":"
+             << compat_quote(compatibility_name(issue.compatibility)) << ",\"tensor\":" << compat_quote(issue.tensor)
+             << ",\"detail\":" << compat_quote(issue.detail) << '}';
+    }
+    cout << "],\"groups\":{";
+    first=true;
+    for (const auto& [name,group]:groups) {
+        if (!first) cout << ',';
+        first=false;
+        cout << compat_quote(name) << ":{";
+        print_storage(group.total);
+        cout << ",\"types\":{";
+        bool first_type=true;
+        for (const auto& [name,count]:group.types) {
+            if (!first_type) cout << ',';
+            first_type=false;
+            cout << compat_quote(name) << ":{";
+            print_storage(count);
+            cout << '}';
+        }
+        cout << "}}";
+    }
+    cout << "},\"routed_projection_count\":" << routed.size()
+         << ",\"routed_projections_truncated\":" << boolean(shown_routed!=routed.size())
+         << ",\"routed_projections\":[";
+    first=true;
+    for (size_t i=0;i<shown_routed;++i) {
+        const auto* fact=routed[i];
+        if (!first) cout << ',';
+        first=false;
+        const auto& t=*fact->tensor;
+        cout << "{\"layer\":" << fact->layer << ",\"tensor\":" << compat_quote(t.name)
+             << ",\"type\":" << compat_quote(t.type) << ",\"bytes\":" << t.bytes
+             << ",\"dims_fastest_first\":[";
+        for (size_t i=0;i<t.dims.size();++i) cout << (i?",":"") << t.dims[i];
+        cout << "]}";
+    }
+    cout << "],\"weight_only_scope\":\"Raw descriptor bytes, assuming all selected non-expert tensors resident, including "
+            "unclassified tensors conservatively. Only present descriptors count, not missing required "
+            "weights. PLE excluded; MTP listed separately. No alignment, runtime expansion, device "
+            "reserves, allocator, workspace, KV or other state costs; not a GPU fit decision. "
+            "Nonexpert fields exclude PLE and MTP and include other. Routed room is calculated without MTP "
+            "and capped at routed payload.\""
+         << ",\"weight_only_budgets\":[";
+    if (profile.geometry_valid) {
+        auto bytes=[&](std::string_view group){ return groups.at(group).total.bytes; };
+        const auto core=bytes("backbone")+bytes("embedding")+bytes("head")+bytes("other");
+        const auto non_draft=core+bytes("routed");
+        const auto with_mtp=non_draft+bytes("mtp");
+        first=true;
+        for (unsigned gib:{8,10,12,16,20,24,32,48}) {
+            if (!first) cout << ',';
+            first=false;
+            const auto budget=uint64_t(gib)*1024*MiB;
+            const auto room=std::min(bytes("routed"),budget>core?budget-core:0);
+            cout << "{\"budget_bytes\":" << budget
+                 << ",\"raw_nonexpert_bytes\":" << core
+                 << ",\"raw_nonexpert_fits\":" << boolean(core<=budget)
+                 << ",\"raw_non_ple_non_mtp_bytes\":" << non_draft
+                 << ",\"raw_non_ple_bytes\":" << with_mtp
+                 << ",\"raw_non_ple_non_mtp_fits\":" << boolean(non_draft<=budget)
+                 << ",\"raw_non_ple_fits\":" << boolean(with_mtp<=budget)
+                 << ",\"raw_routed_room_bytes\":" << room << '}';
+        }
+    }
+    cout << "]}\n";
+}
+
 }

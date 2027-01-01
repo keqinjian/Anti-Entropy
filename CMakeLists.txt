@@ -45,6 +45,7 @@ add_library(ae_core STATIC
   src/flash/layers.cpp
   src/flash/runtime.cpp
   src/model/container.cpp
+  src/model/qwen4_profile.cpp
   src/model/qwen_text.cpp
   src/execution/sampling.cpp
   src/planner/inspect.cpp)
@@ -216,6 +217,15 @@ if(BUILD_TESTING)
   add_executable(ae_window_choice_test tests/window_choice.cpp)
   target_link_libraries(ae_window_choice_test PRIVATE ae_core)
   add_test(NAME window_choice COMMAND ae_window_choice_test)
+  add_executable(ae_qwen4_profile_test tests/qwen4_profile.cpp)
+  target_link_libraries(ae_qwen4_profile_test PRIVATE ae_core)
+  add_test(NAME qwen4_profile COMMAND ae_qwen4_profile_test)
+  find_package(Python3 3.10 QUIET COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME qwen4_compat_cli COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat_cli.py" --ae $<TARGET_FILE:ae>)
+    set_tests_properties(qwen4_compat_cli PROPERTIES TIMEOUT 90)
+  endif()
   add_executable(ae_expert_policy_test tests/expert_policy.cpp)
   target_link_libraries(ae_expert_policy_test PRIVATE ae_core)
   add_test(NAME expert_policy COMMAND ae_expert_policy_test)
