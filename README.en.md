@@ -22,7 +22,7 @@ We want **every researcher to have the freedom to shape their inference engine**
 
 ## Installation
 
-Download the [Windows build (Preview 6)](https://github.com/keqinjian/Anti-Entropy/releases/download/v0.1.0-preview.6/Anti-Entropy-v0.1.0-preview.6-windows-x64.zip), [verify the download](docs/release-security.md#verify-release), extract the entire archive and double-click **`Install.cmd`**. The source archive builds locally. First use may require an internet connection. The installer asks before installing system components.
+Download the [Windows build (v0.1.0-preview)](https://github.com/keqinjian/Anti-Entropy/releases/download/v0.1.0-preview/Anti-Entropy-v0.1.0-preview-windows-x64.zip), [verify the download](docs/release-security.md#verify-release), extract the entire archive and double-click **`Install.cmd`**. The source archive builds locally. First use may require an internet connection. The installer asks before installing system components.
 
 If your build includes **`Update.cmd`**, double-click it to update. You can also press **Ctrl+K** in Studio and search for **Update** (检查更新). The updater verifies the download and installs it alongside your current version. Your existing installation, weights and settings stay in place.
 
