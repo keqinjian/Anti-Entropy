@@ -1,3 +1,4 @@
+#include "backends/kernel_params.cuh"
 #include "qsa.cuh"
 #include "backends/kv_i8.cuh"
 #include "warp.cuh"
@@ -86,7 +87,7 @@ __device__ __forceinline__ void index_head(const Step& step, int h);
 template<bool cache_only, class KV, class Rows>
 __global__ void prepare(float* q_gate, const float* raw_k, const float* raw_v,
                         const float* qnorm, const float* knorm,
-                        const __grid_constant__ Rows rows) {
+                        const AE_GRID_CONSTANT Rows rows) {
     const Step step = at(rows);
     const int row = blockIdx.y, pos = step.position();
     const auto& cache = step.cache;
@@ -176,13 +177,13 @@ __device__ __forceinline__ void index_head(const Step& step, int h) {
     store_pair<float>(dst, i, rotated(i, a, b, pooling ? pos - 3 : pos, idx.grid));
 }
 
-__global__ void prepare_index(const __grid_constant__ QsaLane rows) {
+__global__ void prepare_index(const AE_GRID_CONSTANT QsaLane rows) {
     index_head(at(rows), blockIdx.x);
 }
 
 // Each warp reuses one group key across all four query heads.
 template<class Rows>
-__global__ void score_groups(const __grid_constant__ Rows rows) {
+__global__ void score_groups(const AE_GRID_CONSTANT Rows rows) {
     const Step step = at(rows);
     const auto& idx = step.cache.index;
     const int row = step.row, groups = (step.position() + 1) / 4;
@@ -215,7 +216,7 @@ constexpr int stripe_blocks = 8;
 // Score two adjacent queries against four keys. One warp owns all 32
 // dot products, including the four heads. The reduction over 128 features
 // and the final four ReLUs stay in the same order as the single-row path.
-__global__ void score_pairs(const __grid_constant__ QsaLane span, int begin, int n) {
+__global__ void score_pairs(const AE_GRID_CONSTANT QsaLane span, int begin, int n) {
     const auto& idx = span.index;
     const int lane = threadIdx.x % 32;
     const int first = begin + (blockIdx.z * stripe_blocks + blockIdx.x) * 2;
@@ -320,7 +321,7 @@ __device__ __forceinline__ void stage_queries(float4 (&query)[height][idx_width]
 // A small tile keeps more blocks in flight for short prefixes and batches.
 // Each warp scores one row, sharing the same 32 keys with the other warps.
 __global__ __launch_bounds__(pool_rows * 32)
-void score_tile(const __grid_constant__ QsaLane span, int begin, int n) {
+void score_tile(const AE_GRID_CONSTANT QsaLane span, int begin, int n) {
     const auto& idx = span.index;
     const int start = span.cursor ? *span.cursor : span.position;
     const int first = begin + (blockIdx.z * stripe_blocks + blockIdx.x) * pool_rows;
@@ -383,7 +384,7 @@ __device__ __forceinline__ void score_stripe_block(const QsaLane& span, int begi
 }
 
 __global__ __launch_bounds__(stripe_cols, 2)
-void score_stripe(const __grid_constant__ QsaLane span, int begin, int n) {
+void score_stripe(const AE_GRID_CONSTANT QsaLane span, int begin, int n) {
     score_stripe_block(span, begin, n);
 }
 
@@ -502,7 +503,7 @@ __device__ int pack_chunk(const float* scores, int groups, int begin, int base,
 }
 
 template<class Rows>
-__global__ void rank_ranges(const __grid_constant__ Rows rows) {
+__global__ void rank_ranges(const AE_GRID_CONSTANT Rows rows) {
     const Step step = at(rows);
     const auto& idx = step.cache.index;
     const int groups = (step.position() + 1) / 4;
@@ -516,7 +517,7 @@ __global__ void rank_ranges(const __grid_constant__ Rows rows) {
 }
 
 template<class Rows>
-__global__ void pack_ranges(const __grid_constant__ Rows rows) {
+__global__ void pack_ranges(const AE_GRID_CONSTANT Rows rows) {
     const Step step = at(rows);
     const auto& idx = step.cache.index;
     const int groups = (step.position() + 1) / 4;
@@ -556,7 +557,7 @@ __global__ void pack_ranges(const __grid_constant__ Rows rows) {
 // find the exact cut score. A stable scan resolves ties by earlier group ID
 // and emits groups in chronological order, preserving the attention sum order.
 template<int threads, Filter filter = Filter::none, class Rows>
-__global__ __launch_bounds__(threads) void select_groups(const __grid_constant__ Rows rows, int begin) {
+__global__ __launch_bounds__(threads) void select_groups(const AE_GRID_CONSTANT Rows rows, int begin) {
     const Step step = at(rows);
     const auto& idx = step.cache.index;
     const int row = step.row, tid = threadIdx.x;
@@ -666,7 +667,7 @@ __global__ __launch_bounds__(threads) void select_groups(const __grid_constant__
 // A selected block is four consecutive cells in one page. Only their base
 // address needs to be shared across the K and V reads for this head.
 template<bool indexed, class KV, class Rows>
-__global__ void attend(const float* q_gate, float* out, const __grid_constant__ Rows rows) {
+__global__ void attend(const float* q_gate, float* out, const AE_GRID_CONSTANT Rows rows) {
     const Step step = at(rows);
     const auto& cache = step.cache;
     const int row = blockIdx.y, context = step.position() + 1;
@@ -877,7 +878,7 @@ __device__ __forceinline__ void load_values(const float* bank, int offset, float
 // blocks stage eight query heads in shared memory to sustain occupancy.
 template<int heads, int cols, bool split, class KV, class Rows>
 __global__ __launch_bounds__(dim / cols, cols == 1 ? 2 + split : cols == 2 ? 4 : 5)
-void attend_tiles(const float* q_gate, float* out, const __grid_constant__ Rows rows) {
+void attend_tiles(const float* q_gate, float* out, const AE_GRID_CONSTANT Rows rows) {
     constexpr int threads = dim / cols, warps = threads / 32;
     static_assert((heads == 4 || heads == 8) && (cols == 1 || cols == 2 || cols == 4));
     constexpr bool by_head = !split && cols > 1;
@@ -1001,7 +1002,7 @@ constexpr int min_window_rows = 512;
 constexpr int sparse_rows = 6;
 template<class KV>
 __global__ __launch_bounds__(sparse_rows * dim / 4, 1)
-void attend_sparse(const float* q_gate, float* out, const __grid_constant__ QsaLane rows, int begin, int n) {
+void attend_sparse(const float* q_gate, float* out, const AE_GRID_CONSTANT QsaLane rows, int begin, int n) {
     constexpr int heads = queries / kv_heads, threads = dim / 4, warps = threads / 32;
     static_assert(heads * 4 == 32);
     const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
@@ -1097,7 +1098,7 @@ void attend_sparse(const float* q_gate, float* out, const __grid_constant__ QsaL
 }
 
 template<class Rows>
-__global__ void merge_tiles(const float* q_gate, float* out, const __grid_constant__ Rows rows) {
+__global__ void merge_tiles(const float* q_gate, float* out, const AE_GRID_CONSTANT Rows rows) {
     const Step step = at(rows);
     const auto* work = reinterpret_cast<const Partial*>(step.cache.index.partials);
     const int index = blockIdx.y * queries + blockIdx.x;

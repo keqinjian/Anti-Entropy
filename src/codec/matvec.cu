@@ -1,3 +1,4 @@
+#include "backends/kernel_params.cuh"
 #include "matvec.detail.cuh"
 #include "draft_rows.cuh"
 #include "q6_rows.cuh"
@@ -335,7 +336,7 @@ struct DraftRows {
 // widely separated IDs use the preceding target scores to predict which
 // row is worth fetching. This mask is only used by the draft head.
 template<class Weights>
-__global__ void draft_head(Weights w, const float* x, const __grid_constant__ DraftGuides guides,
+__global__ void draft_head(Weights w, const float* x, const AE_GRID_CONSTANT DraftGuides guides,
                            float* logits, int stride) {
     constexpr int prefix = DraftGuides::prefix, ways = DraftGuides::ways;
     const int lane = threadIdx.x, row = blockIdx.y * warps + threadIdx.y;

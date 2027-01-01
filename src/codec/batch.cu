@@ -1,3 +1,4 @@
+#include "backends/kernel_params.cuh"
 #include "batch.cuh"
 #include "quant_k.detail.cuh"
 #include "q5_dot.cuh"
@@ -131,7 +132,7 @@ __global__ void pack_tile(Q8* src) {
 
 template<int pitch>
 __global__ void promote_panel(void* bank, const void* panel,
-                              const __grid_constant__ Q6Promotions batch) {
+                              const AE_GRID_CONSTANT Q6Promotions batch) {
     const auto step = batch.moves[blockIdx.y];
     const size_t src = size_t(step.id) * gridDim.x + blockIdx.x;
     const size_t dst = size_t(step.slot) * gridDim.x + blockIdx.x;
@@ -141,7 +142,7 @@ __global__ void promote_panel(void* bank, const void* panel,
 
 template<int pitch>
 __global__ void gather_panel(void* dst, const void* bank,
-                             const __grid_constant__ Q6PanelSlots slots) {
+                             const AE_GRID_CONSTANT Q6PanelSlots slots) {
     const size_t id = blockIdx.y, tile = id * gridDim.x + blockIdx.x;
     const int slot = slots.index[id];
     const size_t from = slot < 0 ? tile : size_t(slot) * gridDim.x + blockIdx.x;
