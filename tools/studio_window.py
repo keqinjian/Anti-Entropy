@@ -3,10 +3,29 @@ import ctypes
 from ctypes import wintypes
 import hashlib
 import os
+import sys
+import threading
+
+
+def listen(server):
+    """The native shell owns these anonymous pipes. No URL is accepted from it."""
+    def read():
+        for line in iter(sys.stdin.buffer.raw.readline, b""):
+            action = line.strip()
+            if action == b"browser":
+                server.open_browser()
+            elif action in (b"close", b"exit"):
+                if server.close_if_idle():
+                    return
+                print("TRAY" if action == b"close" else "BUSY", flush=True)
+        # The owning window process disappeared. Don't orphan its private server.
+        server.shutdown()
+
+    threading.Thread(target=read, daemon=True, name="studio-desktop").start()
 
 
 class StudioWindow:
-    """Signal the owner to open a new browser tab. Never pass a URL through IPC."""
+    """Ask the owner to raise its window or reopen its browser tab."""
 
     def __init__(self, engine, state):
         api = ctypes.WinDLL("kernel32", use_last_error=True)

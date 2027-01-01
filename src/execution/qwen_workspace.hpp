@@ -99,7 +99,7 @@ inline void mixer(const Mixer& layer,Workspace& w,cudaStream_t s,int n=1,int fir
     const bool q8=down.format==cuda::Encoding::Q8_0 && up.format==cuda::Encoding::Q8_0;
     const bool pack_norm=n==8 || ((n==2 || n==3) && down.rows==260 && !expose);
     if (q8 && pack_norm && !update) {
-        const auto* panel=n==8 ? nullptr : layer.verify_panel;
+        const auto* panel=(layer.verify_mask & (1u<<n)) ? layer.verify_panel : nullptr;
         cuda::norm4_packed(w.residual+8192*first,layer.norm,w.normal,s,n,panel,cuda::hc_verify_down_bytes);
         cuda::mix_q8_packed(down.data,up.data,w.normal,w.low,w.x,down.rows,s,n,layer.hc_candidate,panel,w.gate);
         return;

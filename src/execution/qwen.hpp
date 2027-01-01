@@ -147,7 +147,10 @@ struct Completion {
     unsigned drafted=0, verified_rows=0, screened_rows=0;
     draft::ConfidenceLedger confidence;
     draft::DraftCost draft_cost;
+    unsigned verify_two=0, verify_three=0;
     void note_verification(unsigned rows) {
+        verify_two+=rows==2;
+        verify_three+=rows==3;
         ++verified_batches;
         verified_rows+=rows;
     }
@@ -213,6 +216,9 @@ struct Plan {
     uint64_t per_lane_bytes;
     uint64_t kv_pool_bytes=0, attention_scratch_bytes=0, projection_cache_bytes=0;
     uint64_t hc_verify_bytes=0; // Included in the projection cache.
+    uint64_t iq_lift_bytes=0,iq_mma_bytes=0,q5_verify_bytes=0;
+    uint64_t measured_prefill_bytes=0;
+    double saved_window_us=0, saved_verify_us=0;
     uint64_t winner_bytes=0;    // Also included in the projection cache.
     unsigned kv_pool_tokens=0, decode_extra_slots=0;
     uint64_t mapped_weights=0, mapped_embedding=0; // Both included in pinned bytes.

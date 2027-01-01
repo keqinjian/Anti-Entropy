@@ -83,6 +83,14 @@ __device__ __forceinline__ void apply(const T* w, const T* up, const float* x, f
 // A codebook entry corresponds to four adjacent values. Boost follows the
 // native quartet order, sharing a float4 input across two output channels.
 // This changes the FP32 sum order only. Strict uses the plane order above.
+__device__ __forceinline__ float4 decode_quartet(unsigned biased, float gain) {
+    auto value = [&](int j) {
+        const auto code = __byte_perm(biased, 0x4b000000, 0x7440 + j);
+        return (__uint_as_float(code) - 8388736.f) * gain;
+    };
+    return make_float4(value(0),value(1),value(2),value(3));
+}
+
 template<class T>
 __device__ __forceinline__ float4 quartet(const T& block, int half) {
     const int lane = threadIdx.x;
@@ -93,19 +101,14 @@ __device__ __forceinline__ float4 quartet(const T& block, int half) {
     // Place it in the low mantissa bits at 2^23 where the ULP is one.
     const unsigned sign = ((signs & 15) * 0x10204080u & 0x80808080u) >> 7;
     const unsigned biased = ((word | 0x80808080u) ^ (sign * 255u)) + sign;
-    auto value = [&](int j) {
-        const auto code = __byte_perm(biased, 0x4b000000, 0x7440 + j);
-        return (__uint_as_float(code) - 8388736.f) * gain;
-    };
-    return make_float4(value(0),value(1),value(2),value(3));
+    return decode_quartet(biased, gain);
 }
 
 __device__ __forceinline__ float4 quartet(const IQ3P& block, int half) {
-    const int q = 32 * half + threadIdx.x;
-    const unsigned u = reinterpret_cast<const std::uint16_t*>(block.qs)[q];
-    const float gain = iq3_gain(block, q / 8);
-    return make_float4(packed_value(u, gain), packed_value(u >> 4, gain),
-                       packed_value(u >> 8, gain), packed_value(u >> 12, gain));
+    const int lane = threadIdx.x;
+    const int group = 4 * half + lane / 8;
+    // The same four biased bytes feed integer prefill and floating-point verification.
+    return decode_quartet(iq3_bytes(block, group, lane % 8), iq3_gain(block, group));
 }
 
 __device__ __forceinline__ float accumulate4(float dot, float4 c, float4 x) {
@@ -155,6 +158,56 @@ __device__ __forceinline__ void pair(const T* w, const T* up, const float* x, fl
     }
 }
 
+// Two 512-column down rows contain exactly 32 scale groups. Decode one
+// header per lane, then broadcast it to the original FP32 plane order.
+template<class T, int hits>
+__device__ __forceinline__ void down_pair(const T* w, const float* x, float* y,
+                                          const int (&order)[4], int count) {
+    const int lane = threadIdx.x, g = lane % 8;
+    const T& b = w[lane / 8];
+    float gain;
+    [[maybe_unused]] float offset, codebook;
+    if constexpr (std::is_same_v<T, IQ4XS>) {
+        const int lo = (b.low[g / 2] >> (4 * (g & 1))) & 15;
+        gain = __half2float(b.d) * (lo + 16 * ((b.high >> (2 * g)) & 3) - 32);
+        codebook = float(__ldg(iq_grid.iq4 + lane % 16));
+    } else {
+        const auto* s = b.scales;
+        gain = __half2float(b.d) * (g < 4 ? s[g] & 63 : (s[g + 4] & 15) + 16 * (s[g - 4] >> 6));
+        offset = __half2float(b.m) * (g < 4 ? s[g + 4] & 63 : (s[g + 4] >> 4) + 16 * (s[g] >> 6));
+    }
+    float sums[hits][2] = {};
+    #pragma unroll
+    for (int p = 0; p < 16; ++p) {
+        float value[2];
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int src = 16 * r + p;
+            const auto* qs = w[src / 8].qs;
+            const float scale = __shfl_sync(~0u, gain, src);
+            if constexpr (std::is_same_v<T, IQ4XS>) {
+                const int key = (qs[16 * (p % 8) + lane % 16] >> (4 * (lane / 16))) & 15;
+                value[r] = scale * __shfl_sync(~0u, codebook, key);
+            } else {
+                const int code = (qs[32 * (p % 8 / 2) + lane] >> (4 * (p & 1))) & 15;
+                value[r] = __fmul_rn(scale, float(code)) - __shfl_sync(~0u, offset, src);
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < hits; ++i) {
+            const int key = order[i] < 0 ? order[0] : order[i];
+            const float v = x[key * 512 + p * 32 + lane];
+            sums[i][0] = fmaf(value[0], v, sums[i][0]);
+            sums[i][1] = fmaf(value[1], v, sums[i][1]);
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < hits; ++i) {
+        const float out = transpose_sum(sums[i], lane);
+        if (lane < 2 && i < count) y[order[i] * 2048 + lane] = out;
+    }
+}
+
 template<class T, bool gate, bool pairs>
 __global__ void verify(const unsigned char* w, const unsigned char* u, const float* x, float* y,
                        const Routes* top, const int* slots, int stride) {
@@ -168,11 +221,13 @@ __global__ void verify(const unsigned char* w, const unsigned char* u, const flo
     const int row = (pairs ? 2 : 1) * (blockIdx.x * blockDim.y + threadIdx.y);
     const size_t offset = size_t(slot) * stride + row * (gate ? 8 : 2) * sizeof(T);
     const T* bank = reinterpret_cast<const T*>(w + offset);
-    const T* up = gate ? reinterpret_cast<const T*>(u + offset) : nullptr;
+    [[maybe_unused]] const T* up = gate ? reinterpret_cast<const T*>(u + offset) : nullptr;
     auto dot = [&](auto hits) {
         constexpr int n = decltype(hits)::value;
-        if constexpr (pairs) pair<T,gate,n>(bank, up, x, y + row, order, count);
-        else apply<T,gate,n>(bank, up, x, y + row, order, count);
+        if constexpr (!pairs) apply<T,gate,n>(bank, up, x, y + row, order, count);
+        else if constexpr (std::is_same_v<T,IQ4XS> || std::is_same_v<T,Q4>)
+            down_pair<T,n>(bank, x, y + row, order, count);
+        else pair<T,gate,n>(bank, up, x, y + row, order, count);
     };
     if (count == 1) dot(std::integral_constant<int,1>{});
     else if (count == 2) dot(std::integral_constant<int,2>{});
@@ -247,15 +302,8 @@ void direct_iq(Encoding type, const void* weights, const void* up, const float* 
         using T = decltype(block);
         constexpr bool gate = decltype(fused)::value;
         const int stride = slot_bytes ? slot_bytes : 4096 * int(sizeof(T));
-        auto kernel = iq::verify<T,gate,false>;
-        int channels = 4;
-        if constexpr (std::is_same_v<T,detail::IQ3S> || std::is_same_v<T,detail::IQ3XXS> ||
-                      std::is_same_v<T,detail::IQ3P>) {
-            if (quartets) {
-                kernel = iq::verify<T,gate,true>;
-                channels = 8;
-            }
-        }
+        auto kernel = quartets ? iq::verify<T,gate,true> : iq::verify<T,gate,false>;
+        const int channels = quartets ? 8 : 4;
         const dim3 grid((gate ? 512 : 2048) / channels, 8 * n);
         kernel<<<grid, dim3(32,4), 0, stream>>>(
             static_cast<const unsigned char*>(weights), static_cast<const unsigned char*>(up),

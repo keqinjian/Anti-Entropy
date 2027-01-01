@@ -49,13 +49,14 @@ const nxApi = (() => {
                 ${copy('reasoningEfforts: ' + JSON.stringify(map), '复制 YAML 字段')}</details>`;
         }
         if (step === 2) {
-            const record = s.recent?.[0];
-            const seen = record && record.id !== watching?.id && svc.incarnation === watching?.service;
+            const incoming = (s.recent || []).filter(r => !watching?.seen.has(r.id));
+            const record = incoming[0];
+            const seen = record && svc.incarnation === watching?.service;
             return html`<p>在 DSH 新建聊天，选择刚保存的模型与思考等级，发一条短消息。这里会显示进入本步后，本机服务最近完成的一笔请求。</p>
                 <div class="api-receipt" role="status">${seen
-                    ? html`<b>${L.endings[record.reason] || record.reason}</b> 等级 ${record.reasoning_effort || '—'} · 思考 ${fmt.num(record.reasoning_tokens)} · 输出 ${fmt.num(record.output_tokens)} token`
+                    ? html`${incoming.length > 1 ? incoming.length + ' 笔新请求 · 最新 ' : ''}${fmt.short(record.id)} · <b>${L.endings[record.reason] || record.reason}</b> 等级 ${record.reasoning_effort || '—'} · 思考 ${fmt.num(record.reasoning_tokens)} · 输出 ${fmt.num(record.output_tokens)} token`
                     : svc.status !== 'ok' ? '请先启动服务并恢复接单。' : s.requests?.length ? '正在生成…' : '等待新请求…'}</div>
-                <p class="note">没有记录时，先核对端口和密钥。思考与正文共用输出上限。</p>`;
+                <p class="note">这里汇总所有客户端，请按请求 ID 核对。没有记录时请检查端口和密钥。</p>`;
         }
         const values = {base_url:url, model};
         return html`<p>选择 OpenAI 兼容提供商。Base URL 和模型 ID 见上方，API Key 单独填写。</p>
@@ -90,7 +91,7 @@ const nxApi = (() => {
             <section class="api-guide">${guide(s, url, model)}</section>`);
     }
     function observe(s) {
-        watching = {id:s.recent?.[0]?.id, service:s.service.incarnation};
+        watching = {seen:new Set(s.recent?.map(r => r.id)), service:s.service.incarnation};
     }
     async function changeKey(action) {
         if (pending || !nx.state) return;

@@ -721,7 +721,9 @@ struct Accelerator::Stage {
     const bool record;
     const bool parallel_decode,phased,fused;
     const bool packed_experts,packed_verify,pin_decode;
-    const bool iq_prefill,wide_attention,volta;
+    const bool iq_prefill;
+    const int attention_bytes;
+    const bool volta;
     // The second lane occupies the retired end of prefill scratch. Its
     // tensors are never lent out as cache slots (resident graph only).
     struct Peer {
@@ -833,7 +835,7 @@ struct Accelerator::Stage {
         pin_decode(p.graph && p.resident==layers && p.mtp && p.prefix_cache &&
                    route_bytes+2*slab>=256+3*(stack+width)*sizeof(float)),
         iq_prefill(info.iq_prefill && info.sm>=80),
-        wide_attention(p.window>=512 && gpu::prepare_attention()),
+        attention_bytes(p.window>=512 ? gpu::prepare_attention() : 0),
         volta(info.iq_prefill && info.sm==70) {
         if (volta && !gpu::has_volta_mma())
             throw std::runtime_error("Flash Boost on Volta requires a build including SM70");
@@ -1416,7 +1418,7 @@ struct Accelerator::Stage {
             timing.mark(stream,DecodeTiming::projection);
             gpu::attention(stream,work.qkvz,keys,values,work.selected,work.input,
                            s->qnorm[l],s->knorm[l],pos,n,cursor,
-                           pair || (n==1 && parallel_decode) ? work.output : nullptr,packed_verify && triple,wide_attention,
+                           pair || (n==1 && parallel_decode) ? work.output : nullptr,packed_verify && triple,attention_bytes,
                            storage,k,v);
             timing.mark(stream,DecodeTiming::attention);
         } else {

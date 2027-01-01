@@ -16,6 +16,64 @@ def hc(layer, candidate, us, exact=1):
 
 
 class KernelCalibration(unittest.TestCase):
+    def test_window_savings_require_same_output(self):
+        rows = [dict(hc(0, i, us), op="iq-win5", n=1024, m=12288, k=2048, graph=0, scratch=96 << 20)
+                for i, us in enumerate((110, 80))]
+        self.assertEqual(bench_ops.select_ops(rows, stable=True)[0]["saving_ns"], 30000)
+        rows[1]["exact"] = 0
+        self.assertEqual(bench_ops.select_ops(rows, stable=True)[0]["saving_ns"], 0)
+
+    def test_iq_prefill_gate_savings_require_sm80_and_exact_output(self):
+        rows = [dict(hc(0, i, us), op="iq-prefill-gate", n=2048, m=512, k=2048, graph=0, scratch=96 << 20)
+                for i, us in enumerate((700, 650))]
+        with tempfile.TemporaryDirectory() as folder:
+            for sm in (75, 80):
+                info = dict(capture=kernels.CAPTURE, binding=f"bunny-ops-v1/sm{sm}/test/123/123/0/build",
+                            runs=[dict(records=rows)])
+                table = Path(folder) / f"{sm}.ops"
+                bench_ops.write_ops(table, info)
+                expected = ["iq-prefill-gate-v1 512 2048 0 0 100663296 50000"] if sm >= 80 else []
+                self.assertEqual(table.read_text().splitlines()[1:], expected)
+        self.assertEqual(info["operators"]["iq-prefill-gate"]["n"], [2048])
+        rows[1]["exact"] = 0
+        self.assertEqual(bench_ops.select_ops(rows, stable=True)[0]["saving_ns"], 0)
+
+    def test_turing_cli_only_candidates(self):
+        mma, dp = "AE_TURING_MMA", "AE_TURING_Q5_DP4A"
+        card = dict(gpu=0, sm=75, turing_tensor_device=True)
+        flip = False
+
+        def sample(command, *, env, **kwargs):
+            self.assertNotIn("AE_QWEN_PROMPT_WINDOW", env)
+            if command[1] == "devices":
+                return subprocess.CompletedProcess(command, 0, json.dumps(dict(devices=[card])))
+            self.assertTrue(card["turing_tensor_device"] or mma not in env)
+            rows = len(command[-1].split(","))
+            row = dict(variant="iq3_xxs", prefill_window=512, prompt_tokens=rows, resident_expert_layers=4,
+                       expert_cache_slots=128, projection_cache_bytes=0, prefill_tps=250,
+                       output_ids=[int(flip and rows == 1002 and dp in env)] * 128,
+                       prefill_expert_rows=dict(i8x2=0, i8x3=512 if mma in env else 0),
+                       ttft_ms=rows * (3 if mma in env else 4), decode_tps=35 if dp in env else 30)
+            return subprocess.CompletedProcess(command, 0, b"", json.dumps(row).encode())
+
+        with (tempfile.TemporaryDirectory() as folder, patch.object(kernels.local_service, "check_benchmark_host"),
+              patch.object(kernels.Budget, "execute", staticmethod(sample))):
+            out = Path(folder)
+            def run():
+                return kernels.calibrate(Path(__file__), out, 0, out, vram_mib=13824, ram_mib=8192,
+                                         mode="turing", env={mma: "1", dp: "1", "AE_QWEN_PROMPT_WINDOW": "1"})
+            result = run()
+            self.assertEqual(result["status"], "candidate")
+            self.assertEqual([r["flags"] for r in result["runs"]],
+                             [{}, {dp:"1"}, {mma:"1"}, {mma:"1", dp:"1"}, {mma:"1", dp:"1"}, {}])
+            self.assertEqual(result["table"], "")
+            self.assertFalse((out / kernels.RECEIPT).exists())
+            self.assertNotIn("output_ids", (out / "turing.json").read_text())
+            card["turing_tensor_device"] = False
+            flip = True
+            self.assertEqual(run()["status"], "unchanged")
+            card["sm"] = 89
+            self.assertEqual(run()["status"], "unavailable")
 
     def test_nvcc_target_check_respects_explicit_compiler(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -49,6 +107,35 @@ class KernelCalibration(unittest.TestCase):
         self.assertTrue(bench_ops.panel_measurements(inputs, choices)[0]["faster"])
         panel[1]["exact"] = 0
         self.assertFalse(bench_ops.panel_measurements(inputs, choices)[0]["faster"])
+
+    def test_projection_choice_tracks_the_shipping_kernel_and_matrix(self):
+        rows = [dict(hc(layer, i, us), op='verify', m=m, k=2048)
+                for layer, m, times in [(0,12288,(50,40,41)), (3,8192,(50,45,39))]
+                for i, us in enumerate(times)]
+        choices = bench_ops.select_ops(rows, stable=True)
+        self.assertEqual([(c['static_path'], c['path']) for c in choices],
+                         [('joined','joined'), ('joined','wide')])
+        rows[-1]['exact'] = 0
+        choices = bench_ops.select_ops(rows, stable=True, verify_default=0)
+        self.assertEqual((choices[1]['static_path'], choices[1]['path']), ('split','joined'))
+
+    def test_iq_layout_savings_require_both_shapes_and_bitwise_parity(self):
+        rows = [dict(hc(0, i, us), op='iq-gate', n=n, m=512, k=2048)
+                for n, times in [(2, (10, 8.25)), (3, (10, 9.99))]
+                for i, us in enumerate(times)]
+        self.assertEqual(bench_ops.select_ops(rows[:-1], stable=True), [])
+        with tempfile.TemporaryDirectory() as folder:
+            info = dict(capture=kernels.CAPTURE, binding="bunny-ops-v1/sm89/test/123/123/0/build",
+                        runs=[dict(records=rows)])
+            table = Path(folder) / "iq.ops"
+            bench_ops.write_ops(table, info)
+            self.assertEqual(table.read_text().splitlines()[1:],
+                             ["iq-gate-v1 512 2 0 1 0 1750", "iq-gate-v1 512 3 0 1 0 0"])
+        rows[-1]["median_us"] = 10.5
+        self.assertEqual([c["saving_ns"] for c in bench_ops.select_ops(rows, stable=True)], [0, 0])
+        rows[-1]["median_us"] = 9.99
+        rows[-1]["exact"] = 0
+        self.assertEqual([c["saving_ns"] for c in bench_ops.select_ops(rows, stable=True)], [0, 0])
 
     def test_receipt_and_device_scope(self):
         binding = "bunny-ops-v1/sm89/test/123/123/0/build"
@@ -91,6 +178,19 @@ class KernelCalibration(unittest.TestCase):
             engine.write_bytes(b"mock")
             Path(result["table"]).write_text("tampered", encoding="ascii")
             self.assertFalse(kernels.verified_table(engine, receipt))
+
+    def test_panel_admission_is_per_shape_and_follows_the_device_default(self):
+        raw = [dict(hc(layer, 0, 10), n=n) for layer in (0, 3) for n in (2, 3)]
+        panels = [dict(hc(r["layer"], 0, 8 if r["n"] == 2 else 11), n=r["n"],
+                       retained=1, op="hc-panel") for r in raw]
+        with tempfile.TemporaryDirectory() as folder:
+            for sm in (70, 89):
+                info = dict(capture=kernels.CAPTURE, binding=f"bunny-ops-v1/sm{sm}/test/123/123/0/build",
+                            runs=[dict(records=raw, panels=panels)])
+                table = Path(folder) / f"{sm}.ops"
+                bench_ops.write_ops(table, info)
+                expected = ["hc-panel-f32-v1 260 2 1 1 0 0"] if sm == 70 else []
+                self.assertEqual(table.read_text().splitlines()[1:], expected)
 
     def test_specialization_is_a_separate_trial(self):
         def build(directory, unroll, **kwargs):

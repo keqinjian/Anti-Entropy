@@ -228,8 +228,10 @@ const nxDownload = (() => {
             const next = selected(nx.state.download);
             if (next.status !== 'ready' || parent() !== next.parent || nx.busy()) return;
             $('nx-modal').close();
-            nxDeploy.picked(next.folder);
-            location.hash = 'deploy';
+            if ($('nx-main').dataset.setup || nxQuick.professional()) {
+                nxDeploy.picked(next.folder);
+                location.hash = 'deploy';
+            } else nxQuick.pick(next.folder, next);
         };
         render(s);
     }

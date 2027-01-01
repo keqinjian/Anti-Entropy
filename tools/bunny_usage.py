@@ -11,6 +11,7 @@ COUNTERS = ("requests", "fresh_tokens", "cached_tokens", "decode_steps", "prompt
             "verified_rows", "expert_h2d_bytes", "expert_prefill_bytes")
 LOAD_COUNTERS = ("loads", "load_ms", "initial_first_ms", "initial_decode_ms")
 HOST_COUNTERS = ("expert_cpu_prefill", "expert_cpu_wire_bytes")
+VERIFY = ("verify_two", "verify_three")
 LIFETIME = ("requests", "model_first_ms", "decode_ms")
 DEMAND = "expert_demand_bytes"
 EMPTY = (0, 0, 0, 0, 0)
@@ -31,6 +32,8 @@ def delta(current, previous):
             fields = COUNTERS + LOAD_COUNTERS if "loads" in new else COUNTERS
             if "expert_cpu_prefill" in new:
                 fields += HOST_COUNTERS
+            if "verify_two" in new:
+                fields += VERIFY
             rows[name] = {k: new[k] - old.get(k, 0) for k in fields}
             if DEMAND in new:
                 rows[name][DEMAND] = [x-y for x,y in zip(new[DEMAND], old.get(DEMAND, EMPTY))]
@@ -57,7 +60,14 @@ def combine(history, fresh):
             continue
         old, new = history.get(name, {}), fresh.get(name, {})
         fields = COUNTERS + HOST_COUNTERS if "expert_cpu_prefill" in old or "expert_cpu_prefill" in new else COUNTERS
+        if "verify_two" in old or "verify_two" in new:
+            fields += VERIFY
         row = result[name] = {k:old.get(k, 0)*retain + new.get(k, 0) for k in fields}
+        if "verify_two" in row:
+            # Older snapshots have no window counters. Don't turn those
+            # requests into evidence for zero verification work.
+            row["verify_requests"] = sum(r.get("verify_requests", r["requests"])*scale
+                                         for r, scale in ((old, retain), (new, 1)) if "verify_two" in r)
         if DEMAND in old or DEMAND in new:
             row[DEMAND] = [x*retain+y for x,y in zip(old.get(DEMAND, EMPTY), new.get(DEMAND, EMPTY))]
         left, right = lifecycle(old), lifecycle(new)
@@ -93,7 +103,10 @@ def summary(buckets):
         return {}
     sums = {k: sum(r[k] for r in buckets.values()) for k in COUNTERS}
     n = sums["requests"]
-    return dict(**load_summary(buckets), mean_fresh=sums["fresh_tokens"]/n, mean_steps=sums["decode_steps"]/n,
+    measured = [r for r in buckets.values() if "verify_two" in r]
+    samples = sum(r.get("verify_requests", r["requests"]) for r in measured)
+    widths = {k:sum(r[k] for r in measured)/samples for k in VERIFY} if samples else {}
+    return dict(**load_summary(buckets), **widths, mean_fresh=sums["fresh_tokens"]/n, mean_steps=sums["decode_steps"]/n,
                 follow_fraction=count({k:v for k,v in buckets.items() if k.startswith("follow")})/n,
                 prompt_fraction=sums["prompt_ms"]/(sums["prompt_ms"] + sums["decode_ms"]),
                 mean_first_ms=sums["model_first_ms"]/n, decode_tps=1000*sums["decode_steps"]/sums["decode_ms"])

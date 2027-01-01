@@ -118,7 +118,7 @@ class Stage {
     uint64_t rows_revision_=0;
     Dense dense_;
     const PrefillSchedule schedule_;
-    const bool slot_mma_,iq_quartets_,turing_q5_dp4a_;
+    const bool slot_mma_,iq_quartets_,iq_down_strip_,turing_q5_dp4a_;
     const bool volta_decode_,direct_slots_;
     const bool tiled_attention_;
     const int first_sparse_mma_;
@@ -390,8 +390,8 @@ class Stage {
         const int targets=prompts.empty()?n:prompts.front()->offset;
         const int group_steps=group.empty()?0:targets/int(group.size());
         const bool verify=prompts.empty() && !OperatorProbe::active && !distinct &&
-            (group.empty() ? start<0 && n<=4 : sm_>=80) &&
-            input_plan_.allows(i%4==3,n);
+            (!group.empty() || (start<0 && n<=4)) &&
+            input_plan_.allows(i%4==3,n,!group.empty());
         clock_.mark(s);
         if (i%4==3) {
             auto& a=l.attention;
@@ -407,7 +407,7 @@ class Stage {
                 a.q.format==Encoding::Q8x4 && a.k.format==Encoding::Q8_0 && a.v.format==Encoding::Q8_0 &&
                 a.iq.format==Encoding::BF16 && a.ik.format==Encoding::BF16 &&
                 verify_input::project({a.q.data,a.k.data,a.v.data,a.iq.data,a.ik.data},w.x,
-                                      {w.q,w.k,w.v,state_.index_q,ik},n,s);
+                                      {w.q,w.k,w.v,state_.index_q,ik},n,s,input_plan_);
             if (!joined) {
                 a.q(w.x,w.q,s,n);
                 clock_.projection(a.q,n);
@@ -472,16 +472,16 @@ class Stage {
             }
             const bool joined=verify &&
                 a.qkvz.format==Encoding::Q8x4 && a.ba.format==Encoding::Q8_0 &&
-                verify_input::project({a.qkvz.data,a.ba.data},w.x,{q,k},n,s);
+                verify_input::project({a.qkvz.data,a.ba.data},w.x,{q,k},n,s,input_plan_);
             if (!joined && !distinct) {
                 const auto& p=a.qkvz;
                 // PLE has finished. GDN scratch follows both QKVZ and attention
                 // in the arena and the recurrence reuses it on this stream.
-                if (iq_quartets_ && (plan_.volta_decode(sm_) || turing_q5_dp4a_) &&
-                    n<=3 && p.format==Encoding::Q5_K &&
-                    p.cols==2048 && p.rows==12288 && !p.verify)
-                    volta_q5_qkvz(p.data,w.x,q,n,w.gdn,s);
-                else p(w.x,q,s,n);
+                if (iq_quartets_ && (plan_.volta_decode(sm_) || turing_q5_dp4a_) && n<=3 && p.format==Encoding::Q5_K &&
+                    p.cols==2048 && p.rows==12288) {
+                    const bool cached=p.verify && (plan_.q5_mask&(1u<<n));
+                    volta_q5_qkvz(cached ? p.verify : p.data,w.x,q,n,w.gdn,s,cached);
+                } else p(w.x,q,s,n);
             }
             clock_.projection(a.qkvz,distinct ? distinct : n);
             if (!joined) a.ba(w.x,k,s,n);
@@ -587,6 +587,16 @@ class Stage {
         const bool slot_route=direct_slots_ && cache && n>=2 && n<=3 &&
                               bank[0].format==Encoding::Q6_K && path.math==RoutedMath::fp32;
         const bool direct_iq_rows=iq_panel && n<=4 && !probe;
+        const bool paired_iq=iq_panel && slots_mma && !streamed;
+        const bool short_q6=n>=2 && n<=16 && bank[0].format==Encoding::Q6_K && bank[1].format==Encoding::Q6_K;
+        if (auto* observer=OperatorProbe::observer) {
+            const char* storage=panel?"panel":pull?"pull":cache?"slots":streamed?"stream":"resident";
+            const char* impl=direct_iq_rows?(iq_quartets_?"direct-iq-quartet":"direct-iq"):
+                paired_iq?"paired-iq":volta?"volta-q6x4":
+                packed?(direct?"direct-q6x4":"grouped-q6x4"):slot_route?"direct-slots":
+                short_q6?"gated-q6":n==1?"matvec":slots_mma?"slot-mma":"grouped";
+            observer->dispatch(layer,n,bank[0].format,bank[2].format,path.math,storage,impl);
+        }
         int* offsets=(direct && n>1) || slot_route || direct_iq_rows ? nullptr : w.offsets;
         if (n>1 && offsets) group_routes(w.top,n,offsets,w.order,w.scores,s);
         clock_.mark(s);
@@ -622,13 +632,15 @@ class Stage {
             direct_iq(bank[0].format,cache?cache->projection(0):bank[0].data,
                       cache?cache->projection(1):bank[1].data,w.x,w.hidden,n,w.top,
                       cache?w.slots:nullptr,s,cache?cache->slot_bytes():0,iq_quartets_);
-        } else if (iq_panel && slots_mma && !packed && !cache && !streamed) {
-            path.iq_gate_up(bank[0].format,bank[0].data,bank[1].data,w.x,w.hidden,n,w.offsets,w.order,s);
+        } else if (paired_iq) {
+            const bool use_mma=n>=2048 && !panel && l.gate_panel[0];
+            path.iq_gate_up(bank[0].format,bank[0].data,bank[1].data,w.x,w.hidden,n,w.offsets,w.order,s,
+                            use_mma?l.gate_panel[0]:nullptr,use_mma?l.gate_panel[1]:nullptr);
         } else if (volta) {
             volta_q6x4(bank[0].data,bank[1].data,w.x,w.hidden,n,w.top,s);
         } else if (packed) {
             path.gate(bank[0].data,bank[1].data,w.x,w.hidden,w.up,n,w.top,offsets,w.order,s);
-        } else if (n>=2 && n<=16 && bank[0].format==Encoding::Q6_K && bank[1].format==Encoding::Q6_K) {
+        } else if (short_q6) {
             if (cache && !pull) {
                 cache->stage(layer,0,s);
                 cache->stage(layer,1,s);
@@ -644,16 +656,18 @@ class Stage {
             if (!slots_mma) swiglu(w.hidden,w.up,n*4096,s);
         }
         clock_.mark(s);
-        if (packed && defer && !cache && !fork &&
-            path.down_update(bank[2].data,w.hidden,w.routed,n,w.top,offsets,w.order,
+        if ((packed || (paired_iq && iq_down_strip_)) && defer && !cache && !fork &&
+            path.down_update(bank[2].format,bank[2].data,w.hidden,w.routed,n,w.top,offsets,w.order,
                              w.x,w.shared,w.shared_score,s)) {
             clock_.mark(s,1);
             return;
         }
         if (direct_iq_rows) {
             if (cache && !pull) cache->stage(layer,2,s);
+            const unsigned pairs=bank[2].format==Encoding::Q4_K ? plan_.q4_pairs :
+                                 bank[2].format==Encoding::IQ4_XS ? plan_.iq4_pairs : ~0u;
             direct_iq(bank[2].format,cache?cache->projection(2):bank[2].data,nullptr,w.hidden,w.routed,
-                      n,w.top,cache?w.slots:nullptr,s,cache?cache->slot_bytes():0,iq_quartets_);
+                      n,w.top,cache?w.slots:nullptr,s,cache?cache->slot_bytes():0,iq_quartets_ && (pairs&(1u<<n)));
         } else if (volta) volta_q6x4(bank[2].data,nullptr,w.hidden,w.routed,n,w.top,s);
         else if (packed) path.down(bank[2].data,w.hidden,w.routed,n,w.top,offsets,w.order,s);
         else project(2,w.hidden,w.routed);
@@ -714,14 +728,14 @@ class Stage {
         }
     }
     void backbone(int start,int n,Slots group={},Rows prompts={},SharedFork* fork=nullptr,bool ahead=false,
-                  int skip=0,int outputs=1,const int* tokens=nullptr) {
+                  int skip=0,int outputs=1,const int* tokens=nullptr,int trace_start=-1) {
         const auto* trial=solo_ && outputs==n && n>1 && group.empty() && prompts.empty()?&journal_:nullptr;
         const int begin=plan_.segment.begin+skip;
         const int end=plan_.segment.end-keys_only(n,outputs);
-        clock_.begin(n);
+        clock_.begin(n,trace_start>=0);
         layer_range(begin,end,start,n,group,prompts,fork,trial,ahead,tokens);
         if (end<plan_.segment.end) append_last(start,n);
-        clock_.finish(device_,begin,plan_.segment.end,start,n);
+        clock_.finish(device_,begin,plan_.segment.end,trace_start>=0 ? trace_start : start,n);
     }
     void record_backbone(Graph& graph,int start,int n,Slots group={}) {
         // Matrix::operator() enters the stream-bound SGEMM workspace at
@@ -753,7 +767,11 @@ public:
         const auto c=cache_->meter();
         return cache_->bytes+(plan_.mixed ? c.packed_bytes : (3*c.loads-2*c.host_gates-c.down_hits)*expert_bytes);
     }
-    uint64_t shadow() const { return cache_?cache_->meter().swaps*3*expert_bytes:0; }
+    uint64_t shadow() const {
+        if (!cache_) return 0;
+        const auto c=cache_->meter();
+        return plan_.mixed ? c.packed_reuse : c.swaps*3*expert_bytes;
+    }
     uint64_t down_hits() const { return cache_?cache_->meter().down_hits:0; }
     uint64_t cpu_picks() const { return cache_?cache_->cpu_picks+cache_->meter().host_gates:0; }
     uint64_t cpu_gate_batches() const { return cache_?cache_->meter().gate_batches:0; }
@@ -769,6 +787,7 @@ public:
           schedule_(prefill_schedule(req.matmul)),
           slot_mma_(stream_boost(req.matmul,"AE_Q6_STREAM_MMA")),
           iq_quartets_(plan_.mixed && stream_boost(req.matmul)),
+          iq_down_strip_(a.sm>=80 && plan_.mixed && stream_boost(req.matmul,"AE_IQ_DOWN_STRIP")),
           turing_q5_dp4a_(a.sm==75 && iq_quartets_ && [] {
               const char* value=std::getenv("AE_TURING_Q5_DP4A");
               return value && std::strcmp(value,"1")==0;
@@ -1739,7 +1758,12 @@ public:
         } else if (replayable && n<=verify_count_ && lane_->verify[n-1] && (!solo_ || outputs==n)) {
             position_=pos;
             check(cudaMemcpyAsync(w.position,&position_,sizeof(int),cudaMemcpyHostToDevice,stream_));
-            clock_.launch(lane_->verify[n-1],stream_,pos,!incoming && !outgoing && outputs==n ? n : 0);
+            const bool local=!incoming && !outgoing && outputs==n;
+            // Use the graph's position pointer, projection policy and shared
+            // branch when collecting per-layer events outside capture.
+            if (local && clock_.trace_short(n))
+                backbone(-1,n,{},{},shared_fork_.get(),false,0,n,nullptr,pos);
+            else clock_.launch(lane_->verify[n-1],stream_,pos,local ? n : 0);
         } else backbone(pos,n,{},{},nullptr,next>0,skip,outputs,
                         !incoming && images_.empty() ? history.last(n).data() : nullptr);
         if (next) {

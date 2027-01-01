@@ -20,7 +20,7 @@ struct BunnySweep {
 
     void measure(const char* op,int n,int m,int k,int calls,std::vector<Trial>& trials,
                  float* dst,size_t count,std::span<const float> reference={}) const {
-        const bool graph=calls>1;
+        const bool graph=calls>1 || std::string_view(op)=="verify";
         const size_t guard=graph ? 32 : 64*m;
         measure_trials(trials,dst,rounds,stream);
         std::vector<float> first;

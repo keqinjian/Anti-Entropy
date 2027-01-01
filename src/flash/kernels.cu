@@ -1663,19 +1663,27 @@ void pack_rank(cudaStream_t s,Byte* weights,int rows) {
     stripe_rank<<<stack*rows/2048,256,0,s>>>(reinterpret_cast<BF*>(weights));
 }
 
+template<class T>
+static void configure_window(int bytes) {
+    using namespace prefill_attention;
+    const auto kernel=bytes==full_bytes ? run<false,T> : run<true,T>;
+    cuda::check(cudaFuncSetAttribute(kernel,cudaFuncAttributeMaxDynamicSharedMemorySize,bytes));
+}
+
 // Attribute changes belong to stage initialization, outside captured graphs.
-bool prepare_attention() {
+int prepare_attention() {
     int device,bytes;
     cuda::check(cudaGetDevice(&device));
     cuda::check(cudaDeviceGetAttribute(&bytes,cudaDevAttrMaxSharedMemoryPerBlockOptin,device));
-    constexpr int need=sizeof(prefill_attention::Window);
-    if (bytes<need) return false;
-    cuda::check(cudaFuncSetAttribute(prefill_attention::run<float>,cudaFuncAttributeMaxDynamicSharedMemorySize,need));
-    cuda::check(cudaFuncSetAttribute(prefill_attention::run<PrefixHalf>,cudaFuncAttributeMaxDynamicSharedMemorySize,need));
-    cuda::check(cudaFuncSetAttribute(prefill_attention::run<__half>,cudaFuncAttributeMaxDynamicSharedMemorySize,need));
-    cuda::check(cudaFuncSetAttribute(prefill_attention::run<PackedI8>,cudaFuncAttributeMaxDynamicSharedMemorySize,need));
-    cuda::check(cudaFuncSetAttribute(prefill_attention::run<kv_i8::Prefix>,cudaFuncAttributeMaxDynamicSharedMemorySize,need));
-    return true;
+    using namespace prefill_attention;
+    if (bytes<compact_bytes) return 0;
+    const int need=bytes>=full_bytes ? full_bytes : compact_bytes;
+    configure_window<float>(need);
+    configure_window<PrefixHalf>(need);
+    configure_window<__half>(need);
+    configure_window<PackedI8>(need);
+    configure_window<kv_i8::Prefix>(need);
+    return need;
 }
 
 void prepare_packed_output() {
@@ -2082,7 +2090,7 @@ void mix(cudaStream_t s,cuda::Dense& dense,const Tables* t,Branch branch,float* 
 }
 void attention(cudaStream_t s,float* q,float* keys,float* values,const int* selected,float* output,
                const float* qnorm,const float* knorm,int pos,int n,const int* cursor,float* scratch,
-               bool share_keys,bool wide,KvStorage storage,const float* fresh_k,const float* fresh_v) {
+               bool share_keys,int window_bytes,KvStorage storage,const float* fresh_k,const float* fresh_v) {
     const auto run=[&](auto* key,auto* value,const float* raw_k,const float* raw_v) {
         rotate<<<dim3((qheads+kvheads)/2,n),dim3(16,2),0,s>>>(
             q,key,value,qnorm,knorm,pos,cursor,raw_k,raw_v);
@@ -2091,9 +2099,11 @@ void attention(cudaStream_t s,float* q,float* keys,float* values,const int* sele
                 score_token<false,4,64><<<dim3((stride+63)/64,qheads/4,n),128,0,s>>>(q,key,selected,pos,cursor,scratch);
             else score_token<><<<dim3((stride+127)/128,qheads,n),128,0,s>>>(q,key,selected,pos,cursor,scratch);
             verify_values<<<dim3(head/32,qheads/4,n),128,0,s>>>(q,value,selected,pos,cursor,scratch,output);
-        } else if (wide && n>=512 && !cursor) {
-            prefill_attention::run<<<n*kvheads,head,sizeof(prefill_attention::Window),s>>>(
-                q,key,value,selected,output,pos);
+        } else if (window_bytes && n>=512 && !cursor) {
+            if (window_bytes==prefill_attention::compact_bytes)
+                prefill_attention::run<true><<<n*kvheads,head,window_bytes,s>>>(q,key,value,selected,output,pos);
+            else
+                prefill_attention::run<false><<<n*kvheads,head,window_bytes,s>>>(q,key,value,selected,output,pos);
         } else if (n>=12) attend<4><<<n*qheads/4,head,0,s>>>(q,key,value,selected,output,pos,cursor);
         else attend<1><<<n*qheads,head,0,s>>>(q,key,value,selected,output,pos,cursor);
     };

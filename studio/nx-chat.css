@@ -1,0 +1,96 @@
+/* Runtime channel. Keep the composer in the first screen; reveal instrument panels on demand. */
+#v-runtime > .g { row-gap: 10px }
+#rt-svc { padding: 12px 18px; gap: 14px }
+#rt-svc .state b { font-size: 21px }
+#rt-svc .controls { max-width: 405px }
+#v-runtime[data-monitor="off"] #rt-svc:has([data-svc="drain"]) .rt-info { display: none }
+#rt-switch { gap: 6px; scroll-margin-top: calc(var(--top-h) + 12px) }
+#rt-switch [role="group"] { gap: 0 }
+#rt-switch [aria-pressed="true"] { background: var(--ink); color: var(--panel); border-color: var(--ink) }
+#rt-switch [aria-pressed="true"]::before { content: ""; width: 5px; height: 12px; background: var(--accent) }
+#rt-pulse { color: var(--ink2); letter-spacing: .06em }
+#rt-main { min-width: 0 }
+#v-runtime[data-monitor="off"] #rt-main { grid-column: 1 / -1 }
+#v-runtime[data-monitor="off"] #rt-budget { display: none }
+#rt-main .chat {
+    --inset: max(18px, (100% - 1000px) / 2);
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(126px, 1fr) auto;
+    height: auto;
+    min-height: 410px;
+    height: max(410px, 100dvh - 274px);
+    overflow: auto;
+}
+#rt-main .ph { padding: 12px 18px; border-bottom: 1px solid var(--line) }
+#rt-topic .check { margin: 0; gap: 7px; font-size: 12px }
+#rt-topic .check .current { font-weight: 700; color: var(--ink); box-shadow: 0 2px var(--accent) }
+#rt-topic .check span + span { border-left: 1px solid var(--line2); padding-left: 7px }
+#rt-thread {
+    padding: 14px var(--inset);
+    grid-template-columns: minmax(0, 1fr);
+    gap: 26px;
+    scroll-behavior: auto;
+}
+#rt-thread .empty { padding: 10px 0 }
+#rt-thread .turn, #rt-thread .body, #rt-thread .status { min-width: 0; overflow-wrap: anywhere }
+#rt-thread .who { flex-wrap: wrap; gap: 6px; overflow-wrap: anywhere }
+#rt-thread .msg .status { line-height: 1.6; color: var(--ink2) }
+#rt-thread .msg .row { row-gap: 4px }
+#rt-thread .msg.user .body { border-color: var(--hi) }
+.rt-code { margin: 10px 0; color: var(--term-ink); background: var(--term) }
+.rt-code > .row {
+    padding: 3px 6px 3px 14px;
+    background: color-mix(in srgb, var(--term-ink) 8%, transparent);
+    font: 600 11px var(--f-mono);
+}
+.rt-code .b { color: inherit }
+.rt-code pre { margin: 0 }
+.rt-code pre::before { display: none }
+.rt-code pre code { padding: 0; background: transparent; border: 0; font: inherit }
+#rt-form { padding: 12px var(--inset); gap: 8px; grid-template-columns: minmax(0, 1fr) }
+#rt-edit { font-size: 12px; color: var(--hi) }
+.rt-entry { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px }
+#rt-prompt { min-height: 58px; max-height: min(22dvh, 260px); font-size: 15px; resize: none }
+#rt-send-box .b { height: 100%; min-width: 98px }
+#rt-material { padding: 0; gap: 0; border: 0 }
+#rt-material.on { background: var(--panel2); box-shadow: inset 3px 0 var(--accent) }
+#rt-form .opts { gap: 6px 14px }
+#rt-sampling { min-width: 0; white-space: normal; overflow-wrap: anywhere }
+#rt-hint { display: flex; flex-wrap: wrap; gap: 2px 12px; color: var(--ink2); line-height: 1.5 }
+#rt-hint span + span { border-left: 1px solid var(--line2); padding-left: 12px }
+#rt-hint .warn { flex-basis: 100%; border: 0; padding: 0 }
+#rt-budget { margin-top: var(--gap) }
+
+@media (max-width: 1240px) {
+    #rt-side { order: 1; grid-template-columns: repeat(2, minmax(0, 1fr)) }
+    #rt-side .p:last-child { grid-column: 1 / -1 }
+    #rt-main { order: 2 }
+    #rt-svc .controls { max-width: 242px }
+    #rt-switch { position: sticky; top: var(--top-h); z-index: 4; background: var(--bg); padding: 3px 0 }
+}
+@media (max-width: 900px) {
+    #rt-switch { top: calc(var(--top-h) + 74px) }
+    #rt-main .chat { --inset: 12px; height: max(416px, 100dvh - 368px) }
+    #rt-main .ph { padding: 9px 12px; gap: 6px }
+    #rt-svc { grid-template-columns: auto minmax(0, 1fr); gap: 8px; padding: 10px 12px }
+    #rt-svc .controls { grid-column: 1 / -1; max-width: none; gap: 4px }
+    #rt-svc .meta h2 { font-size: 15px }
+    #rt-svc .state b { font-size: 17px }
+    #rt-svc .controls .lab { display: none }
+    #rt-form .opts { gap: 5px 10px }
+    #rt-form .opts .inline { gap: 5px }
+    #rt-prompt { font-size: 16px }
+    #rt-send-box .b { min-width: 0; padding-right: 9px; padding-left: 14px }
+}
+@media (max-width: 680px) {
+    #rt-side { grid-template-columns: minmax(0, 1fr) }
+    #rt-svc .endpoint, #rt-svc .meta .tag, #rt-svc .controls .ic { display: none }
+    #rt-svc .controls .b, #rt-form .opts .b { padding-inline: 6px }
+    #rt-topic { margin-left: auto }
+    #rt-pulse { font-size: 10px; letter-spacing: 0 }
+    #rt-form { padding-block: 9px }
+    #rt-send-box .ic { display: none }
+    #rt-hint { font-size: 11px; gap: 2px 8px }
+    #rt-hint span + span { padding-left: 8px }
+    #rt-thread .msg .b { padding: 5px 6px }
+}

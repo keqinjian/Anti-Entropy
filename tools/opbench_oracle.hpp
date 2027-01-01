@@ -29,10 +29,12 @@ public:
         const auto index=expert*tensor.dims[1]+channel;
         file.read(tensor.offset+index*raw.size(),raw.data(),raw.size());
         const auto* data=raw.data();
-        if (tensor.type=="Q6_K") {
-            for (size_t i=0;i<row.size();i+=256) q6_k(data+210*(i/256),row.data()+i);
-        } else if (tensor.type=="Q8_0") {
-            for (size_t i=0;i<row.size();i+=32) q8_0(data+34*(i/32),row.data()+i);
+        const auto codec=std::ranges::find(codecs,tensor.type,&Codec::name);
+        if (codec!=std::end(codecs)) {
+            if (row.size()%codec->width || row.size()/codec->width*codec->bytes!=raw.size())
+                throw std::runtime_error("unexpected reference row layout for "+tensor.name);
+            for (size_t i=0;i<row.size();i+=codec->width)
+                codec->decode(data+codec->bytes*(i/codec->width),row.data()+i);
         } else if (tensor.type=="BF16") {
             for (size_t i=0;i<row.size();++i) row[i]=std::bit_cast<float>(uint32_t(read16(data+2*i))<<16);
         } else if (tensor.type=="F16") {

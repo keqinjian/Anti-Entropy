@@ -61,7 +61,7 @@ const L = {
         drain:'排空请求', resume:'恢复接单', trial_plan:'预览试验', trial:'运行试验', activate:'应用策略', rollback:'撤回策略',
         learning:'本地学习', chat:'发送请求', cancel:'取消任务', save_config:'保存配置', load_config:'载入配置',
         import_config:'导入偏好', delete_config:'删除配置', pick_weights:'选择权重',
-        check_weights:'核对权重', calibrate:'硬件标定', recommend:'比较方案', layout_trial:'分层实测',
+        check_weights:'核对权重', models:'更新模型库', calibrate:'硬件标定', recommend:'比较方案', layout_trial:'分层实测',
         benchmark:'标准跑分', community:'社区经验', kernels:'算子标定', autonomy:'自动调优设置',
         check_update:'检查更新', install_update:'启动更新助手'},
     models: {'qwen4-35b-a3b':'Qwen4 35B A3B', 'ternary-bonsai-2.5-27b':'Bonsai 27B', 'ternary-bonsai-2-2b':'Bonsai 2B',
@@ -151,7 +151,7 @@ const nx = (() => {
     }
     function schedule() {
         clearTimeout(timer);
-        if (file && !transport()) return;
+        if ((file && !transport()) || (document.hidden && !callbacks.size && !busy())) return;
         const active = busy() || state?.requests?.length || ['running','pausing'].includes(state?.download?.status) || state?.service.status === 'loading';
         timer = setTimeout(sync, !state || document.hidden ? 5000 : active ? 500 : 2400);
     }
@@ -177,6 +177,7 @@ const nx = (() => {
             clearTimeout(timeout);
             if (controller === poll) poll = null;
         }
+        if (state) nxQuick.restore(state);
         for (const def of Object.values(views)) def.observe?.(state);
         const t = state?.task;
         // Studio exposes one task at a time. A second tab can replace a finished
@@ -234,9 +235,9 @@ const nx = (() => {
     }
 
     // ---------- chrome ----------
-    function notice(message) {
+    function notice(message, tone = 'err') {
         noticeText = message || '';
-        write('nx-notice', noticeText ? html`<div class="ban" data-tone="err">${ic('alert')}<div>${noticeText}</div>
+        write('nx-notice', noticeText ? html`<div class="ban" data-tone="${tone}">${ic(tone === 'ok' ? 'check' : 'alert')}<div>${noticeText}</div>
             <button class="nx-iconbtn" data-dismiss-notice aria-label="关闭提示">${ic('close')}</button></div>` : '');
     }
     function taskBar() {
@@ -258,15 +259,20 @@ const nx = (() => {
     function header() {
         const s = state;
         const link = $('nx-link');
-        link.title = s?.capabilities.update ? '本机连接与诊断 · 检查更新' : '本机连接与诊断';
+        link.title = transport() && !file ? '退出演练，返回本机工作台' :
+            s?.capabilities.update ? '本机连接与诊断 · 检查更新' : '本机连接与诊断';
         const err = s?.diagnostics?.find(d => d.level === 'error' && d.code !== 'cancelled');
         const demo = transport();
         link.dataset.tone = !s ? (issue ? 'err' : file ? 'muted' : 'busy') : err || s.service.status === 'error' ? 'err' : demo ? 'warn' : 'ok';
-        write('nx-link-text', !s ? (file ? '离线浏览' : issue ? '连接中断' : '正在连接') : demo ? '演示数据' : err ? '查看诊断' : '本机已连接');
+        write('nx-link-text', !s ? (file ? '离线浏览' : issue ? '连接中断' : '正在连接') :
+            demo ? (file ? '演示数据' : '演练 · 返回本机') : err ? '查看诊断' : '本机已连接');
         $('nx-refresh').hidden = file && !demo;
         if (!s) { write('nx-meta', ''); return; }
         const vram = s.devices.reduce((n, d) => n + (d.vram_bytes || 0), 0);
-        write('nx-meta', html`<span>GPU<b>${s.devices.length}</b></span><span>VRAM<b>${fmt.gib(vram)} GiB</b></span>
+        const total = s.capabilities.adapters?.length || 0;
+        const limited = total > s.devices.length;
+        const inventory = limited ? `CUDA 可见 ${s.devices.length} 张，驱动识别 ${total} 张，查看显卡模块` : '查看显卡与分配';
+        write('nx-meta', html`<button type="button" data-gpu-bay title="${inventory}" aria-label="${inventory}" class="${limited ? 'limited' : ''}">GPU<b>${s.devices.length}${limited ? '/' + total : ''}</b></button><span>VRAM<b>${fmt.gib(vram)} GiB</b></span>
             <span>RAM<b>${fmt.gib(s.host.ram_bytes)} GiB</b></span><span>CORES<b>${s.host.physical_cores ?? '—'}</b></span>
             <span>SVC<b>${L.serviceEn[s.service.status] || s.service.status}</b></span>
             <span class="ellipsis">ENGINE<b>${s.capabilities.engine || '未发现'}</b></span>`);
@@ -279,9 +285,10 @@ const nx = (() => {
             <div class="steps">
                 <div><b>01</b><span>在已构建的源码目录启动管理端，安装版运行 <code>bin\\ae-studio.ps1 -Open</code>。<code>python -B tools/studio_server.py --open</code></span></div>
                 <div><b>02</b><span>使用终端输出的一次性入口打开工作台。入口失效时，回到最初打开的浏览器刷新即可。</span></div>
-                <div><b>03</b><span>没有显卡也可以先看界面：在地址后加 <code>?demo</code> 进入演示数据。</span></div>
+                <div><b>03</b><span>还没准备好显卡或权重？先跟着高亮提示，练习从选模型到发送消息的完整流程。</span></div>
             </div>
             <div class="row">${file ? '' : html`<button class="b pri" data-retry>重新连接</button>`}
+                <a class="b pri" href="?demo&amp;lesson#deploy" target="_blank" rel="noopener">免下载演练 ${ic('arrow')}</a>
                 <a class="b" href="#archive">查看档案 ${ic('arrow')}</a>
                 <a class="b ghost" href="?demo#overview">演示数据</a></div>
         </div></div>`;
@@ -300,7 +307,11 @@ const nx = (() => {
             if (!node.nxMounted) { def.mount(node); node.nxMounted = true; }
             def.render(state);
         }
-        if (!state || view !== 'deploy') nxGuide.render(state);
+        if (!state || view !== 'deploy') {
+            nxGuide.render(state);
+            nxQuick.render(state);
+        }
+        nxModels.refresh(state);
         if (state) nxDownload.render(state);
         if ($('nx-modal').open) {
             renderUpdate();
@@ -309,6 +320,7 @@ const nx = (() => {
     }
     function route() {
         const page = location.hash.slice(1);
+        if (nxDemo.lesson && (!page || page === 'overview')) return nxDemo.leave();
         if (page === 'nx-main') return;
         if (aliases[page]) { location.replace('#' + aliases[page]); return; }
         view = pages.includes(page) ? page : 'overview';
@@ -513,6 +525,9 @@ const nx = (() => {
         const list = order.map(id => go(id, '前往 · ' + meta[id].title));
         list[order.indexOf('tuning')].keys += ' observatory benchmark community 观测站 跑分 报告 贡献';
         list.push(
+            {label:'模型库 · 选择本地权重', hint:'MODELS', keys:'library gguf 权重 文件夹', run:() => nxModels.open(), off:!state},
+            {label:'自动部署', hint:'AUTO', keys:'快速启动 一键', run:() => nxQuick.show('auto'), off:!state},
+            {label:'专业部署', hint:'CONFIG', keys:'手动配置 参数', run:() => nxQuick.show('pro'), off:!state},
             {label:'新手引导', hint:'GUIDE', keys:'guide setup tutorial 首次部署', run:nxGuide.begin, off:!state},
             {label:'刷新状态', hint:'SYNC', keys:'refresh sync', run:sync},
             {label:'重新探测设备', hint:'PROBE', keys:'probe gpu device', run:() => act('refresh'), off:!state || busy()},
@@ -600,15 +615,26 @@ const nx = (() => {
         node.onclick = () => { clearTimeout(timer); done(); };
     }
     // ---------- wiring ----------
-    $('nx-link').onclick = diagnostics;
+    $('nx-link').onclick = () => transport() && !file ? nxDemo.leave() : diagnostics();
     $('nx-cmd').onclick = openCommands;
     $('nx-palette').onclick = choosePalette;
     $('nx-fx').onclick = () => setFx(fx() === 'full' ? 'lite' : 'full');
     fxButton();
     $('nx-refresh').onclick = sync;
+    $('nx-meta').onclick = event => {
+        if (!event.target.closest('[data-gpu-bay]')) return;
+        const show = () => $('ov-bay')?.scrollIntoView({block:'start'});
+        if (view === 'overview') return show();
+        window.addEventListener('hashchange', show, {once:true});
+        location.hash = 'overview';
+    };
     $('nx-term-toggle').onclick = toggleTerm;
     window.addEventListener('hashchange', route);
-    document.addEventListener('visibilitychange', () => { if (!document.hidden) sync(); });
+    document.addEventListener('visibilitychange', () => {
+        document.documentElement.toggleAttribute('data-suspended', document.hidden);
+        if (document.hidden) schedule();
+        else sync();
+    });
     document.addEventListener('click', event => {
         const b = event.target.closest('button');
         if (!b) return;
@@ -630,11 +656,17 @@ const nx = (() => {
         if (event.altKey && /^[0-4]$/.test(event.key)) { event.preventDefault(); location.hash = order[Number(event.key)]; }
         if (event.key === '?' && !event.target.closest('input, textarea, select, [contenteditable]')) { event.preventDefault(); help(); }
     });
-    setInterval(() => write('nx-clock', fmt.clock()), 1000);
+    setInterval(() => { if (!document.hidden) write('nx-clock', fmt.clock()); }, 1000);
 
     return {
         register:(id, def) => { views[id] = def; },
-        start:() => { boot(); route(); sync(); },
+        start:() => {
+            if (transport() && !file) {
+                $('nx-link').removeAttribute('aria-haspopup');
+                document.documentElement.dataset.simulation = '';
+            }
+            boot(); route(); sync();
+        },
         get state() { return state; },
         get view() { return view; },
         file, act, busy, sync, paint, notice, modal, confirm, copy, log, download, apiKey, palette,

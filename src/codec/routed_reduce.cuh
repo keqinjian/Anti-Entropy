@@ -19,21 +19,24 @@ __global__ void reduce_strip(float2* output,const float2* shared,const float* sc
     output[col]=make_float2(y.x+v.x*a,y.y+v.y*a);
 }
 
-template<int limbs,int N>
-void reduce_down(const Tile* weights,const float* h,float* routed,int n,const Routes* top,
+template<int limbs,int N,class Bank>
+void reduce_down(const Bank* weights,const float* h,float* routed,int n,const Routes* top,
                  const int* offsets,const int* order,void* scratch,float* x,
                  const float* shared,const float* score,cudaStream_t stream) {
     // Alternate expert traversal so the next slice starts on hot rows.
     const int channels=n>2048 ? 128 : 256;
     auto* codes=static_cast<Codes<limbs>*>(scratch);
     auto* scales=reinterpret_cast<float*>(codes+n*16);
-    compress<512><<<n*4,dim3(32,4),0,stream>>>(h,codes,scales,order);
+    compress<512,limbs,false,std::is_same_v<Bank,Q4>><<<n*4,dim3(32,4),0,stream>>>(h,codes,scales,order);
     const dim3 grid(channels/64,256+n*8/N);
+    // Q6x4 packs sixteen 512-input rows per tile. Native rows use two
+    // 256-value blocks and keep the full expert pitch across strips.
+    constexpr bool packed=std::is_same_v<Bank,Tile>;
+    constexpr int stride=packed ? 0 : 4096*sizeof(Bank);
     for (int start=0;start<2048;start+=channels) {
-        // A Q6x4 tile holds sixteen 512-input channels. Advancing the base
-        // selects a contiguous slice within every expert, preserving its pitch.
-        grouped_int8<512,N,8,limbs><<<grid,dim3(32,8),0,stream>>>(
-            weights+start/16,nullptr,codes,scales,routed,offsets,order,(start&channels)!=0);
+        const auto* strip=weights+(packed ? start/16 : start*2);
+        grouped_int8<512,N,8,limbs,Bank><<<grid,dim3(32,8),0,stream>>>(
+            strip,nullptr,codes,scales,routed,offsets,order,(start&channels)!=0,nullptr,false,stride);
         reduce_strip<<<n,channels/2,0,stream>>>(
             reinterpret_cast<float2*>(x+start),reinterpret_cast<const float2*>(shared+start),
             score,reinterpret_cast<const float2*>(routed),top);

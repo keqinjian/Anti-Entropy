@@ -591,6 +591,9 @@ void Dense::init(MatrixProfile profile) {
             if (count==128 && b.l2>=(64<<20)) b.join_from=option ? 2*panel : 4*panel;
         }
     }
+    // The guarded prefix uses the same HC Up geometry for IQ and Q6.
+    // Resolve the first Lt plan while binding weights, before any request.
+    if (b.join_from && profile.compressed_q8) b.recipe(8192,256,panel,8192,true);
     if (source_sm!=sm && !b.follow_ada) return;
     b.reference=reference;
     if (reference!=b.device) {

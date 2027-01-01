@@ -14,7 +14,7 @@ async function check(browser) {
     const click = selector => find(selector).click();
     const go = async view => {
         await click(`#nx-nav a[href="#${view}"]`);
-        await find('#v-' + view).waitFor();
+        await find('#v-' + view + ':not([hidden])').waitFor({state:'attached'});
     };
     const entry = pathToFileURL(join(__dirname, '..', 'studio', 'index.html'));
     await page.goto(entry.href + '?demo#runtime');
@@ -63,16 +63,41 @@ async function check(browser) {
     assert.equal(await find('#api-connection [data-copy]').count(), 0);
     await click('#nx-modal-close');
     await go('deploy');
+    await find('#nq-start').waitFor();
+    await click('#nq-library');
+    await find('#ml-search').fill('Qwen4');
+    await click('[data-ml-pick]');
+    await click('#nq-custom');
     await find('#dp-context').fill('16384');
+    await find('#nq-launch').waitFor();
+    await click('#nx-quick [data-mode=pro]');
+    assert.equal(await find('#dp-context').inputValue(), '16384');
     await go('overview');
+    const popup = page.waitForEvent('popup');
+    await click('#nx-guide a[href*="lesson"]');
+    const tutorial = await popup;
+    tutorial.setDefaultTimeout(6000);
+    tutorial.on('pageerror', e => errors.push(e.message));
+    const next = '[data-lesson=next]';
+    for (const selector of ['[data-pick=file]', '[data-go=check]', '#dp-grant-0', next, '[data-go=budget]',
+                            '[data-preset="0"]', '[data-go=preview]', next]) {
+        await tutorial.locator(selector).click();
+    }
+    await tutorial.locator('#ng-actions [data-go=start]').waitFor();
+    assert.equal(await tutorial.locator('#dp-max_tokens').inputValue(), '4096');
+    await tutorial.keyboard.press('Escape');
+    await tutorial.waitForURL(url => !url.search && url.hash === '#overview');
+    assert.equal(await tutorial.evaluate(() => nxDemo.active), false);
+    assert.ok(await tutorial.locator('#nx-lesson').isHidden());
+    await tutorial.close();
     await click('#ng-skip');
-    assert.equal(await find('[data-ov=start]').count(), 0);
+    assert.equal(await find('#nq-start').count(), 0);
     await go('runtime');
     assert.equal(await find('[data-rt-start]').count(), 0);
     await go('deploy');
     await click('#dp-undo');
     await go('overview');
-    await find('[data-ov=start]').waitFor();
+    await find('#nq-start').waitFor();
     await go('tuning');
     assert.doesNotMatch(await find('#tn-quick').innerText(), /undefined/);
     assert.deepEqual(errors, []);

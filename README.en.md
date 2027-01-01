@@ -24,6 +24,8 @@ We want **every researcher to have the freedom to shape their inference engine**
 
 Download the [Windows build (v0.1.0-preview)](https://github.com/keqinjian/Anti-Entropy/releases/download/v0.1.0-preview/Anti-Entropy-v0.1.0-preview-windows-x64.zip), [verify the download](docs/release-security.md#verify-release), extract the entire archive and double-click **`Install.cmd`**. The source archive builds locally. First use may require an internet connection. The installer asks before installing system components.
 
+**On main**, the interactive installer offers a desktop shortcut. Run `Install.cmd -Desktop -Shortcut` to build the desktop app from source and add the shortcut. Packages with `bin\AntiEntropy.exe` open Studio in a desktop window. Closing it keeps active services and downloads in the system tray. [Installation options](docs/preview.md)
+
 If your build includes **`Update.cmd`**, double-click it to update. You can also press **Ctrl+K** in Studio and search for **Update** (检查更新). The updater verifies the download and installs it alongside your current version. Your existing installation, weights and settings stay in place.
 
 To connect a client, open **运行 → API 接入** in Studio. Create a local key and copy the inference URL and model ID. The [DeepSeek Harness guide](docs/server.md#deepseek-harness-与控制台) walks you through reasoning levels and your first request.
@@ -32,7 +34,7 @@ Start with **Qwen4 35B A3B**. On first launch, use the setup guide to download w
 
 For a manual download, put both [Unsloth UD-Q6_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c/UD-Q6_K_XL) GGUF shards in one directory. Together they occupy 48.63 GiB, including the Q8_0 embedding table. Select the directory under **Deploy** (部署) or drag it onto `Install.cmd`.
 
-Select your GPUs and resource limits, then click **Measure and recommend** (测量并推荐). Once the preview passes, click **Start service** (启动服务). On the **Run** (运行) page, press Ctrl+Enter to send a prompt. Save frequently used setups in the configuration library (配置库).
+Open **Model library** (模型库) on the home page, add a local folder, select a model and click **Start** (一键启动). Studio allocates resources and opens a conversation. Press Ctrl+Enter to send. Use **指定资源** to set GPU, memory and context limits or **专业配置** to adjust inference settings and save a preset.
 
 Run `.\Install.cmd -Doctor` to check your environment. If you already have Q6 weights, run `.\Install.cmd -QuickTune -Weights D:\models\Qwen4` for a [first tuning pass](docs/preview.md#tune). You can also [compare different VRAM budgets](docs/field.md).
 

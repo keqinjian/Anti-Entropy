@@ -2,6 +2,10 @@
 
 逆熵 v0.1.0 技术预览的项目许可见 [LICENSE](LICENSE)。下列第三方材料保留各自的署名和许可。本文末尾附有三份许可原文，可离线查阅。
 
+## 可选桌面端
+
+Windows 桌面程序静态链接 [Microsoft.Web.WebView2](https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.3537.50) 的加载器。随程序分发的 `WebView2/LICENSE.txt` 和 `WebView2/NOTICE.txt` 位于可执行文件旁。WebView2 Runtime 由系统单独提供。
+
 ## 源码中包含的材料
 
 | 材料 | 源码位置与处理 | 来源与许可 |

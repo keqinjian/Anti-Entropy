@@ -58,6 +58,7 @@ struct Choice {
 struct Table {
     std::string key;
     std::vector<Choice> choices;
+    IQGains iq;
     bool trace=false;
 };
 
@@ -69,10 +70,40 @@ Table parse_table(std::istream& in) {
         std::string op;
         Choice c{};
         if (!(in>>op>>c.m>>c.n>>c.retained>>c.graph>>c.scratch>>c.candidate)) return {};
-        if (op=="hc-packed4-f32-v1") {
+        if (op=="iq-prefill-gate-v1") {
+            if (c.m!=512 || c.n!=2048 || c.graph || c.retained || c.scratch!=96*1024*1024 || c.candidate<0)
+                return {};
+            table.iq.prefill_gate=c.candidate;
+            continue;
+        }
+        if (op.starts_with("iq-") && c.n==1024) {
+            if (c.graph || c.retained || c.scratch!=96*1024*1024 || c.candidate<0) return {};
+            if (op=="iq-win5-v1" && c.m==12288) table.iq.win5=c.candidate;
+            else if (op=="iq-win6-v1" && c.m==2048) table.iq.win6=c.candidate;
+            else if (op=="iq-half5-v1" && c.m==12288) table.iq.half5=c.candidate;
+            else if (op=="iq-half6-v1" && c.m==2048) table.iq.half6=c.candidate;
+            else return {};
+            continue;
+        }
+        if (op.starts_with("iq-")) {
+            const struct { const char* name; int rows; LayoutGain* gain; } fields[]={
+                {"iq-gate-v1",512,&table.iq.gate},{"iq-down-v1",2048,&table.iq.down},
+                {"iq-q5-v1",12288,&table.iq.q5},{"iq-q6-v1",2048,&table.iq.q6},
+                {"iq-q4-v1",2048,&table.iq.q4},{"iq-iq4-v1",2048,&table.iq.iq4}};
+            LayoutGain* gain=nullptr;
+            for (auto [name,rows,slot]:fields) if (op==name && c.m==rows) gain=slot;
+            if (!gain || (c.n!=2 && c.n!=3) || c.retained || !c.graph || c.scratch || c.candidate<0) return {};
+            (c.n==2 ? gain->two : gain->three)=c.candidate;
+            continue;
+        } else if (op=="hc-packed4-f32-v1") {
             if (c.m!=260 || (c.n!=2 && c.n!=3) || c.retained || c.scratch ||
                 c.candidate<hc_candidate::shared || c.candidate>hc_candidate::local ||
                 (c.candidate==hc_candidate::local && !hc_local())) return {};
+        } else if (op=="hc-panel-f32-v1") {
+            if (c.m!=260 || (c.n!=2 && c.n!=3) || !c.retained || !c.graph || c.scratch || c.candidate) return {};
+        } else if (op=="verify-input-f32-v1") {
+            if ((c.m!=8192 && c.m!=12288) || (c.n!=2 && c.n!=3) || c.retained || !c.graph || c.scratch ||
+                c.candidate<0 || c.candidate>(c.n==2 ? 2 : 1)) return {};
         } else if (op=="q8x4-digits3-v1") {
             if ((c.m!=8192 && c.m!=12288) || c.n<1024 || c.n>4096 ||
                 c.candidate<1 || c.candidate>5 || (c.candidate==1 && c.n%64)) return {};
@@ -94,16 +125,15 @@ Table read_table() {
     Table table;
     if (in && in.tellg()<=16384) table=parse_table(in.seekg(0));
     table.trace=std::getenv("AE_BUNNY_TRACE")!=nullptr;
-    if (table.trace && table.choices.empty())
+    if (table.trace && table.key.empty())
         std::fputs("ae.bunny status=rejected fallback=heuristic\n",stderr);
     return table;
 }
 
-const Table* current() {
+const Table* current(int device=-1) {
     static const Table table=read_table();
-    if (table.choices.empty()) return nullptr;
-    int device;
-    if (cudaGetDevice(&device)!=cudaSuccess) return nullptr;
+    if (table.key.empty()) return nullptr;
+    if (device<0 && cudaGetDevice(&device)!=cudaSuccess) return nullptr;
     thread_local int previous=-1;
     thread_local bool match=false;
     if (device!=previous) {
@@ -122,6 +152,7 @@ int select(int m,int n,bool retained,std::size_t scratch,cudaStream_t stream) {
     const bool graph=status==cudaStreamCaptureStatusActive;
     for (const auto& c:table->choices) {
         if (c.m!=m || c.retained!=retained || c.scratch!=scratch || c.graph!=graph) continue;
+        if (m!=260 && c.n<1024) continue; // Short input projections have a separate plan.
         // Separate exact verification shapes and partial tiles on either side of 2K.
         if (m==260 ? n!=c.n : ((n<=2048)!=(c.n<=2048) || (n%64==0)!=(c.n%64==0))) continue;
         if (table->trace)
@@ -135,8 +166,28 @@ int select(int m,int n,bool retained,std::size_t scratch,cudaStream_t stream) {
 
 void load() { current(); }
 
+IQGains iq_gains(int device) {
+    if (const auto* table=current(device)) return table->iq;
+    return {};
+}
+
 int hc(int n,cudaStream_t stream) {
     return select(260,n,false,0,stream);
+}
+
+int verify_input(int m,int n) {
+    if (const auto* table=current())
+        for (const auto& c:table->choices)
+            if (c.m==m && c.n==n) return c.candidate;
+    return -1;
+}
+
+unsigned hc_panel_rows(int device) {
+    unsigned rows=0;
+    if (const auto* table=current(device))
+        for (const auto& c:table->choices)
+            if (c.m==260 && c.retained) rows|=1u<<c.n;
+    return rows;
 }
 
 int q8(int m,int n,bool retained,std::size_t scratch,cudaStream_t stream) {

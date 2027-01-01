@@ -14,6 +14,19 @@ def observation(n, tokens):
 
 
 class UsageTest(unittest.TestCase):
+    def test_verification_windows(self):
+        from tools.studio_runtime import operator_env
+        old = dict(cold_long=observation(1, 1024))
+        self.assertNotIn("verify_two", usage.summary(old))
+        a = dict(cold_long=dict(observation(2, 1024), verify_two=2, verify_three=10))
+        b = dict(cold_long=dict(observation(3, 1024), verify_two=6, verify_three=18))
+        stats = usage.summary(usage.combine(a, usage.delta(b, a)))
+        upgraded = usage.summary(usage.combine(old, b))
+        self.assertEqual((upgraded["verify_two"], upgraded["verify_three"]), (2, 6))
+        self.assertNotIn("AE_BUNNY_DEMAND", operator_env("table", stats))
+        env = operator_env("table", dict(stats, enabled=True))
+        self.assertEqual(env["AE_BUNNY_DEMAND"], "1024 2 6")
+
     def test_removing_cpu_prefill_restores_whole_experts_on_the_link(self):
         stage = dict(gpu=0, begin=0, end=40, slots=100, cold_bytes=10**9)
         base = dict(expert_probe="q6", expert_full_bytes=4*10**9, expert_cache_bytes=3*10**9,

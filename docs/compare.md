@@ -1,5 +1,35 @@
 # Qwen4 单卡对照
 
+## 租用 CUDA 设备做第一轮验收
+
+用带 nvcc 的 Linux 开发镜像，准备 C++20 编译器、CMake 3.24+、ICU 开发文件和 Python 3。按目标架构编译，保留构建目录可做增量编译。CUDA 12.8、CMake 3.31、GCC 11.4 已在 RTX 3080 上验证。
+
+从本地已提交版本导出精简源码。换机时只需传这份包，另记下本地提交号。
+
+```sh
+git archive -o ae-smoke.tar.gz HEAD -- CMakeLists.txt cmake src include apps tools/bunny_local 'tools/*.cpp' 'tools/*.hpp' 'tools/*.cu' tools/cuda_smoke.sh 'tests/*.cpp' 'tests/*.hpp' 'tests/*.cu' 'tests/*.cuh' 'tests/*.cmake' LICENSE THIRD_PARTY_NOTICES.md
+```
+
+在远端独立目录解包。覆盖已有源码时用 `-m` 让构建系统看到新的头文件时间戳。若切换分支或改过结构体布局，使用新的构建目录。下例只用第 0 张卡，86 可替换为相应 SM 或 native。
+
+```sh
+tar -xmzf ae-smoke.tar.gz
+CUDA_VISIBLE_DEVICES=0 CMAKE_BUILD_PARALLEL_LEVEL=6 bash tools/cuda_smoke.sh 86 > sm86.json
+```
+
+六项检查通过后才输出 JSON，包含源码摘要、工具链、硬件型号、带宽与计算标定。记录与整模吞吐分开存放。下一步在远端就近准备固定版本的权重和公开输入，保持相同的上下文、并发、精度与 MTP 设置，分别计时装载、首轮、追问与解码。
+
+同区多机可复用一份已下载的模型。在完整源码目录执行，先确认共享盘已挂载。第一行在种子机执行，第二行在测试机执行。脚本只做本地文件读写，支持续传，按 Studio 清单校验 SHA-256，校验成功后才交付分片。Q6 换成 `--variant q6_k_xl` 并指定对应来源。
+
+```sh
+python3 tools/stage_weights.py ./weights /root/autodl-fs --variant iq3_xxs
+python3 tools/stage_weights.py /root/autodl-fs /root/autodl-tmp --variant iq3_xxs
+```
+
+跑分时指定本地数据盘中的模型目录。10 GiB 安培卡可对照 `q4-iq3-boost-9` 和 `q4-iq3-mapped-9`，后者需要约 10 GiB 锁页预算。24 GiB 卡可对照 `q4-iq3-boost-22` 和 `q4-boost-auto-22`，两者都是自动 MTP，Q6 会用到 CPU 专家。
+
+逐层对照使用独立的 `AE_LAYER_TIMING=ON` 构建。给两份 `ae run` 传同一串 `--tokens` 和 `--trace-input`，保存 stderr。执行 `python tools/prefill_profile.py iq.log --baseline q6.log --out paired.json`，输入 ID、窗口和分卡一致时可查看 `layer_delta_us`。设置 `AE_SHORT_SAMPLE=1` 可将本地两三行验证移出图重放，逐层诊断短窗。正式测速用普通构建。
+
 <a id="m5as"></a>
 
 ## M5as · 同一输入交给三套执行器

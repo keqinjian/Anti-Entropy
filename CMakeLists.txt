@@ -22,6 +22,10 @@ if(AE_SERVER OR AE_DS41)
 endif()
 include(CTest)
 include(GNUInstallDirs)
+option(AE_DESKTOP "Build the Windows x64 Studio application (WebView2)" OFF)
+if(AE_DESKTOP)
+  include(cmake/Desktop.cmake)
+endif()
 include(CMakePackageConfigHelpers)
 set(CMAKE_CXX_EXTENSIONS OFF)
 if(MSVC)
@@ -86,7 +90,10 @@ if(AE_CUDA)
   foreach(source IN ITEMS encoding.hpp matvec.cuh matvec.cu matvec.detail.cuh quant_k.detail.cuh ../flash/grids.hpp hc_packed.cuh verify_hc.cuh verify_output.cuh
                           dense.cu matrix_path.cuh q8_product.cuh winner.cu winner.cuh winner.detail.cuh winner_filter.cuh
                           ../flash/head_screen.cuh ../flash/draft_ops.cu ../flash/kernels.cu ../flash/stripe.cuh
-                          bunny_ops.cpp bunny_ops.hpp ../backends/warp.cuh ../../tools/bunny_local/hc.cuh)
+                          bunny_ops.cpp bunny_ops.hpp verify_input.cu verify_input.cuh short_panels.cuh
+                          batch.cu batch.cuh q5_dot.cuh q6_rows.cuh gated.cu routed_iq.cuh routed_iq_gate.cuh routed_iq_down.cuh routed_tensor.cu
+                          ../../tools/opbench_iq.hpp
+                          ../backends/warp.cuh ../../tools/bunny_local/hc.cuh)
     set(path "${CMAKE_CURRENT_SOURCE_DIR}/src/codec/${source}")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
     file(SHA256 "${path}" digest)
@@ -280,6 +287,8 @@ if(BUILD_TESTING)
     set_target_properties(ae_pagebench PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
     add_executable(ae_opbench EXCLUDE_FROM_ALL tools/opbench.cpp)
     target_link_libraries(ae_opbench PRIVATE ae_core)
+    add_executable(ae_flash_attention EXCLUDE_FROM_ALL tools/flash_attention.cpp)
+    target_link_libraries(ae_flash_attention PRIVATE ae_core)
     install(TARGETS ae_opbench RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}" OPTIONAL)
     if(AE_SERVER)
       target_link_libraries(ae_opbench PRIVATE ae_server)
@@ -295,11 +304,11 @@ if(BUILD_TESTING)
     add_executable(ae_bunny_split EXCLUDE_FROM_ALL tools/bunny_split.cpp)
     target_link_libraries(ae_bunny_split PRIVATE ae_core)
     set(ae_qwen_benchmarks ae_opbench ae_route_audit ae_prefill_eval ae_bunny_split)
-    add_custom_target(ae_benchmarks DEPENDS ${ae_qwen_benchmarks} ae_flash_eval ae_qwen_holdout)
+    add_custom_target(ae_benchmarks DEPENDS ${ae_qwen_benchmarks} ae_flash_eval ae_flash_attention ae_qwen_holdout)
     install(TARGETS ${ae_qwen_benchmarks}
       RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}" COMPONENT Benchmarks EXCLUDE_FROM_ALL)
     # Keep benchmark installs compatible with partial builds.
-    install(TARGETS ae_flash_eval ae_qwen_holdout
+    install(TARGETS ae_flash_eval ae_flash_attention ae_qwen_holdout
       RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}" COMPONENT Benchmarks OPTIONAL EXCLUDE_FROM_ALL)
   endif()
   if(AE_CUDA AND AE_REPLAY_DIR)

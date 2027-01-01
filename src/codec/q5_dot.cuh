@@ -51,11 +51,41 @@ __device__ __forceinline__ int centered(unsigned lo, unsigned hi, int g) {
     return int(((lo >> (4 * (g & 1))) & 0x0f0f0f0fu) | (((~hi >> g) & 0x01010101u) * 240u));
 }
 
-template<int N>
-__global__ void project(const Q5* __restrict__ w, const Input* __restrict__ x,
+// Column-major octets give each warp five contiguous reads per output.
+// Keep five bits per weight and expand only the group coefficients.
+struct Panel {
+    uint2 codes[5][32];
+    uint2 gain[8], bias[8];
+    float2 dm[8];
+};
+
+__device__ __forceinline__ int2 factors(const Q5& b, int g) {
+    const auto* s = reinterpret_cast<const unsigned*>(b.scales);
+    const int shift = 8 * (g & 3);
+    const unsigned a = s[0] >> shift, bmin = s[1] >> shift, pair = s[2] >> shift;
+    return make_int2(g < 4 ? a & 63 : (pair & 15) | ((a >> 2) & 48),
+                     g < 4 ? bmin & 63 : ((pair >> 4) & 15) | ((bmin >> 2) & 48));
+}
+
+__global__ void prepare(const Q5* w, Panel* panel) {
+    const int row = blockIdx.x, lane = threadIdx.x, g = threadIdx.y, block = lane / 4;
+    const auto& b = w[row * 8 + block];
+    auto& p = panel[row];
+    if (g < 5) p.codes[g][lane] = reinterpret_cast<const uint2*>(b.qs)[4*g + lane%4];
+    if (lane % 4 == 0) {
+        const int2 f = factors(b,g);
+        reinterpret_cast<unsigned char*>(&p.gain[block])[g] = f.x;
+        reinterpret_cast<unsigned char*>(&p.bias[block])[g] = f.y;
+        if (!g) p.dm[block] = make_float2(__half2float(b.d),__half2float(b.m));
+    }
+}
+
+template<int N, bool cached>
+__global__ void project(const void* __restrict__ weights, const Input* __restrict__ x,
                         float* __restrict__ y) {
     const int lane = threadIdx.x, row = 2 * (blockIdx.x * blockDim.y + threadIdx.y);
-    w += row * 8 + lane / 4;
+    const auto* w = cached ? nullptr : static_cast<const Q5*>(weights) + row * 8 + lane / 4;
+    const auto* panel = cached ? static_cast<const Panel*>(weights) + row : nullptr;
     int dot[N][2][digits]{};
     float correction[N][2]{};
     #pragma unroll
@@ -65,17 +95,26 @@ __global__ void project(const Q5* __restrict__ w, const Input* __restrict__ x,
         float offset[2];
         #pragma unroll
         for (int r = 0; r < 2; ++r) {
-            const auto& b = w[r * 8];
-            const auto* q = reinterpret_cast<const uint2*>(b.qs) + lane % 4;
-            const uint2 hi = q[0], lo = q[4 + 4 * (g / 2)];
-            codes[r] = make_int2(centered(lo.x, hi.x, g), centered(lo.y, hi.y, g));
-            // Read three aligned words instead of twelve individual bytes.
-            const auto* s = reinterpret_cast<const unsigned*>(b.scales);
-            const int shift = 8 * (g & 3);
-            const unsigned a = s[0] >> shift, bmin = s[1] >> shift, pair = s[2] >> shift;
-            gain[r] = g < 4 ? a & 63 : (pair & 15) | ((a >> 2) & 48);
-            const int m = g < 4 ? bmin & 63 : ((pair >> 4) & 15) | ((bmin >> 2) & 48);
-            offset[r] = 16.f * __half2float(b.d) * gain[r] - __half2float(b.m) * m;
+            uint2 hi,lo;
+            if constexpr (cached) {
+                const auto& p=panel[r];
+                hi=p.codes[0][lane];
+                lo=p.codes[1+g/2][lane];
+                const auto dm=p.dm[lane/4];
+                const auto a=p.gain[lane/4], b=p.bias[lane/4];
+                gain[r]=((g<4 ? a.x : a.y)>>(8*(g%4)))&255;
+                const int m=((g<4 ? b.x : b.y)>>(8*(g%4)))&255;
+                offset[r]=16.f*dm.x*gain[r]-dm.y*m;
+            } else {
+                const auto& b=w[r*8];
+                const auto* q=reinterpret_cast<const uint2*>(b.qs)+lane%4;
+                hi=q[0];
+                lo=q[4+4*(g/2)];
+                const auto f=factors(b,g);
+                gain[r]=f.x;
+                offset[r]=16.f*__half2float(b.d)*f.x-__half2float(b.m)*f.y;
+            }
+            codes[r]=make_int2(centered(lo.x,hi.x,g),centered(lo.y,hi.y,g));
         }
         #pragma unroll
         for (int t = 0; t < N; ++t) {
@@ -99,7 +138,8 @@ __global__ void project(const Q5* __restrict__ w, const Input* __restrict__ x,
             const int* p = dot[t][r];
             const float low = fmaf(float(p[2]), inverse_radix, float(p[1]));
             const float acc = fmaf(low, inverse_radix, float(p[0]));
-            v[r] = fmaf(acc, __half2float(w[r * 8].d) * x[t].scale[lane], correction[t][r]);
+            const float d = cached ? panel[r].dm[lane / 4].x : __half2float(w[r * 8].d);
+            v[r] = fmaf(acc, d * x[t].scale[lane], correction[t][r]);
         }
         const float result = transpose_sum(v, lane);
         if (lane < 2) y[t * 12288 + row + lane] = result;

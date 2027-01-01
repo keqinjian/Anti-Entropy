@@ -163,7 +163,7 @@ def benchmark_environment(visible, cores):
     env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID",
                CUDA_VISIBLE_DEVICES=",".join(map(str, visible)), OMP_NUM_THREADS=str(cores))
     # CLI-only experiments are not registered Bunny profiles.
-    for name in ("AE_TURING_MMA", "AE_TURING_Q5_DP4A", "AE_QWEN_PROMPT_WINDOW", "AE_TEST_EXPECT_TURING"):
+    for name in ("AE_TURING_MMA", "AE_TURING_Q5_DP4A", "AE_QWEN_PROMPT_WINDOW", "AE_TEST_EXPECT_TURING", "AE_BUNNY_DEMAND"):
         env.pop(name, None)
     return env
 

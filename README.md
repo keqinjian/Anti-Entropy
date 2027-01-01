@@ -24,6 +24,8 @@ C++20 / CUDA 本地推理引擎。可以混用不同型号的显卡，分别设�
 
 下载 [Windows 预编译包（v0.1.0-preview）](https://github.com/keqinjian/Anti-Entropy/releases/download/v0.1.0-preview/Anti-Entropy-v0.1.0-preview-windows-x64.zip)，[核对发布文件](docs/release-security.md#verify-release)后完整解压，双击 **`Install.cmd`**。源码包会在本机编译。首次使用可能需要联网，安装系统组件前会询问。
 
+**main 分支**　双击安装时可选择添加桌面快捷方式。从源码构建独立窗口并添加快捷方式，运行 `Install.cmd -Desktop -Shortcut`。含 `bin\AntiEntropy.exe` 的安装包默认打开桌面版。模型或下载仍在运行时，关闭窗口会收到托盘。[安装选项](docs/preview.md)
+
 带有 **`Update.cmd`** 的版本可以双击它更新，也可以在 Studio 按 **Ctrl+K** 搜索「检查更新」。新版校验后安装在同级目录，旧版、权重和配置都会保留。
 
 接入自己的客户端，在 Studio 打开 **运行 → API 接入**，创建密钥，复制推理地址和模型 ID。[DSH 接入指南](docs/server.md#deepseek-harness-与控制台)还会带你配置思考等级、验证第一条请求。
@@ -32,7 +34,7 @@ C++20 / CUDA 本地推理引擎。可以混用不同型号的显卡，分别设�
 
 手动下载时，请把 [Unsloth UD-Q6_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c/UD-Q6_K_XL) 的两片 GGUF 放在同一目录，共 48.63 GiB，已含 Q8_0 嵌入表。在「部署」页选择目录，或将目录拖到 `Install.cmd`。
 
-选好显卡和资源上限，点「测量并推荐」。预览通过后点「启动服务」，在「运行」页按 Ctrl+Enter 发送问题。常用部署可以保存到「配置库」。
+在首页打开**模型库**，添加本地目录，选中模型后点**一键启动**。Studio 自动分配资源并进入连续对话，按 Ctrl+Enter 发送。也可以在「部署 → 指定资源」限定显卡、内存和上下文，或打开「专业配置」调整推理参数、保存常用方案。
 
 想先检查环境，运行 `.\Install.cmd -Doctor`。已有 Q6 权重可用 `.\Install.cmd -QuickTune -Weights D:\models\Qwen4` 做[首次实测调优](docs/preview.md#tune)。想看自己的显卡在不同预算下如何取舍，可以[对照实测](docs/field.md)。
 

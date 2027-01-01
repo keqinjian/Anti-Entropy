@@ -1,6 +1,8 @@
 #pragma once
 #include "core/binary_file.hpp"
 #include "opbench_bunny.hpp"
+#include "opbench_iq.hpp"
+#include "opbench_verify.hpp"
 #include <memory>
 #include <set>
 
@@ -35,12 +37,13 @@ inline void embedding_slice(const Model& model,std::span<const int> ids,float* r
 // The activation is a proxy after layer zero. Use the production four-way
 // mixer and production tiled weights. Only the measured operator is timed.
 inline void calibrate_slices(const Model& model,std::span<const int> ids,const std::set<int>& layers,
-                             std::span<const int> shapes,int rounds,bool retain,bool both) {
+                             std::span<const int> shapes,int rounds,bool retain,bool both,int sm,bool iq_mma) {
     using namespace cuda;
     const int rows=int(ids.size());
     Stream stream;
     Buffer residual(ids.size()*8192*sizeof(float)),input(ids.size()*2048*sizeof(float));
     embedding_slice(model,ids,residual.data<float>(),stream);
+    bool probed_iq=false;
     for (const int layer:layers) {
         const auto blk="blk."+std::to_string(layer)+".";
         auto load=[&](const char* key,const char* type,std::vector<uint64_t> dims) {
@@ -60,7 +63,11 @@ inline void calibrate_slices(const Model& model,std::span<const int> ids,const s
                                           {up->data(),Encoding::Q8_0,256,8192}};
         BunnySweep sweep{layer,rows,rounds,stream,retain};
         for (int n:shapes) if (n<32) sweep.hc(hc,residual.data<float>(),n,true);
-        if (std::ranges::max(shapes)<32) continue;
+        const bool qsa=layer%4==3;
+        const char* main=qsa?"attn_q":"attn_qkv_gate";
+        const auto& type=model.find(blk+main+".weight").type;
+        const bool iq=!probed_iq && !qsa && type=="Q5_K" && rows>=6 && std::ranges::min(shapes)<=3;
+        if (!iq && type!="Q8_0") continue;
 
         constexpr int chunk=mix_q8_rows;
         Buffer scratch(qwen::Workspace(chunk).bytes);
@@ -68,13 +75,45 @@ inline void calibrate_slices(const Model& model,std::span<const int> ids,const s
         for (int i=0;i<rows;i+=chunk) {
             w.residual=residual.data<float>()+8192*i;
             w.x=input.data<float>()+2048*i;
-            qwen::mixer(hc,w,stream,chunk);
+            qwen::mixer(hc,w,stream,std::min(rows-i,chunk));
         }
-        const bool qsa=layer%4==3;
+        if (iq) {
+            iq_slices(model,sweep,input.data<float>(),shapes,sm,iq_mma);
+            probed_iq=true;
+            continue;
+        }
         const int m=qsa ? 8192 : 12288;
-        auto weights=load(qsa?"attn_q":"attn_qkv_gate","Q8_0",{2048,uint64_t(m)});
+        auto weights=load(main,"Q8_0",{2048,uint64_t(m)});
         pack_q8_tiles(weights->data(),m,stream);
         qwen::Matrix a{weights->data(),Encoding::Q8x4,2048,m};
+        const auto matches=[&](const char* key,const char* type) {
+            return model.find(blk+key+".weight").type==type;
+        };
+        const bool verify=qsa ? matches("attn_k","Q8_0") && matches("attn_v","Q8_0") &&
+                                 matches("indexer.q_proj","BF16") && matches("indexer.k_proj","BF16")
+                               : matches("ssm_beta_alpha","Q8_0");
+        if (verify && std::ranges::min(shapes)<=3) {
+            // Only the matrices consumed by joined verification are resident.
+            qwen::Layer view{};
+            std::vector<std::unique_ptr<Buffer>> tails;
+            auto tail=[&](const char* key,int height,Encoding type=Encoding::Q8_0) {
+                auto& b=tails.emplace_back(load(key,type==Encoding::BF16?"BF16":"Q8_0",{2048,uint64_t(height)}));
+                return qwen::Matrix{b->data(),type,2048,height};
+            };
+            if (qsa) {
+                view.attention.q=a;
+                view.attention.k=tail("attn_k",512);
+                view.attention.v=tail("attn_v",512);
+                view.attention.iq=tail("indexer.q_proj",512,Encoding::BF16);
+                view.attention.ik=tail("indexer.k_proj",128,Encoding::BF16);
+            } else {
+                view.recurrent.qkvz=a;
+                view.recurrent.ba=tail("ssm_beta_alpha",64);
+            }
+            w.x=input.data<float>();
+            for (int n:shapes) if (n<=3) measure_verify(layer,n,view,w,stream,rounds,sm,&sweep);
+        }
+        if (std::ranges::max(shapes)<32) continue;
         sweep.q8(a,input.data<float>(),shapes,true);
         if (both) {
             sweep.retain=false;

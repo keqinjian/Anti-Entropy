@@ -1,4 +1,7 @@
 #include "verify_input.cuh"
+#include "codec/bunny_ops.hpp"
+#include <cstdio>
+#include <cstdlib>
 #include "backends/memory.hpp"
 #include "backends/warp.cuh"
 #include "codec/short_panels.cuh"
@@ -64,7 +67,7 @@ __device__ __forceinline__ void wide(const Q8x4* w, const float* x, float* y, in
 // neither the 64-row BA nor the 128-row IK can become an isolated wave.
 template<int N, int M, bool qsa>
 __global__ void joined(Weights w, const float* x, Outputs y) {
-    if constexpr (!qsa && N == 2) {
+    if constexpr (!qsa && N == 2 && M == 1) {
         // Eight warps reuse both FP32 inputs. The triple keeps its
         // four-output register tile without this extra barrier.
         __shared__ float4 cache[1024];
@@ -101,49 +104,85 @@ struct Tile {
     static constexpr bool pair = !qsa && N == 2;
     static constexpr int M = pair ? 1 : N == 2 ? 2 : 4, warps = pair || N >= 6 ? 8 : 4;
 
-    static void launch(Weights w, const float* x, Outputs y, cudaStream_t s) {
+    static void launch(Weights w, const float* x, Outputs y, cudaStream_t s, bool wide_pair) {
         constexpr int aux = qsa ? 1664 : 64, rows = qsa ? 8192 : 12288;
         static_assert(aux % warps == 0); // A shared panel always gets a complete CTA.
-        joined<N, M, qsa><<<(aux + rows / M) / warps, dim3(32, warps), 0, s>>>(w, x, y);
+        constexpr int grid = (aux + rows / M) / warps;
+        if constexpr (N == 2) {
+            if (wide_pair) {
+                joined<N, 4, qsa><<<(aux + rows / 4) / 4, dim3(32, 4), 0, s>>>(w, x, y);
+                return;
+            }
+        }
+        joined<N, M, qsa><<<grid, dim3(32, warps), 0, s>>>(w, x, y);
     }
 
-    static unsigned eligible(int sm) {
-        constexpr unsigned bit = 1u << N;
-        if (sm == 89) return bit;
-        if (sm == 70) return N == 3 || (qsa && N == 2) ? bit : 0;
-        if (sm < 80) return 0;
-        // A wide register tile is useful only while the compiler keeps
-        // its sums on chip and a second block can hide the load latency.
+    template<bool wide_pair>
+    static int occupancy(int min_ptx) {
+        auto kernel = joined<N, wide_pair ? 4 : M, qsa>;
         cudaFuncAttributes attr{};
-        check(cudaFuncGetAttributes(&attr, joined<N, M, qsa>));
-        if (attr.ptxVersion < 80 || attr.localSizeBytes) return 0;
+        check(cudaFuncGetAttributes(&attr, kernel));
+        if (attr.ptxVersion < min_ptx || attr.localSizeBytes) return 0;
         int blocks;
-        check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, joined<N, M, qsa>, 32 * warps, 0));
-        return blocks >= 2 ? bit : 0;
+        check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel, 32 * (wide_pair ? 4 : warps), 0));
+        return blocks;
+    }
+
+    static void select(Plan& result, int sm, bool trial) {
+        if (sm < 70 || (sm == 75 && N > 3)) return;
+        // Measurements are specific to a matrix and a verification width.
+        // Compile capability and register pressure still gate every override.
+        const int measured = !trial && N <= 3 ? bunny::verify_input(qsa ? 8192 : 12288, N) : -1;
+        if (!trial && (measured == 0 || (sm == 75 && measured < 0))) return;
+        if (!trial && measured < 0 && sm == 70 && !qsa && N != 2 && N != 3 && N != 12) return;
+        const int ptx = sm >= 80 ? 80 : sm;
+        if (sm != 89 && occupancy<false>(ptx) < 2) return;
+        constexpr unsigned bit = 1u << N;
+        (qsa ? result.qsa : result.gdn) |= bit;
+        if constexpr (N == 2) {
+            if ((trial || measured == 2) && occupancy<true>(ptx) >= 2)
+                (qsa ? result.wide_qsa : result.wide_gdn) |= bit;
+        }
     }
 };
 
-template<bool qsa>
-unsigned eligible_rows(int sm) {
-    return Tile<2, qsa>::eligible(sm) | Tile<3, qsa>::eligible(sm) | Tile<4, qsa>::eligible(sm) |
-           Tile<6, qsa>::eligible(sm) | Tile<8, qsa>::eligible(sm) | Tile<12, qsa>::eligible(sm);
+template<int... N>
+void qualify(Plan& result, int sm, bool trial) {
+    (Tile<N,true>::select(result, sm, trial), ...);
+    (Tile<N,false>::select(result, sm, trial), ...);
 }
 
 template<int N>
-void route(Weights w, const float* x, Outputs y, cudaStream_t s) {
-    (w.v ? Tile<N,true>::launch : Tile<N,false>::launch)(w, x, y, s);
+void route(Weights w, const float* x, Outputs y, cudaStream_t s, Plan p) {
+    const bool wide_pair = (w.v ? p.wide_qsa : p.wide_gdn) & (1u << N);
+    (w.v ? Tile<N,true>::launch : Tile<N,false>::launch)(w, x, y, s, wide_pair);
 }
 }
 
-Plan plan(int sm) { return {eligible_rows<true>(sm), eligible_rows<false>(sm)}; }
+Plan trial_plan(int sm) {
+    Plan result{};
+    result.batch = sm >= 80 || sm == 70;
+    qualify<2,3,4,6,8,12>(result, sm, true);
+    return result;
+}
 
-bool project(Weights w, const float* x, Outputs y, int n, cudaStream_t s) {
+Plan plan(int sm) {
+    Plan result{};
+    result.batch = sm >= 80 || sm == 70;
+    qualify<2,3,4,6,8,12>(result, sm, false);
+    if (std::getenv("AE_BUNNY_TRACE"))
+        std::fprintf(stderr, "ae.bunny sm=%d op=verify_input qsa=%x gdn=%x wide_qsa=%x wide_gdn=%x\n",
+                     sm, result.qsa, result.gdn, result.wide_qsa, result.wide_gdn);
+    return result;
+}
+
+bool project(Weights w, const float* x, Outputs y, int n, cudaStream_t s, Plan p) {
     auto emit = n == 2 ? route<2> : n == 3 ? route<3> :
                 n == 4 ? route<4> : n == 6 ? route<6> :
                 n == 8 ? route<8> : n == 12 ? route<12> : nullptr;
     if (!emit || (reinterpret_cast<std::uintptr_t>(w.q) |
                   reinterpret_cast<std::uintptr_t>(x)) % 16) return false;
-    emit(w, x, y, s);
+    emit(w, x, y, s, p);
     return true;
 }
 }

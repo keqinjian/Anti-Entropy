@@ -5,7 +5,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from tools.studio_optimization import Optimization
-from tools.studio_runtime import Error
+from tools.studio_runtime import Error, QWEN
 
 
 class MaintenanceTest(TestCase):
@@ -25,6 +25,15 @@ class MaintenanceTest(TestCase):
     def serve(self):
         self.app.service = SimpleNamespace(incarnation="first", control=Mock(return_value=dict(acquired=True)))
         return self.app.service
+
+    def test_iq3_operator_sweep_is_independent_of_whole_model_trials(self):
+        self.tune.available = True
+        self.app.config["gpus"] = [dict(gpu=0)]
+        self.app.caps.update(model_id=QWEN, bunny_v2=True, quick=True)
+        self.app.plan.update(variant="iq3_xxs")
+        state = self.tune.state(self.app)
+        self.assertTrue(state["kernels"])
+        self.assertFalse(state["auto"])
 
     def test_opt_in_on_next_unload_runs_once(self):
         self.assertIsNone(self.tune.take(self.app))

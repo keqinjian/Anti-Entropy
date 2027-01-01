@@ -85,7 +85,8 @@ class Experiments(unittest.TestCase):
                         candidate=i, exact=1, us_1=i, us_2=i + .1, us_3=i - .1) for i in (1, 5)]
         d = dict(schema="ae.opbench.bunny/1", binding="bunny-ops-v1/sm89/private", rounds=3, layers=[3, 6],
                  capture="weight-slice-v1", contracts=observation.OP_CONTRACTS,
-                 runs=[dict(records=[*records, dict(records[1], layer=6, m=12288)])])
+                 runs=[dict(records=[*records, dict(records[1], layer=6, m=12288),
+                                     dict(op="iq-q5", candidate=1)])])
         report, = share.operators(d)
         self.assertEqual(observation.metrics(report)["saved_pct"], 80)
         self.assertNotIn("private", share.issue(report))

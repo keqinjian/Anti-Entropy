@@ -1,0 +1,51 @@
+/* Automatic tuning · Studio NX */
+#tn-setup, #tn-records, #tn-policy, #tn-advanced { container-type: inline-size; overflow-wrap: anywhere }
+:is(#tn-setup, #tn-records, #tn-policy, #tn-live) .ph { flex-wrap: wrap }
+#tn-setup .ph, #tn-records .ph { margin-bottom: 12px }
+#tn-advanced, #tn-records .trial { scroll-margin-block-start: calc(var(--top-h) + 72px) }
+#tn-setup .tn-lead {
+    position: relative;
+    margin: 0 0 16px;
+    padding: 16px 18px;
+    border-inline-start: 4px solid var(--accent);
+    background: linear-gradient(105deg, var(--panel2) 66%, transparent),
+                repeating-linear-gradient(-45deg, var(--line) 0 1px, transparent 1px 8px);
+}
+.tn-lead h3 { margin: 0; font: 700 clamp(19px, 3.6cqi, 27px)/1.35 var(--f-disp); letter-spacing: .02em }
+.tn-lead p { max-width: 44em; margin: 6px 0 0; color: var(--ink2); font-size: 13px }
+.tn-budget {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(158px, 100%), 1fr));
+    gap: 10px;
+    margin-block: 14px;
+}
+.tn-budget dt { font-size: 12px; color: var(--ink2) }
+.tn-budget dd { margin: 4px 0 0; font: 600 13px/1.5 var(--f-mono) }
+.tn-actions, .tn-book, #tn-full { margin-top: 14px }
+.tn-actions #tn-quick { padding: 10px 20px }
+.tn-actions #tn-last { margin-inline-start: auto }
+.tn-book { padding: 8px 12px; background: var(--panel2); border-left: 2px solid var(--line2) }
+#tn-full { border-block-start: 1px solid var(--line); padding-top: 6px }
+#tn-full > summary { font: 650 14px/1.4 var(--f-body); color: var(--ink); letter-spacing: .02em }
+#tn-full > summary > span { margin-inline-start: auto; font-size: 12px; color: var(--ink2); font-weight: 400 }
+#tn-full[open] > summary { margin-bottom: 8px }
+#tn-advanced > summary::before, #tn-full > summary::before { flex: none }
+#tn-records .trial:first-of-type { padding-top: 0 }
+#tn-records .trial:last-child { padding-bottom: 0 }
+.tn-compare { display: grid; gap: 9px; margin-block: 6px; padding: 12px 14px; background: var(--panel2) }
+.tn-compare strong { font: 700 18px/1.3 var(--f-disp) }
+.tn-meter { display: grid; grid-template-columns: auto minmax(0, 1fr) minmax(8em, auto); gap: 10px; align-items: center; font-size: 12px }
+.tn-meter .bar { background: var(--panel) }
+.tn-meter .mono { text-align: right }
+@container (max-width: 460px) {
+    #tn-setup .ph .en, #tn-policy .ph .en, #tn-records .ph .en { display: none }
+    #tn-setup .ban { flex-wrap: wrap }
+    #tn-setup .ban > div { flex-basis: 75% }
+    #tn-full > summary > span { text-align: right; max-width: 56% }
+    #tn-advanced-status { max-width: 48% }
+    #tn-setup .tn-lead { padding: 12px }
+    .tn-budget { grid-template-columns: 1fr; gap: 6px }
+    .tn-budget > div { display: flex; justify-content: space-between; gap: 10px }
+    .tn-budget dt { flex: none }
+    .tn-budget dd { margin: 0; text-align: right }
+}

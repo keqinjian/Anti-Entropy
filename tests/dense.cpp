@@ -267,7 +267,7 @@ void packed_pull(Stream& stream) {
     constexpr unsigned sizes[3]{96,112,144};
     constexpr size_t table_bytes=PullMap::bytes(experts,experts);
     Pinned rows_in(3*experts*pitch),table(table_bytes);
-    Buffer directory(table_bytes),bank(3*experts*pitch),ids(24*4),slots(experts*4);
+    Buffer directory(table_bytes),bank(3*experts*pitch),ids(24*4),slots(experts*4),spare(24*3*pitch);
     std::fill_n(table.data(),table_bytes,std::byte{});
     PullMap view(table.data(),experts),map(directory.data(),experts);
     for (int i=0;i<experts;++i) view.keys[i]=view.entries[i].slot=-1;
@@ -280,6 +280,17 @@ void packed_pull(Stream& stream) {
     }
     int routes[24];
     for (int j=0;j<24;++j) routes[j]=(j%8+j/8)*23;
+    // One expert starts in borrowed workspace. A poisoned host copy
+    // exposes an accidental second PCIe read even if counters look right.
+    src.work=spare.data();
+    src.work_slots=view.state->limit=24;
+    std::fill_n(view.keys+experts,24,-1);
+    view.shadow[0]=23;
+    view.keys[experts+23]=0;
+    for (int p=0;p<3;++p) {
+        check(cudaMemsetAsync(spare.data()+(23*3+p)*pitch,17*p,pitch,stream));
+        std::fill_n(rows_in.data<unsigned char>()+p*experts*pitch,sizes[p],0xff);
+    }
     check(cudaMemcpyAsync(ids.data(),routes,sizeof(routes),cudaMemcpyHostToDevice,stream));
     check(cudaMemcpyAsync(directory.data(),table.data(),table_bytes,cudaMemcpyHostToDevice,stream));
     for (int i=0;i<2;++i)
@@ -288,7 +299,8 @@ void packed_pull(Stream& stream) {
     check(cudaMemcpyAsync(cached.data(),bank.data(),cached.size(),cudaMemcpyDeviceToHost,stream));
     check(cudaMemcpyAsync(table.data(),directory.data(),table_bytes,cudaMemcpyDeviceToHost,stream));
     stream.wait();
-    if (view.state->counters.packed_bytes!=10*(96+112+144))
+    if (view.state->counters.packed_bytes!=9*(96+112+144) ||
+        view.state->counters.packed_reuse!=96+112+144)
         throw std::runtime_error("duplicate or padded expert transfers");
     for (int e:routes) for (int p=0;p<3;++p) {
         const int slot=view.entries[e].slot;
@@ -445,6 +457,16 @@ void iq_slots(Dense& dense,Stream& stream) {
             check(cudaMemcpyAsync(b.data(),out.data(),b.size()*4,cudaMemcpyDeviceToHost,stream));
             stream.wait();
             if (a!=b) throw std::runtime_error("IQ Gate/Up differs from separate projections");
+            if (routed_tensor_supported() && (type==Encoding::IQ3_S || type==Encoding::IQ3_P)) {
+                Buffer panel((experts+1)*iq_mma_expert_bytes);
+                pack_iq_mma(type,gate,panel.data(),stream,experts+1);
+                check(cudaMemsetAsync(out.data(),0xff,b.size()*sizeof(float),stream));
+                trial.iq_gate_up(type,gate,up,input.data<float>(),out.data<float>(),n,p->offsets,p->order,
+                                 stream,panel.data(),panel.data()+iq_mma_expert_bytes);
+                check(cudaMemcpyAsync(b.data(),out.data(),b.size()*4,cudaMemcpyDeviceToHost,stream));
+                stream.wait();
+                if (a!=b) throw std::runtime_error("IQ MMA panel differs from compact Gate/Up");
+            }
             double norm=0,err=0;
             for (size_t j=0;j<b.size();++j) {
                 if (!std::isfinite(exact[j]) || !std::isfinite(b[j]))
@@ -688,6 +710,13 @@ void project(Dense& dense,Stream& stream,bool packed,bool cache,int wide_rows=0)
 }
 
 int main() try {
+    {
+        struct View { uint64_t bytes; double value; };
+        std::vector<View> views{{6,11},{5,9},{5,9}};
+        ae::codec::select_measured(views,10);
+        if (views.size()!=2 || views[0].bytes!=5 || views[1].bytes!=5)
+            throw std::runtime_error("joint residency lost the optimal pair");
+    }
     ae::require_cuda_host();
     Stream stream;
     mixed_slots<3>(stream);

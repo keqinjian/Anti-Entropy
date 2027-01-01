@@ -284,17 +284,83 @@ __device__ __forceinline__ unsigned iq_codes(const T& b,int g,int q) {
     }
 }
 
+// Each lane consumes four K32 groups per half, two quartets per group.
+// Interleave the two signed-odd quartets in the nibbles of one word.
+struct IQMma {
+    uint4 codes[8][2][32];
+    uint4 factors[8][4];
+};
+static_assert(sizeof(IQMma)*64==iq_mma_expert_bytes && sizeof(IQMma)%128==0);
+
+template<class Bank>
+__global__ void pack_mma(const Bank* src,IQMma* dst) {
+    const int lane=threadIdx.x,sb=threadIdx.y,q=lane%4;
+    auto& tile=dst[blockIdx.x];
+    src+=blockIdx.x*64+sb;
+    const auto& row=src[8*(lane/4)];
+    auto pair=[&](int g) {
+        auto nibble=[](unsigned x) { return ((x^0x80808080u)-0x71717171u)>>1; };
+        return nibble(iq_codes(row,g,q)) | (nibble(iq_codes(row,g,q+4))<<4);
+    };
+    #pragma unroll
+    for (int h=0;h<2;++h)
+        tile.codes[sb][h][lane]=make_uint4(pair(4*h),pair(4*h+1),pair(4*h+2),pair(4*h+3));
+    if (lane<4) {
+        const auto& a=src[16*q];
+        const auto& b=src[16*q+8];
+        auto gains=[](const Bank& block) {
+            const auto* v=reinterpret_cast<const unsigned short*>(block.scales);
+            return v[0]|(unsigned(v[1])<<16);
+        };
+        tile.factors[sb][q]=make_uint4(gains(a),gains(b),__half_as_ushort(a.d),__half_as_ushort(b.d));
+    }
+}
+
 #if __CUDA_ARCH__ == 700
 #include "codec/routed_volta.cuh"
 #elif __CUDA_ARCH__ == 750
 #include "codec/routed_turing.cuh"
 #elif __CUDA_ARCH__ >= 800
-template<int K,int active,int N,int limbs,int groups,class Bank>
+// Each 2048-wide IQ3_P row spans 8 * 134 bytes and starts on a 16-byte
+// boundary. Load the two 64-byte code halves in aligned vectors, including
+// the six-byte header in the first half. Their shared slots are disjoint
+// so the next half can arrive while the warp consumes the current one.
+struct IQWarpTile {
+    int4 vectors[8][8][11];
+
+    // The upper copy starts with the vector containing the last byte
+    // of the lower half. This keeps all five vectors inside the row,
+    // even when the last block's upper half is itself 16-byte aligned.
+    static __host__ __device__ constexpr int source(int sb,int h) {
+        return (int(sizeof(IQ3P))*sb+(6+64-1)*h)/16;
+    }
+    __device__ __forceinline__ void stage(const IQ3P* rows,int sb,int h,int group,int q) {
+        auto* dst=vectors[threadIdx.y][group]+6*h;
+        const auto* src=reinterpret_cast<const int4*>(rows+8*group)+source(sb,h);
+        q6x4::copy16(dst+q,src+q);
+        if (q<2-h) q6x4::copy16(dst+4+q,src+4+q);
+    }
+    __device__ __forceinline__ const IQ3P& block(int row,int sb,int h) const {
+        const auto* p=reinterpret_cast<const char*>(vectors[threadIdx.y][row]);
+        const int offset=sb*int(sizeof(IQ3P))+16*(6*h-source(sb,h));
+        return *reinterpret_cast<const IQ3P*>(p+offset);
+    }
+};
+
+static_assert(IQWarpTile::source(7,1)+5==8*sizeof(IQ3P)/16);
+
+#include "codec/routed_iq_down.cuh"
+
+struct Operand { uint4 codes[2][32], factors[4]; };
+
+template<int K,int active,bool staged=false,int N,int limbs,int groups,class Bank>
 __device__ __forceinline__ void joint_product(
     const Bank* weights,int bank,const Codes<limbs>* x,const float* scales,const int* ids,int n,
-    int4 (&codes)[limbs][N][16],float (&sum)[N/16][4],HalfTile* halves,Factors<N,groups>* factors) {
+    int4 (&codes)[limbs][N][16],float (&sum)[N/16][4],GroupStage<Bank,N>* halves,Factors<N,groups>* factors,
+    IQWarpTile* tile=nullptr,Operand* operand=nullptr) {
     constexpr bool eight=active==8;
     constexpr int height=eight?8:16, tiles=active/height;
+    constexpr bool panel=std::is_same_v<Bank,IQMma>;
     static_assert(active<=N && active%height==0 && N%32==0);
     constexpr int pitch=K/256;
     constexpr bool native=!std::is_same_v<Bank,Tile>;
@@ -331,6 +397,8 @@ __device__ __forceinline__ void joint_product(
             for (int d=0;d<limbs;d++)
                 q6x4::copy16(&codes[d][r][8*h+(col^(r%8))],&input.x[d][8*h+col]);
             if (groups==1 && !h && !col) copy_scale(&factors[sb%2].x[r],scales+scale_pitch<Bank>*index);
+            if constexpr (std::is_same_v<Bank,Q4>)
+                if (!h) copy_scale(&halves->sums[sb*N+r][col],scales+scale_pitch<Bank>*index+1+col);
         }
 
         if constexpr (!native) {
@@ -344,6 +412,13 @@ __device__ __forceinline__ void joint_product(
             if (lane%16<2) stream_weight<limbs>(&dst.scales[warp][part][4*col],&tile.scales[g][8*h+4*col]);
             if (groups==1 && !h && !col && !side) copy_scale(&factors[sb%2].w[warp][part],&tile.factors[g]);
         }
+        if constexpr (staged) tile->stage(weights+4*bank,sb,h,group,q);
+        if constexpr (panel) {
+            const auto& block=weights[bank/16];
+            stream_weight<limbs>(&operand->codes[h][lane],&block.codes[sb][h][lane]);
+            if (!h && lane<4) stream_weight<limbs>(&operand->factors[lane],&block.factors[sb][lane]);
+        }
+        if constexpr (stage_down<Bank>) halves->template stage<limbs>(weights+4*bank,sb,h,group,q);
         asm volatile("cp.async.commit_group;" ::: "memory");
     };
 
@@ -351,8 +426,11 @@ __device__ __forceinline__ void joint_product(
     #pragma unroll (K==512 && limbs==2 ? 2 : 1)
     for (int sb=0;sb<pitch;++sb) {
         Dot16<eight> dots[limbs][tiles];
+        [[maybe_unused]] unsigned gains[2];
+        [[maybe_unused]] float scale[2];
         #pragma unroll
         for (int h=0;h<2;++h) {
+            [[maybe_unused]] uint4 words;
             unsigned packed[2][3];
             [[maybe_unused]] unsigned even[2],odd[2];
             if constexpr (std::is_same_v<Bank,Q6>) {
@@ -371,8 +449,26 @@ __device__ __forceinline__ void joint_product(
             }
             // Retire readers of the other half before queuing its next write.
             q6x4::wait_tile();
+            if constexpr (panel) {
+                words=operand->codes[h][lane];
+                if (!h) {
+                    const auto f=operand->factors[q];
+                    gains[0]=f.x; gains[1]=f.y;
+                    scale[0]=__half2float(__ushort_as_half(f.z));
+                    scale[1]=__half2float(__ushort_as_half(f.w));
+                }
+            }
             if (!h) queue(sb,1);
             else if (sb+1<pitch) queue(sb+1,0);
+            if constexpr (staged) if (!h) {
+                #pragma unroll
+                for (int i=0;i<2;++i) {
+                    const auto& b=tile->block(2*q+i,sb,0);
+                    scale[i]=block_gain(b);
+                    const auto* v=reinterpret_cast<const unsigned short*>(b.scales);
+                    gains[i]=v[0]|(unsigned(v[1])<<16);
+                }
+            }
             if constexpr (!native) {
                 #pragma unroll
                 for (int k=0;k<2;++k) {
@@ -384,8 +480,18 @@ __device__ __forceinline__ void joint_product(
             #pragma unroll
             for (int j=0;j<8;j+=2) {
                 auto decode=[&](int k) {
-                    if constexpr (indexed_bank<Bank>) {
+                    if constexpr (panel) {
                         const int g=4*h+j/2;
+                        const auto w=j==0 ? words.x : j==2 ? words.y : j==4 ? words.z : words.w;
+                        const auto bits=(2*((w>>(4*k))&0x0f0f0f0fu)+0x71717171u)^0x80808080u;
+                        return Group16{bits,1+2*int((gains[0]>>(4*g))&15),1+2*int((gains[1]>>(4*g))&15)};
+                    } else if constexpr (stage_down<Bank>) {
+                        return halves->decode(sb,h,4*h+j/2,group,q,k);
+                    } else if constexpr (indexed_bank<Bank>) {
+                        const int g=4*h+j/2;
+                        if constexpr (staged)
+                            return Group16{iq_codes(tile->block(group,sb,h),g,q+4*k),
+                                1+2*int((gains[0]>>(4*g))&15),1+2*int((gains[1]>>(4*g))&15)};
                         const auto* start=weights+4*bank+sb;
                         return Group16{iq_codes(start[group*pitch],g,q+4*k),
                                        iq_scale(start[2*q*pitch],g),iq_scale(start[(2*q+1)*pitch],g)};
@@ -410,7 +516,7 @@ __device__ __forceinline__ void joint_product(
                         const int p=(8*h+j+(lane/height)%2)^(lane%8);
                         auto& dot=dots[d][i];
                         const auto a4=fragments<eight>(&codes[d][a][p]);
-                        if constexpr (indexed_bank<Bank>) dot.add32(a4,u,v);
+                        if constexpr (panel || indexed_bank<Bank>) dot.add32(a4,u,v);
                         else dot.add(a4,u,v);
                     }
                 }
@@ -418,7 +524,13 @@ __device__ __forceinline__ void joint_product(
         }
         const auto& f=factors[groups==8?0:sb%2];
         float d0,d1;
-        if constexpr (native) {
+        if constexpr (staged || panel) {
+            d0=scale[0];
+            d1=scale[1];
+        } else if constexpr (stage_down<Bank>) {
+            d0=block_gain(halves->view(2*q,sb,0));
+            d1=block_gain(halves->view(2*q+1,sb,0));
+        } else if constexpr (native) {
             const auto* pair=weights+4*bank+2*q*pitch+sb;
             d0=block_gain(pair[0]);
             d1=block_gain(pair[pitch]);
@@ -437,9 +549,8 @@ __device__ __forceinline__ void joint_product(
                 const int r=group+16*i+(j>=2?8:0);
                 const float a=f.x[groups==8?r*8+(sb^(group&4)):r];
                 if constexpr (std::is_same_v<Bank,Q4>) {
-                    const auto& b=weights[4*bank+(2*q+j%2)*pitch+sb];
-                    const int ix=min(r,n-1)*pitch+sb;
-                    sum[i][j]+=affine_sum(b,scales+scale_pitch<Bank>*ix+1);
+                    const auto& b=halves->view(2*q+j%2,sb,0);
+                    sum[i][j]+=affine_sum(b,halves->sums[sb*N+r]);
                 }
                 sum[i][j]=fmaf(v,(j%2?d1:d0)*a,sum[i][j]);
             }
@@ -502,7 +613,7 @@ __global__ __launch_bounds__(32*W,2) void grouped_int8(
     float sum[copies][4]={};
     // Keep an expert together on one grid. Tail widths are decided after
     // reading its offsets, without reloading hot weights on a second grid.
-    __shared__ HalfTile halves[2];
+    __shared__ GroupStage<Bank,N> halves[stage_down<Bank> ? 1 : 2];
     __shared__ Factors<N,prefetch?8:1> factors[prefetch?1:2];
     constexpr size_t id_bytes=prefetch?0:N*sizeof(int);
     static_assert(W==8 && sizeof(codes)+id_bytes+sizeof(halves)+sizeof(factors)<=48*1024);
@@ -551,6 +662,14 @@ __global__ __launch_bounds__(32*W,2) void grouped_int8(
 
 #include "codec/routed_iq_gate.cuh"
 #include "codec/routed_reduce.cuh"
+
+template<class F>
+void iq_down_bank(Encoding type,F run) {
+    if (type==Encoding::Q4_K) return run(Q4{});
+    if (type==Encoding::IQ4_XS) return run(IQ4XS{});
+    if (type==Encoding::IQ3_P) return run(IQ3P{});
+    run(IQ3S{});
+}
 
 // A single projection or a gate/up pair shares the same input pack.
 // At most 16 activation blocks per token (8 routes of 512 inputs).
@@ -601,6 +720,16 @@ void project_slots(const void* w,const float* x,float* y,void* scratch,int n,boo
 }
 }
 
+void pack_iq_mma(Encoding type,const void* source,void* panel,cudaStream_t s,int experts) {
+    auto* dst=static_cast<IQMma*>(panel);
+    const dim3 block(32,8);
+    if (type==Encoding::IQ3_P)
+        pack_mma<<<experts*64,block,0,s>>>(static_cast<const IQ3P*>(source),dst);
+    else
+        pack_mma<<<experts*64,block,0,s>>>(static_cast<const IQ3S*>(source),dst);
+    check(cudaGetLastError());
+}
+
 void ExpertPath::iq_projection(Encoding type,int p,const void* w,const float* x,float* y,int n,
                                const int* offsets,const int* order,const int* slots,int stride,cudaStream_t s) const {
     // Gate and Up read the same activation digits. Follow the model's
@@ -626,19 +755,19 @@ void ExpertPath::iq_projection(Encoding type,int p,const void* w,const float* x,
         if (math==RoutedMath::i8x2) launch(cols,format,std::integral_constant<int,2>{});
         else launch(cols,format,std::integral_constant<int,3>{});
     };
-    if (p==2) {
-        if (type==Encoding::Q4_K) return run(std::integral_constant<int,512>{},Q4{});
-        if (type==Encoding::IQ4_XS) return run(std::integral_constant<int,512>{},IQ4XS{});
-        if (type==Encoding::IQ3_P) return run(std::integral_constant<int,512>{},IQ3P{});
-        return run(std::integral_constant<int,512>{},IQ3S{});
-    }
+    if (p==2) return iq_down_bank(type,[&](auto bank) { run(std::integral_constant<int,512>{},bank); });
     if (type==Encoding::IQ3_XXS) return run(std::integral_constant<int,2048>{},IQ3XXS{});
     if (type==Encoding::IQ3_P) return run(std::integral_constant<int,2048>{},IQ3P{});
     run(std::integral_constant<int,2048>{},IQ3S{});
 }
 
 void ExpertPath::iq_gate_up(Encoding type,const void* gate,const void* up,const float* x,float* y,int n,
-                            const int* offsets,const int* order,cudaStream_t s) const {
+                            const int* offsets,const int* order,cudaStream_t s,
+                            const void* gate_panel,const void* up_panel) const {
+    if (gate_panel && up_panel) {
+        auto launch=math==RoutedMath::i8x2 ? iq_gate::launch<IQMma,2> : iq_gate::launch<IQMma,3>;
+        return launch(gate_panel,up_panel,x,y,scratch,n,offsets,order,s);
+    }
     auto run=[&](auto format) {
         using Bank=decltype(format);
         auto launch=math==RoutedMath::i8x2 ? iq_gate::launch<Bank,2> : iq_gate::launch<Bank,3>;
@@ -675,13 +804,18 @@ void ExpertPath::gate(const void* g,const void* u,const float* x,float* h,float*
     run(g,u,x,h,scratch,n,off,order,s);
 }
 
-bool ExpertPath::down_update(const void* w,const float* h,float* routed,int n,const Routes* top,
+bool ExpertPath::down_update(Encoding type,const void* w,const float* h,float* routed,int n,const Routes* top,
                              const int* off,const int* order,float* x,const float* shared,
                              const float* score,cudaStream_t s) const {
     if (l2_bytes<(64<<20) || n<1024 || n>4096) return false;
     if (math!=RoutedMath::i8x2 && math!=RoutedMath::i8x3) return false;
-    const auto run=math==RoutedMath::i8x2 ? reduce_down<2,64> : reduce_down<3,32>;
-    run(static_cast<const Tile*>(w),h,routed,n,top,off,order,scratch,x,shared,score,s);
+    auto launch=[&](const auto* weights) {
+        using Bank=std::decay_t<decltype(*weights)>;
+        const auto run=math==RoutedMath::i8x2 ? reduce_down<2,64,Bank> : reduce_down<3,32,Bank>;
+        run(weights,h,routed,n,top,off,order,scratch,x,shared,score,s);
+    };
+    if (type==Encoding::Q6x4) launch(static_cast<const Tile*>(w));
+    else iq_down_bank(type,[&](auto bank) { launch(static_cast<const decltype(bank)*>(w)); });
     return true;
 }
 

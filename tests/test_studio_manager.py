@@ -79,6 +79,30 @@ class StudioManagerTest(unittest.TestCase):
             self.app.refresh()
             self.assertNotIn("gpu_filter", [d["code"] for d in self.app.snapshot()["diagnostics"]])
 
+    def test_widen_desktop_visibility_preserves_physical_grants(self):
+        cards = [dict(GPU, pci="01:00.0"), dict(GPU, gpu=1)]
+        with patch.dict(studio_server.os.environ, CUDA_VISIBLE_DEVICES="1"), \
+                patch.object(native, "inventory", return_value=("fixture +server", cards, HOST)):
+            self.act("refresh", show_all=True, error="visibility_busy")
+            self.app.desktop = True
+            self.app.service = object()
+            try:
+                self.act("refresh", show_all=True, error="visibility_busy")
+            finally:
+                self.app.service = None
+            self.assertEqual(studio_server.os.environ["CUDA_VISIBLE_DEVICES"], "1")
+            self.act("refresh", show_all=True)
+            self.assertEqual(self.app.config["gpus"][0]["gpu"], 1)
+            self.assertNotIn("CUDA_VISIBLE_DEVICES", studio_server.os.environ)
+
+    def test_widen_visibility_keeps_mask_if_identity_changed(self):
+        self.app.desktop = True
+        with patch.dict(studio_server.os.environ, CUDA_VISIBLE_DEVICES="1"), \
+                patch.object(native, "inventory", return_value=("fixture +server", [dict(GPU, pci="ff:00.0")], HOST)):
+            self.act("refresh", show_all=True, error="gpu_changed")
+            self.assertEqual(studio_server.os.environ["CUDA_VISIBLE_DEVICES"], "1")
+            self.assertEqual(self.app.devices, [GPU])
+
     def test_scope_and_legacy_admission(self):
         def scope(config):
             return studio_bunny.Workspace(self.root, self.ae, config, [GPU])

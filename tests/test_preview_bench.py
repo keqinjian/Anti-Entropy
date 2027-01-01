@@ -78,7 +78,7 @@ class PreviewBench(unittest.TestCase):
     def test_iq3_recipe_requires_matching_layout(self):
         identity = dict(variant="iq3_xxs", quantization="UD-IQ3_XXS")
         with patch.object(bench.doctor, "qwen4_receipt", return_value=identity):
-            for cap in (5, 11, 15, 22):
+            for cap in (5, 9, 11, 15, 16, 22, 44):
                 key = f"q4-iq3-boost-{cap}"
                 bench.check_recipe(key, "local")
                 context, options = bench.RECIPES[key]
