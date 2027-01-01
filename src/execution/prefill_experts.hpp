@@ -91,6 +91,7 @@ public:
     }
 
     int picks() const { return selected_; }
+    bool drain() noexcept { return cudaStreamSynchronize(activation_)==cudaSuccess; }
 
     void submit(cpu::ExpertPool& pool) {
         balance_.start();

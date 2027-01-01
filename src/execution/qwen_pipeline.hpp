@@ -293,6 +293,15 @@ public:
         }
     }
 
+    // Failed execution still owns its turn. Retire all submitted work
+    // without replacing the original error or reusing cache identities.
+    bool drain_failed() noexcept {
+        bool ok=true;
+        for (auto& stage:stages_) if (!stage->drain()) ok=false;
+        for (auto& stage:helpers_) if (!stage->drain()) ok=false;
+        return ok;
+    }
+
     // Bind a lease's page map on its first GPU visit, including packed
     // prompts and decodes from an exact cached prompt.
     void attach(RequestRow& row,std::span<const ImageView> images={}) {

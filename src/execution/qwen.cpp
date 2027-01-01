@@ -3,6 +3,7 @@
 #include "execution/project_draft.hpp"
 #include "execution/json_filter.hpp"
 #include "execution/lanes.hpp"
+#include "execution/stream_health.hpp"
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -48,6 +49,7 @@ struct Runtime::Impl {
     ExecutionPlan plan;
     Tokenizer tokenizer;
     detail::Pipeline session;
+    detail::StreamHealth health;
     detail::Lanes lanes;
     detail::PrefixFlights flights;
     std::mutex helper;
@@ -61,7 +63,8 @@ struct Runtime::Impl {
     Impl(const Model& m,const Host& h,const Limits& limits,Request r,const Callbacks& cb,
          Tokenizer tok,ExecutionPlan* trial=nullptr)
         : config(std::move(r)),plan(trial?std::move(*trial):resolve(m,h,limits,config)),tokenizer(std::move(tok)),
-          session(m,plan,config,limits.cores,cb.cancelled),lanes(config.parallel,config.kv_pool_tokens),
+          session(m,plan,config,limits.cores,cb.cancelled),health(plan.summary.slots!=0),
+          lanes(config.parallel,config.kv_pool_tokens),
           cohorts(config.batch_decode),
           prompts(config.window,config.prefill_slice,plan.stages.size()>1 ?
                   std::bit_floor(config.prefill_slice*unsigned(blocks/2)) : 0) {
@@ -163,7 +166,16 @@ struct Runtime::Impl {
         }
     }
 
+    template<class Work>
+    decltype(auto) execute(Work&& work) {
+        return health.execute(std::forward<Work>(work),[this]() noexcept { return session.drain_failed(); });
+    }
+
     void prefill(detail::Rows rows,detail::Lanes::Turn* wave=nullptr) {
+        execute([&] { prefill_active(rows,wave); });
+    }
+
+    void prefill_active(detail::Rows rows,detail::Lanes::Turn* wave) {
         for (auto* r:rows) prepare_prompt(*r);
         bool packed=rows.size()>1;
         if (wave) {
@@ -179,6 +191,7 @@ struct Runtime::Impl {
                     auto parked=Clock::now();
                     if (timed) wave->staged=true;
                     wave->requeue(pass,timed);
+                    health.require();
                     wait=ms(parked);
                     for (auto* r:rows) r->stats.scheduler_ms+=wait;
                 }
@@ -206,6 +219,10 @@ struct Runtime::Impl {
     }
 
     void decode(detail::Rows rows,unsigned active,detail::RequestRow* reader=nullptr) {
+        execute([&] { decode_active(rows,active,reader); });
+    }
+
+    void decode_active(detail::Rows rows,unsigned active,detail::RequestRow* reader) {
         if (reader && reader->layer) reader->stats.scheduler_ms+=ms(reader->queued);
         else if (reader) prepare_prompt(*reader);
         for (auto* r:rows) {
@@ -304,6 +321,7 @@ struct Runtime::Impl {
     }
 
     Completion run(const Request& r,const Callbacks& cb,std::vector<int> history={}) {
+        health.require();
         // Include peers still tokenizing. The queue owns all synchronization;
         // this count only bounds the initial wait for a prompt that can fit.
         struct Intake {
@@ -368,6 +386,9 @@ struct Runtime::Impl {
             out.kv_reserved_tokens=need*detail::KvPool::page;
             out.kv_evicted_tokens=lease.evicted*detail::KvPool::page;
         }
+        // An admission may have waited for a pooled page lease. Reject a
+        // retired runtime even if this request could use cached host logits.
+        health.require();
         auto& saved=lease.history();
         // The lease keeps this slot across scheduler yields and packed turns.
         // With concurrent requests, read the helper only while borrowing it.
@@ -414,57 +435,60 @@ struct Runtime::Impl {
             const auto prior=out.scheduler_ms;
             auto queued=Clock::now();
             detail::Lanes::Turn access(lanes,lease.slot,decode);
-            if (decode && need && plan.summary.mapped_weights)
-                pool_end=access.borrow_tail(config.kv_pool_tokens);
-            out.scheduler_ms+=ms(queued);
-            session.attach(row,images);
-            auto before=session.counters();
-            const bool prefill=!decode && out.generated.empty();
-            const double admitted=out.scheduler_ms;
-            auto yield=[&](unsigned layer,bool bulk) {
-                const bool finishing=session.interleaves() && end==history.size() && !lease.decoding_on_arrival;
-                const bool front=paced && !lease.decoding_on_arrival && (adaptive || finishing) && end>start_row;
-                if (front) {
-                    const auto active=callers.load(std::memory_order_relaxed);
-                    if (active==1) return false;
-                    const auto [rows,oldest]=prompts.short_batch();
-                    // Gather arrivals while advancing this read. Charge all
-                    // previous handoffs, including the short answers' decode.
-                    const auto busy=ms(queued)-(out.scheduler_ms-prior);
-                    const auto band=session.band_ms;
-                    const auto age=rows ? ms(oldest) : 0.;
-                    if (adaptive) {
-                        const auto per_row=busy*blocks/(layer*double(end-start_row));
-                        const auto total=per_row*(history.size()-out.cached_tokens);
-                        const auto left=per_row*(history.size()-start_row)-busy;
-                        // On a multi-window read, other large readers still
-                        // get ordinary turns. Never delay queued decodes.
-                        access.decode_only=rows ? !detail::PrefillPace{band}.admit(total,left,out.scheduler_ms,
-                            per_row*rows,age,active>=config.parallel) : finishing;
-                    } else {
-                        // The explicit short-first policy also dispatches at
-                        // five bands or full occupancy, regardless of cost.
-                        const auto paid=out.scheduler_ms-admitted;
-                        const auto cost=band+busy*blocks*rows/(layer*(end-start_row));
-                        const bool due=age>=5*band || (age>=std::max(2*band,paid+band) && busy>=paid+cost);
-                        access.decode_only=!rows || (!due && active<config.parallel);
-                    }
-                }
-                if (!access.waiting(finishing && !front)) return false;
-                session.counters().credit(out,before,prefill);
-                auto parked=Clock::now();
-                access.staged=park_full && bulk;
-                access.requeue(layer,bulk && !finishing);
-                out.scheduler_ms+=ms(parked);
+            execute([&] {
+                if (decode && need && plan.summary.mapped_weights)
+                    pool_end=access.borrow_tail(config.kv_pool_tokens);
+                out.scheduler_ms+=ms(queued);
                 session.attach(row,images);
-                before=session.counters();
-                return true;
-            };
-            const bool measure=decode && mixed_limit && !visual;
-            const auto issued=measure?Clock::now():Clock::time_point{};
-            run(access.active,yield);
-            if (measure) cohorts.note_solo(Clock::now()-issued);
-            session.counters().credit(out,before,prefill);
+                auto before=session.counters();
+                const bool prefill=!decode && out.generated.empty();
+                const double admitted=out.scheduler_ms;
+                auto yield=[&](unsigned layer,bool bulk) {
+                    const bool finishing=session.interleaves() && end==history.size() && !lease.decoding_on_arrival;
+                    const bool front=paced && !lease.decoding_on_arrival && (adaptive || finishing) && end>start_row;
+                    if (front) {
+                        const auto active=callers.load(std::memory_order_relaxed);
+                        if (active==1) return false;
+                        const auto [rows,oldest]=prompts.short_batch();
+                        // Gather arrivals while advancing this read. Charge all
+                        // previous handoffs, including the short answers' decode.
+                        const auto busy=ms(queued)-(out.scheduler_ms-prior);
+                        const auto band=session.band_ms;
+                        const auto age=rows ? ms(oldest) : 0.;
+                        if (adaptive) {
+                            const auto per_row=busy*blocks/(layer*double(end-start_row));
+                            const auto total=per_row*(history.size()-out.cached_tokens);
+                            const auto left=per_row*(history.size()-start_row)-busy;
+                            // On a multi-window read, other large readers still
+                            // get ordinary turns. Never delay queued decodes.
+                            access.decode_only=rows ? !detail::PrefillPace{band}.admit(total,left,out.scheduler_ms,
+                                per_row*rows,age,active>=config.parallel) : finishing;
+                        } else {
+                            // The explicit short-first policy also dispatches at
+                            // five bands or full occupancy, regardless of cost.
+                            const auto paid=out.scheduler_ms-admitted;
+                            const auto cost=band+busy*blocks*rows/(layer*(end-start_row));
+                            const bool due=age>=5*band || (age>=std::max(2*band,paid+band) && busy>=paid+cost);
+                            access.decode_only=!rows || (!due && active<config.parallel);
+                        }
+                    }
+                    if (!access.waiting(finishing && !front)) return false;
+                    session.counters().credit(out,before,prefill);
+                    auto parked=Clock::now();
+                    access.staged=park_full && bulk;
+                    access.requeue(layer,bulk && !finishing);
+                    health.require();
+                    out.scheduler_ms+=ms(parked);
+                    session.attach(row,images);
+                    before=session.counters();
+                    return true;
+                };
+                const bool measure=decode && mixed_limit && !visual;
+                const auto issued=measure?Clock::now():Clock::time_point{};
+                run(access.active,yield);
+                if (measure) cohorts.note_solo(Clock::now()-issued);
+                session.counters().credit(out,before,prefill);
+            });
         };
         size_t sent=0;
         auto emit=[&] {
