@@ -10,7 +10,7 @@
 
 ### 快速标定与本机专编
 
-将 `$ae` 指向实际使用的程序，旁边要有同一次构建的 `ae_opbench`。脚本从 Qwen4 Q6_K_XL 抽取词嵌入和少量真实矩阵，用公开的代码与中文阅读题生成输入。用 `--vram-mib` 和 `--ram-mib` 指定预算，两者各留 512 MiB 可测 HC，768 MiB 增加 2K 投影，1 GiB 可测到 4K。单卡 V100、strict 和 staged 只测 HC。
+将 `$ae` 指向实际使用的程序，旁边要有同一次构建的 `ae_opbench`。脚本从 Qwen4 Q6_K_XL 或 IQ3_XXS 抽取词嵌入和少量矩阵，用公开的代码与中文阅读题生成输入。用 `--vram-mib` 和 `--ram-mib` 指定预算，两者各留 512 MiB 可测超连接（HC），768 MiB 增加 2K 投影，1 GiB 可测到 4K。Volta、Turing、strict 和 staged 跳过长窗 Q8。Q8x4 权重还会比较两三行验证时分开投影与联合投影的速度，结果保存在本机。观测站仍接收 HC 和长窗 Q8。IQ3 的输入矩阵使用 Q5_K 和 Q6_K，跳过 Q8 投影，保留 HC 标定。
 
 ```powershell
 $out = '.local/kernel-tune'
@@ -20,7 +20,7 @@ $quick | Select-Object status,measured,overrides,elapsed_ms,receipt
 
 脚本只写本机收据和选择表。替代核须逐位一致，平均节时超过 2%，至少 60% 的配对轮次更快，各样本中位耗时最多上升 3%。`unchanged` 表示保留内置实现。若 `$quick.table` 非空，可在当前终端设置 `$env:AE_BUNNY_OPS=$quick.table` 后启动服务，撤回时清除此变量再启动。
 
-预排好的验证面板优先于普通 HC 选核。`$quick.verify_panel` 单列同一组输入下两种布局的执行时间，预排的一次性准备成本另计。整模收益用自己的长短任务复测。收据含本机设备标识，向观测站投稿时请用 `tools/share_experiment.py operator` 导出脱敏条目。
+`$quick.verify_panel` 分别比较 2 行和 3 行验证时的普通 HC 与预排面板，一次性准备成本另计。SM70–88 只为实测胜出的行数启用面板。该层段的专家全部驻留后，面板使用投影缓存的剩余预算。Ada 及更新设备沿用原先的预排策略。预览和启动须使用同一张表，Studio 会自动刷新预算。收据含本机设备标识，向观测站投稿时请用 `tools/share_experiment.py operator` 导出脱敏条目。
 
 源码版可加 `--mode deep`。需要 CMake、Ninja、CUDA Toolkit、C++ 编译器和[服务端依赖](../docs/server.md)。`AE_DEPS` 使用绝对路径。已有构建目录可通过 `--build $build` 提供工具链位置，专编在 `$out/deep` 单独进行。新程序通过数值与计时筛选后可在同一终端手动试跑，原程序和服务配置保持原样。
 

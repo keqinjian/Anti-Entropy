@@ -28,8 +28,8 @@ struct SweepSpace {
 
     // Whole slots in the decode view precede the retractable K/V tail.
     static constexpr unsigned loans(unsigned capacity,unsigned end,unsigned work=0,unsigned planes=plane_count({}),
-                                    unsigned words=512) {
-        const auto count=work+free_bytes(capacity,end,words)/(3*expert_bytes)*planes;
+                                    unsigned words=512,size_t span=expert_bytes) {
+        const auto count=work+free_bytes(capacity,end,words)/(3*span)*planes;
         // In the worst case every requested expert needs a different slot.
         return count>=codec::PullMap::routes*codec::PullMap::max_rows ?
             unsigned(std::min<size_t>(count,blocks*256)):0;

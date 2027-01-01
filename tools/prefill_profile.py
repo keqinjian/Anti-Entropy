@@ -113,6 +113,13 @@ def profile(path, baseline=None, sm=None, window=None):
         same_input = info['input_ids_sha256'] == old['input_ids_sha256']
     report['baseline'] = dict(**old, same_placement_and_windows=matched, same_input=same_input,
                               same_matmul=info['matmul'] == old['matmul'] if info['matmul'] and old['matmul'] else None)
+    if matched and same_input:
+        # Pair by window and layer. Do not blend drift from setup into later windows.
+        report['layer_delta_us'] = [
+            dict(window=j, layer=i, gpu=tile[i][0], **{
+                stage: round(a-b, 2) for stage, a, b in zip(STAGES, tile[i][1], prior[j][i][1])
+            }) for j, tile in enumerate(tiles) for i in sorted(tile)
+        ]
     if matched and same_input is not False:
         for phase, rows in (('first', prior[:1]), ('later', prior[1:])):
             before = summarize(rows, sm or {})['devices']
@@ -140,6 +147,7 @@ def main():
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(report, indent=2)+'\n', encoding='utf-8')
+        report.pop('layer_delta_us', None)
         for phase in ('first', 'later'):
             for device in report[phase]['devices'].values():
                 del device['stages']

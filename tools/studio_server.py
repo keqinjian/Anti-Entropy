@@ -19,12 +19,13 @@ import webbrowser
 if __package__:
     from . import studio_runtime as native, studio_bunny as tuning, studio_presets as library
     from . import doctor, studio_weights, studio_recommend, studio_calibration, studio_partition, studio_layout_trial
-    from . import studio_benchmark, studio_observatory, studio_report_origin, studio_optimization, studio_update, studio_keys
+    from . import studio_benchmark, studio_observatory, studio_report_origin, studio_optimization, studio_update, studio_keys, studio_models
 else:
     import studio_runtime as native
     import studio_bunny as tuning
     import studio_presets as library
     import studio_weights
+    import studio_models
     import studio_recommend
     import studio_calibration
     import studio_partition
@@ -43,7 +44,7 @@ MAX_REQUEST_BYTES = 2 << 20
 WINDOWS_UPDATE = sys.platform == "win32"
 PRESETS = {"save_config", "load_config", "delete_config", "import_config"}
 CHAT_OPTIONS = {"history", "incarnation", "reasoning_effort", "response_format", "temperature", "top_k", "top_p", "seed"}
-ACTIONS = PRESETS | {"refresh", "pick_weights", "check_weights", "calibrate", "recommend", "plan", "start", "drain", "resume", "unload", "load",
+ACTIONS = PRESETS | {"refresh", "models", "pick_weights", "check_weights", "calibrate", "recommend", "plan", "start", "drain", "resume", "unload", "load",
                      "stop", "shutdown", "chat", "cancel", "learning", "trial_plan", "trial", "layout_trial", "activate", "rollback",
                      "benchmark", "community", "autonomy", "kernels", "check_update", "install_update"}
 EMPTY_BUNNY = dict(revision=0, profile="default", can_rollback=False, trials=[])
@@ -90,8 +91,9 @@ def problem(exc):
 
 
 class Studio:
-    def __init__(self, ae, state, weights="", api_key=None, cases=()):
+    def __init__(self, ae, state, weights="", api_key=None, cases=(), *, desktop=False):
         self.ae, self.root, self.cases = ae, state, cases
+        self.desktop = desktop
         self.inference_key = studio_keys.InferenceKey(state, api_key)
         self.lock = threading.Lock()
         self.closing = False
@@ -102,6 +104,7 @@ class Studio:
         self.bunny = EMPTY_BUNNY
         self.store = library.Presets(state)
         self.download = studio_weights.Download(state)
+        self.models = studio_models.Library(state)
         self.calibration = studio_calibration.Calibration(state, ae)
         self.observatory = studio_observatory.Observatory(state)
         self.optimizer = studio_optimization.Optimization(ae)
@@ -110,11 +113,13 @@ class Studio:
         self.hints = []
         self.refresh(weights)
 
-    def refresh(self, weights=""):
-        notes = []
+    def refresh(self, weights="", *, show_all=False):
+        notes, adapters = [], []
         binaries = studio_report_origin.packaged_fingerprint(self.ae, self.calibration.probe)
         try:
-            version, cards, host = native.inventory(self.ae)
+            version, cards, host = native.inventory(self.ae, all_gpus=True) if show_all else native.inventory(self.ae)
+            if "+cuda" in version.split():
+                adapters = native.windows_adapters()
             if "+server" not in version.split():
                 notes.append(dict(code="server_missing", message="此版本缺少 HTTP 服务。请用带 +server 的 ae 重开工作台。", level="error"))
             if not cards:
@@ -123,6 +128,8 @@ class Studio:
                            "此版本未编译 CUDA。请换用带 +cuda 的 ae，或用 -DAE_CUDA=ON 重新构建。")
                 notes.append(dict(code="no_gpu", message=message, level="warning"))
         except Exception as exc:
+            if show_all:
+                raise
             version, cards, host = "", [], {}
             err = problem(exc)
             notes.append(dict(code=err.code, message=str(err), level="error"))
@@ -135,6 +142,7 @@ class Studio:
             version, binaries, studio_report_origin.packaged_fingerprint(self.ae, self.calibration.probe) if binaries else None)
         server = "+server" in version.split()
         caps = dict(engine=version, server=server, bunny=False, model_id=None, pick_weights=native.PICKER,
+                    adapters=adapters, desktop=self.desktop,
                     recommend=server and bool(cards),
                     calibrate=server and bool(cards) and self.calibration.available,
                     kv_formats=["f32"], trial_min_context=None,
@@ -144,6 +152,23 @@ class Studio:
                     goals=native.GOALS, profiles=tuning.PROFILES, trial_goals=tuning.GOALS,
                     single_profiles=tuning.SINGLE, dual_profiles=tuning.DUAL, codec_policies=["baseline"])
         with self.lock:
+            if show_all:
+                # CUDA ordinals can move when a filter is removed. Preserve physical grants only.
+                by_pci = {d["pci"]: d for d in cards if d.get("pci")}
+                remap = {}
+                for d in self.devices:
+                    match = by_pci.get(d.get("pci"))
+                    if not match or tuning.bunny.service.card_identity(d) != tuning.bunny.service.card_identity(match):
+                        raise Error("gpu_changed", "无法确认原有显卡的物理位置，已保留原筛选。请退出并重新启动工作台。")
+                    remap[d["gpu"]] = match["gpu"]
+                if not cards:
+                    raise Error("no_gpu", "取消筛选后仍无可用显卡，请检查 NVIDIA 驱动和引擎版本。")
+                grants = [dict(g, gpu=remap[g["gpu"]]) for g in self.config["gpus"]]
+                if not self.devices:
+                    grants = native.defaults(host, cards)["gpus"]
+                os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+                self.config = dict(self.config, gpus=grants)
+                self.devices = cards
             if self.config and (self.config.get("kv_format") == "adaptive" or
                                 native.matmul(self.config) in native.BOOST_MODES or
                                 self.config["inference"].keys() & {"rt_chain", "replica_lanes", "stage_cuts"}):
@@ -274,6 +299,7 @@ class Studio:
                          codec_baseline=self.codec_baseline, command=self.command if self.plan else None,
                          service=STOPPED, requests=[], recent=[], at_ms=None, token_sequence=None,
                          presets=self.presets, bunny=self.bunny, task=task, diagnostics=self.notes + self.hints)
+        state["models"] = self.models.snapshot(state["download"])
         if svc:
             try:
                 state.update(svc.snapshot())
@@ -288,10 +314,10 @@ class Studio:
                 state["diagnostics"].append(dict(code=err.code, message=str(err), level="error"))
         if task and task["status"] == "error":
             state["diagnostics"].append(dict(code=task["code"], message=task["message"], level="error"))
-        if state["devices"] and os.environ.get("CUDA_VISIBLE_DEVICES"):
-            state["diagnostics"].append(dict(code="gpu_filter", level="warning", message=(
-                f"启动环境设置了 CUDA_VISIBLE_DEVICES，当前可见 {len(state['devices'])} 张显卡。"
-                "如需查看全部显卡，请在启动终端清除该变量后重新打开 Studio。")))
+        if "CUDA_VISIBLE_DEVICES" in os.environ:
+            hint = "可在显卡模块取消本次筛选。" if self.desktop else "请在启动终端清除此变量后重新打开工作台。"
+            state["diagnostics"].append(dict(code="gpu_filter", level="warning",
+                message=f"启动环境设置了 CUDA_VISIBLE_DEVICES，当前可见 {len(state['devices'])} 张显卡。{hint}"))
         state["observations"] = self.observatory.reports
         state["prefill_advice"] = adviser.read(state) if adviser else None
         return state
@@ -318,6 +344,9 @@ class Studio:
             if action == "shutdown":
                 if self.service:
                     raise Error("busy", "请先停止本次启动的服务，再关闭 Studio。")
+                with self.download.lock:
+                    if self.download.worker and self.download.worker.is_alive():
+                        raise Error("busy", "请先暂停下载，再关闭 Studio。")
                 self.closing = True
                 return task_id
             self.begin(task_id, action, data)
@@ -603,8 +632,15 @@ class Studio:
             return dict(weights=native.pick_weights(data.get("kind"), self.observer))
         if action == "check_weights":
             return doctor.weights_check(native.local_path(data.get("weights")))
+        if action == "models":
+            return self.models.control(data)
         if action == "refresh":
-            self.refresh()
+            if data.get("show_all") is True:
+                if not self.desktop or self.service or "CUDA_VISIBLE_DEVICES" not in os.environ:
+                    raise Error("visibility_busy", "仅可在已停止服务的桌面版中取消本次显卡筛选。")
+                self.refresh(show_all=True)
+            else:
+                self.refresh()
             return dict(devices=len(self.devices))
         if action == "community":
             self.observatory.catalog.update(data.get("enabled"))
@@ -624,6 +660,11 @@ class Studio:
                 return svc.chat(data.get("text"), data.get("max_tokens", svc.config["max_tokens"]),
                                 self.update, **options)
             if action == "stop":
+                if data.get("idle_only"):
+                    state = svc.call("/health")
+                    if (state["status"] not in ("ok", "draining", "unloaded")
+                            or any(state.get(k) for k in ("active", "queued", "counting", "submitting"))):
+                        raise Error("model_busy", "当前服务仍有请求或正在切换，请等空闲后再应用。")
                 return self.stop(svc)
             if action == "load":
                 return self.load(svc)
@@ -712,7 +753,10 @@ class Studio:
         if action == "kernels":
             if workspace.scope != self.bunny.get("scope") or not self.optimizer.state(self)["kernels"]:
                 raise Error("preview_required", "请先预览单卡 Qwen4 方案，并确认引擎包含算子标定工具。")
-            return self.optimizer.tune(workspace, data.get("mode"), self.observer, self.emit)
+            result = self.optimizer.tune(workspace, data.get("mode"), self.observer, self.emit)
+            # A measured HC layout can change projection bytes, even on clear.
+            self.deploy("plan", cfg, workspace, current)
+            return result
         self.optimizer.bind(workspace)
         with self.lock:
             self.hints = []
@@ -731,7 +775,7 @@ class Studio:
             self.set_hardware(cfg)
         if action in ("trial", "trial_plan", "activate", "rollback"):
             if (self.plan or {}).get("variant") == "iq3_xxs":
-                raise Error("unsupported_model", "IQ3_XXS 目前使用引擎内置规划，暂不支持自动调优。")
+                raise Error("unsupported_model", "IQ3_XXS 使用内置部署规划。单卡可在本机算子中标定超连接。")
             if len(cfg["gpus"]) > 2:
                 raise Error("unsupported_devices", "三、四卡可在部署页标定并比较分层。模型实测调优支持单卡和双卡。")
             rollback = action == "rollback"
@@ -786,6 +830,9 @@ class Studio:
         if report["status"] != "ok":
             raise Error("invalid_weights", report["message"])
         probed = native.probe_selected(self.ae, config, self.devices, self.engine_help)
+        svc = self.service
+        if svc and svc.incarnation and isinstance(svc.plan, dict):
+            probed = studio_recommend.after_unload(probed[0], svc.plan), probed[1]
         hardware = self.measurements(config)
         offers = studio_recommend.recommend(self.host, probed[0], config, calibration=hardware["rows"],
                                            variant=report.get("variant", "q6_k_xl"))
@@ -950,7 +997,7 @@ class Studio:
             message = (f"已填入 Qwen4「{offer['title']}」方案，GPU {grant['gpu']} 显存上限 "
                        f"{grant['vram_mib']:,} MiB。{detail}。请预览确认后启动。")
             if getattr(args, "quick_tune", False) and iq3:
-                message += "IQ3_XXS 暂不参加自动调优。"
+                message += "IQ3_XXS 暂不参加自动调优的整模对照，可在调优页标定本机算子。"
             elif getattr(args, "quick_tune", False):
                 print("首次实测 · 预览通过，独占所选显卡最多 180 秒、6 次。新方案需手动应用。", flush=True)
                 self.plan, self.command, self.bunny = preview.plan, preview.command, preview.bunny
@@ -1033,8 +1080,12 @@ class Studio:
         if cpu and cfg["inference"].get("mtp") == "auto" and not self.caps.get("qwen_stream_boost"):
             raise Error("cpu_experts", "请升级引擎，或选择固定两步 MTP。")
         cmd = native.serve_args(self.ae, cfg, profile, self.caps["model_id"], supports_kv=supports_kv)
+        table = self.optimizer.table(workspace)
+        tuning_args = {"ops": table} if table else {}
+        if table and "verify_two" in current.get("demand", {}):
+            tuning_args["demand"] = current["demand"]
         if action == "plan":
-            plan = native.preview(cmd)
+            plan = native.preview(cmd, **tuning_args)
             native.check_inference(check, plan, self.devices)
             if plan.get("variant") == "iq3_xxs" and profile:
                 raise Error("unsupported_model", "IQ3_XXS 仅使用引擎内置规划，请清除已套用的调优方案。")
@@ -1050,11 +1101,10 @@ class Studio:
                     pass
         else:
             self.emit("正在启动独立的本机推理进程")
-            table = self.optimizer.table(workspace) if self.plan.get("variant") != "iq3_xxs" else None
             with self.lock:
                 if self.closing:
                     raise Error("closing", "Studio 正在退出。")
-                self.service = svc = native.Service(cfg, cmd, self.inference_key.load(), **({"ops": table} if table else {}))
+                self.service = svc = native.Service(cfg, cmd, self.inference_key.load(), **tuning_args)
                 svc.studio_scope = (workspace.scope, current["revision"])
                 svc.approved_plan = self.plan
                 self.adviser = None
@@ -1079,7 +1129,7 @@ class Studio:
             if action == "start":
                 svc.approved_plan = plan
             self.select_model(model_id)
-            if action == "start" and self.caps.get("bunny_v2") and current["demand"]["enabled"]:
+            if action == "start" and (self.caps.get("bunny_v2") or plan.get("variant")=="iq3_xxs") and current["demand"]["enabled"]:
                 svc.capture = tuning.Capture(workspace, current["profile"])
             if (action == "start" and self.caps["prefill_cuts"] and cfg["inference"].get("prefill_helper")
                     and len(cfg["gpus"]) >= 3):
@@ -1197,9 +1247,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, self.server.app.manage_key(data))
             if self.path == API + "/download":
                 app = self.server.app
-                info = app.download.control(data)
                 if data.get("mode") == "inspect":
+                    info = app.download.control(data)
                     info["qwen4"] = studio_recommend.qwen4_readiness(app.host, app.devices, variant=info["variant"])
+                else:
+                    with app.lock:
+                        if app.closing:
+                            raise Error("closing", "Studio 正在退出。")
+                        info = app.download.control(data)
                 return self.send(200, info)
             task_id = self.server.app.submit(data)
         except Exception as exc:
@@ -1230,6 +1285,16 @@ class Server(ThreadingHTTPServer):
         self.opening = None
 
     window = None
+    desktop = False
+    desktop_status = None
+
+    def close_if_idle(self):
+        try:
+            self.app.submit({"action": "shutdown"})
+        except Error:
+            return False
+        self.shutdown()
+        return True
 
     def entry(self):
         with self.auth_lock:
@@ -1240,8 +1305,22 @@ class Server(ThreadingHTTPServer):
     def service_actions(self):
         if self.app:
             self.app.maintenance()
+        if self.desktop:
+            app = self.app
+            with app.lock:
+                working = app.task and app.task["status"] == "running"
+                status = "WORK" if working else "SERVING" if app.service else "IDLE"
+                with app.download.lock:
+                    if app.download.worker and app.download.worker.is_alive():
+                        status = "DOWNLOAD"
+            if status != self.desktop_status:
+                print("STATUS " + status, flush=True)
+                self.desktop_status = status
         if self.window and self.window.requested():
-            self.open_browser()
+            if self.desktop:
+                print("FOCUS", flush=True)
+            else:
+                self.open_browser()
 
     def open_browser(self):
         url = self.entry()
@@ -1254,7 +1333,7 @@ class Server(ThreadingHTTPServer):
                 return
         except (OSError, webbrowser.Error):
             pass
-        print(f"无法自动打开浏览器，请在本机访问 {url}", flush=True)
+        print("NO_BROWSER" if self.desktop else f"无法自动打开浏览器，请在本机访问 {url}", flush=True)
 
 
 def main():
@@ -1273,6 +1352,7 @@ def main():
                             help="GPU index for --recommend" if name == "recommend_gpu" else "limit for --recommend")
     parser.add_argument("--port", type=int, default=0, help="Studio port, 0 chooses a free port")
     parser.add_argument("--open", action="store_true", help="open the one-time Studio entry in the default browser")
+    parser.add_argument("--desktop", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--use-api-key", action="store_true", help="use AE_API_KEY for external inference clients")
     parser.add_argument("--bunny-case", action="append", type=Path, help="three local two-turn JSON cases")
     args = parser.parse_args()
@@ -1298,7 +1378,7 @@ def main():
         parser.error("set AE_API_KEY before using --use-api-key")
     # A second shortcut click should reopen this service, including its model
     # and credentials. Custom invocations still get an independent instance.
-    if os.name == "nt" and args.open and not any((args.port, args.weights, args.preset,
+    if os.name == "nt" and (args.open or args.desktop) and not any((args.port, args.weights, args.preset,
                                                  args.preset_file, args.bunny_case, key)):
         if __package__:
             from .studio_window import StudioWindow
@@ -1308,21 +1388,31 @@ def main():
             if window.owner:
                 serve(args, parser, key, window)
             else:
-                print("已通知正在运行的 Studio 打开工作台。")
+                print("REUSED" if args.desktop else "已通知正在运行的 Studio 打开工作台。")
     else:
         serve(args, parser, key)
 
 
 def serve(args, parser, key, window=None):
     # Reserve the port before Studio probes the engine or imports a preset.
+    # Keep the WebView origin stable so themes and onboarding survive restarts.
+    port_file = args.state / "desktop-port"
+    server = None
+    if args.desktop and not args.port:
+        try:
+            port = int(port_file.read_text(encoding="ascii"))
+            if 1024 <= port <= 65535:
+                server = Server(None, port)
+        except (OSError, ValueError):
+            pass
     try:
-        server = Server(None, args.port)
+        server = server or Server(None, args.port)
     except OSError as exc:
         parser.error(f"无法监听工作台端口 {args.port}。请换用空闲端口或用 0 自动选择。{exc}")
     with server:
         server.window = window
         app = server.app = Studio(args.ae.resolve(), args.state.resolve(), str(args.weights) if args.weights else "",
-                                  key, args.bunny_case or ())
+                                  key, args.bunny_case or (), desktop=args.desktop)
         try:
             try:
                 if args.preset:
@@ -1334,11 +1424,24 @@ def serve(args, parser, key, window=None):
                     app.prefill_recommendation(args)
             except (Error, OSError, ValueError) as exc:
                 parser.error(str(exc))
-            print(f"Studio · {server.entry()}", flush=True)
-            if args.open:
-                if window:
-                    window.requested()  # The first tab covers clicks during engine discovery.
-                server.open_browser()
+            app.models.open(app.config["weights"])
+            if window:
+                window.requested()
+            if args.desktop:
+                if __package__:
+                    from .studio_window import listen
+                else:
+                    from studio_window import listen
+                if not args.port:
+                    args.state.mkdir(parents=True, exist_ok=True)
+                    port_file.write_text(str(server.server_port), encoding="ascii")
+                server.desktop = True
+                print("READY " + server.entry(), flush=True)
+                listen(server)
+            else:
+                print(f"Studio · {server.entry()}", flush=True)
+                if args.open:
+                    server.open_browser()
             server.serve_forever()
         except KeyboardInterrupt:
             pass

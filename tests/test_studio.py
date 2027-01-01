@@ -68,6 +68,24 @@ class StudioTest(unittest.TestCase):
         self.assertIsNone(app.service)
         app.submit(dict(action="shutdown"))
 
+    def test_desktop_close_protects_service_worker_and_download(self):
+        with patch.object(studio_runtime, "inventory", return_value=("fixture +server", CARDS, HOST)):
+            app = studio_server.Studio(self.ae, self.root)
+        with studio_server.Server(app) as server, patch.object(server, "shutdown") as shutdown:
+            app.service = Mock()
+            self.assertFalse(server.close_if_idle())
+            app.service = None
+            app.task = {"status": "running"}
+            self.assertFalse(server.close_if_idle())
+            app.task = None
+            app.download.worker = Mock()
+            self.assertFalse(server.close_if_idle())
+            self.assertFalse(app.closing)
+            shutdown.assert_not_called()
+            app.download.worker.is_alive.return_value = False
+            self.assertTrue(server.close_if_idle())
+            shutdown.assert_called_once()
+
     def test_named_preset_weight_override_forgets_the_previous_draft(self):
         cards = [dict(c, name="fixture") for c in CARDS]
         with patch.object(studio_runtime, "inventory", return_value=("fixture +server", cards, HOST)):

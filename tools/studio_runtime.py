@@ -81,7 +81,7 @@ def executable():
 def environment(**keys):
     env = os.environ.copy()
     # CLI-only experiments are not part of the published plan/profile identity.
-    for name in ("AE_API_KEY", "AE_CONTROL_KEY", "AE_CLIENT_KEYS", "AE_BUNNY_OPS",
+    for name in ("AE_API_KEY", "AE_CONTROL_KEY", "AE_CLIENT_KEYS", "AE_BUNNY_OPS", "AE_BUNNY_DEMAND",
                  "AE_TURING_MMA", "AE_TURING_Q5_DP4A", "AE_QWEN_PROMPT_WINDOW", "AE_TEST_EXPECT_TURING"):
         env.pop(name, None)
     return dict(env, CUDA_DEVICE_ORDER="PCI_BUS_ID", **keys)
@@ -157,9 +157,12 @@ def check_cuda_command(command):
         raise Error("cuda_host", str(exc)) from exc
 
 
-def run(command, timeout=30, **keys):
+def run(command, timeout=30, *, all_gpus=False, **keys):
     check_cuda_command(command)
-    p = subprocess.run(command, env=environment(**keys), capture_output=True, timeout=timeout,
+    env = environment(**keys)
+    if all_gpus:
+        env.pop("CUDA_VISIBLE_DEVICES", None)
+    p = subprocess.run(command, env=env, capture_output=True, timeout=timeout,
                        encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL)
     if p.returncode:
         message = p.stderr.strip().splitlines()
@@ -233,11 +236,30 @@ def explain(error):
     return error
 
 
-def inventory(ae):
+def windows_adapters():
+    """Read driver inventory once per probe. Never use SMI ordinals for execution."""
+    if os.name != "nt":
+        return []
+    smi = Path(os.environ["SystemRoot"]) / "System32" / "nvidia-smi.exe"
+    try:
+        result = subprocess.run([smi, "--query-gpu=pci.bus_id,name", "--format=csv,noheader"],
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
+                                creationflags=subprocess.CREATE_NO_WINDOW, check=True, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    cards = []
+    for line in result.stdout.splitlines():
+        pci, _, name = line.partition(",")
+        if name.strip():
+            cards.append(dict(pci=pci.lower().strip()[-12:], name=name.strip()))
+    return cards
+
+
+def inventory(ae, *, all_gpus=False):
     if not ae.is_file():
         raise Error("engine_missing", "未找到 ae，请用 --ae 指定已安装的程序。")
     version = run([ae, "--version"]).stdout.strip()
-    host = json.loads(run([ae, "devices"]).stdout)
+    host = json.loads(run([ae, "devices"], all_gpus=all_gpus).stdout)
     return version, host.pop("devices"), host
 
 
@@ -1099,8 +1121,16 @@ def serve_args(ae, config, profile=None, model_id=None, *, supports_kv=True):
     return args
 
 
-def preview(command):
-    for line in run([*command, "--plan"]).stderr.splitlines():
+def operator_env(ops, demand=None):
+    env = {"AE_BUNNY_OPS": str(ops)} if ops else {}
+    if ops and demand and demand.get("enabled") and "verify_two" in demand:
+        env["AE_BUNNY_DEMAND"] = " ".join(format(demand[k], ".8g") for k in ("mean_fresh", "verify_two", "verify_three"))
+    return env
+
+
+def preview(command, *, ops=None, demand=None):
+    env = operator_env(ops, demand)
+    for line in run([*command, "--plan"], **env).stderr.splitlines():
         if line.startswith("{") and "stages" in (plan := json.loads(line)):
             return plan
     raise Error("missing_plan", "ae 未返回容量计划，请检查版本及权重。")
@@ -1263,7 +1293,7 @@ def chat_chunks(reply):
 
 
 class Service:
-    def __init__(self, config, command, api_key=None, *, ops=None):
+    def __init__(self, config, command, api_key=None, *, ops=None, demand=None):
         if api_key and not re.fullmatch(r"[!-~]+", api_key):
             raise Error("invalid_key", "AE_API_KEY 需要使用可打印的 ASCII 字符，不能包含空格或换行。")
         self.ae, self.config = command[0], config
@@ -1277,8 +1307,7 @@ class Service:
         self.api_key = api_key or secrets.token_hex(32)
         self.control_key = secrets.token_hex(32)
         env = environment(AE_API_KEY=self.api_key, AE_CONTROL_KEY=self.control_key, AE_LOAD_PROGRESS="1")
-        if ops is not None:
-            env["AE_BUNNY_OPS"] = str(ops)
+        env.update(operator_env(ops, demand))
         check_cuda_command(command)
         self.load_trace = LoadTrace()
         self.child = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,

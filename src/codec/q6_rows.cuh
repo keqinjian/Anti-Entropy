@@ -57,5 +57,33 @@ __device__ __forceinline__ float weight(const Tile<Blocks>* tiles, int id, int b
     const float d = __half2float(tile.d[id % 8][b]) * row.scales[b][plane * 2 + lane / 16];
     return d * (int((lo & 15) | ((hi & 3) << 4)) - 32);
 }
+
+// Eight scales per half-warp, interleaved in the native Q6 row. Fetch
+// the aligned group once instead of eight scalar broadcasts per block.
+struct Block8 {
+    unsigned lo, hi, gains[2];
+    float d;
+
+    __device__ __forceinline__ void load(const Tile<8>& tile, int row, int b, int lane) {
+        const auto& r = tile.rows[row];
+        lo = r.bits[b].lo[lane];
+        hi = r.bits[b].hi[lane];
+        d = __half2float(tile.d[row][b]);
+        const auto s = *reinterpret_cast<const uint4*>(r.scales[b]);
+        const unsigned select = lane < 16 ? 0x6420 : 0x7531;
+        gains[0] = __byte_perm(s.x, s.y, select);
+        gains[1] = __byte_perm(s.z, s.w, select);
+    }
+
+    __device__ __forceinline__ float at(int p) const {
+        const int shift = (p / 4 * 2 + p % 2) * 8 + p / 2 % 2 * 4;
+        const int code = int(((lo >> shift) & 15) | (((hi >> (2 * p)) & 3) << 4)) - 32;
+        const int gain = static_cast<signed char>(gains[p / 4] >> (8 * (p % 4)));
+        // The biased product stays in [2^23, 2^24), where FP32 steps by one.
+        // A binary16 factor times this 13-bit integer is also exact.
+        const float q = __int_as_float(0x4b400000 + code * gain) - 12582912.f;
+        return d * q;
+    }
+};
 } // namespace ae::cuda::q6_rows
 #endif

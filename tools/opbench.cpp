@@ -8,6 +8,7 @@
 #include "opbench_oracle.hpp"
 #include "opbench_bunny.hpp"
 #include "opbench_slice.hpp"
+#include "opbench_verify.hpp"
 #ifdef AE_SERVER
 #include "server/protocol.hpp"
 #endif
@@ -31,16 +32,44 @@ using qwen::Layer;
 using bench::Trial;
 using bench::read;
 
+const char* expert_name(Encoding type) {
+    switch (type) {
+        case Encoding::Q6x4: return "Q6x4";
+        case Encoding::Q6_K: return "Q6_K";
+        case Encoding::IQ3_P: return "IQ3_P";
+        case Encoding::IQ3_S: return "IQ3_S";
+        case Encoding::IQ3_XXS: return "IQ3_XXS";
+        case Encoding::IQ4_XS: return "IQ4_XS";
+        case Encoding::Q4_K: return "Q4_K";
+        default: throw std::runtime_error("unknown Qwen4 expert layout");
+    }
+}
+
+const char* math_name(RoutedMath math) {
+    constexpr const char* names[]={"fp32","f16","i8","i8x2","i8x3","i8x4"};
+    return names[unsigned(math)];
+}
+
 struct Probe : qwen::detail::OperatorProbe {
     const Model* model=nullptr;
     std::set<int> layers;
     std::vector<int> shapes;
     int rounds=9,rows=0,projections=0,routed=0;
-    int prefix=0;
-    bool retain=false,state=false,both=false;
+    int prefix=0,sm=0;
+    bool retain=false,state=false,both=false,expert_only=false,verify=false;
     MatmulMode mode=MatmulMode::strict;
     int used=0,p50=0,p95=0,peak=0;
     uint64_t routes=0;
+
+    // A distinct observer keeps the ordinary verification, panel and streaming
+    // decisions intact. Report the real selection, not timings from this run.
+    void dispatch(int layer,int n,Encoding gate,Encoding down,RoutedMath math,
+                  const char* storage,const char* impl) override {
+        if (!layers.contains(layer)) return;
+        ++routed;
+        std::cout<<layer<<','<<n<<','<<expert_name(gate)<<','<<expert_name(down)<<','<<storage
+                 <<','<<math_name(qwen::prefill_math(mode,layer).routed)<<','<<math_name(math)<<','<<impl<<'\n';
+    }
 
     void measure(int layer,const char* op,int k,int m,int n,cudaStream_t s,
                  std::vector<Trial> trials,const bench::Oracle& oracle,int multiplicity=1) {
@@ -83,6 +112,13 @@ struct Probe : qwen::detail::OperatorProbe {
                  const qwen::Context& ctx,cudaStream_t s) override {
         if (start!=prefix || n!=rows || !layers.contains(layer)) return;
         ++projections;
+        if (expert_only) return;
+        if (verify) {
+            // All sizes share a live input prefix and a single weight load.
+            for (int size:{2,3,4,6,8,12})
+                if (size<=n) bench::measure_verify(layer,size,l,w,s,rounds,sm);
+            return;
+        }
         if (!shapes.empty()) {
             bench::BunnySweep sweep{layer,n,rounds,s,retain};
             for (int size:shapes) if (size<32) sweep.hc(l.attn,w.residual,size);
@@ -106,7 +142,7 @@ struct Probe : qwen::detail::OperatorProbe {
     }
 
     void attended(int layer,int start,int n,const Layer& l,const Workspace& w,cudaStream_t s) override {
-        if (!state && shapes.empty() && start==prefix && n==rows && layers.contains(layer))
+        if (!state && !expert_only && !verify && shapes.empty() && start==prefix && n==rows && layers.contains(layer))
             matrices(layer,n,l,w,s,true);
     }
 
@@ -161,7 +197,7 @@ struct Probe : qwen::detail::OperatorProbe {
     }
 
     void experts(int layer,int n,const Layer& l,const Workspace& w,cudaStream_t s) override {
-        if (state || !layers.contains(layer) || n!=rows) return;
+        if (state || verify || !layers.contains(layer) || n!=rows) return;
         ++routed;
         if (!shapes.empty()) return;
         auto counts=read(w.offsets,257,s);
@@ -175,10 +211,14 @@ struct Probe : qwen::detail::OperatorProbe {
         p50=counts[127]; p95=counts[243]; peak=counts.back();
         Buffer hidden(size_t(n)*4096*4),up(size_t(n)*4096*4);
         const bool packed=l.experts[0].format==Encoding::Q6x4;
+        const bool mixed=!packed && l.experts[0].format!=Encoding::Q6_K;
+        if (expert_only) std::cerr<<"expert_bank="<<layer<<':'<<expert_name(l.experts[0].format)
+                                  <<'/'<<expert_name(l.experts[1].format)<<'/'<<expert_name(l.experts[2].format)<<'\n';
         auto raw=[&](int p,float* y,ExpertPath impl={}) {
             const auto& a=l.experts[p];
             const float* x=p==2 ? hidden.data<float>() : w.x;
-            impl.grouped_raw(a.data,x,y,a.cols,a.rows,n*8,w.offsets,w.order,nullptr,p==2?1:8,s);
+            if (mixed) grouped_iq(a.format,a.data,x,y,a.cols,a.rows,n*8,w.offsets,w.order,nullptr,p==2?1:8,s);
+            else impl.grouped_raw(a.data,x,y,a.cols,a.rows,n*8,w.offsets,w.order,nullptr,p==2?1:8,s);
         };
         auto gate_raw=[&](float* y,ExpertPath impl={}) {
             raw(0,y,impl);
@@ -208,7 +248,32 @@ struct Probe : qwen::detail::OperatorProbe {
                 impl.down(l.experts[2].data,hidden.data<float>(),y,n,w.top,w.offsets,w.order,s);
             }});
         };
-        if (!packed && (path.math==RoutedMath::i8x2 || path.math==RoutedMath::i8x3)) {
+        if (mixed) {
+            const auto& g=l.experts[0];
+            const auto& u=l.experts[1];
+            const auto& d=l.experts[2];
+            if (mixed_iq_panel(g.format,u.format,d.format)) {
+                if (n<=4) {
+                    for (bool quartets:{false,true}) {
+                        const char* label=quartets?"iq-direct4":"iq-direct";
+                        gates.push_back({label,[&,quartets](float* y){
+                            direct_iq(g.format,g.data,u.data,w.x,y,n,w.top,nullptr,s,0,quartets);
+                        }});
+                        downs.push_back({label,[&,quartets](float* y){
+                            direct_iq(d.format,d.data,nullptr,hidden.data<float>(),y,n,w.top,nullptr,s,0,quartets);
+                        }});
+                    }
+                } else if (path.math==RoutedMath::i8x2 || path.math==RoutedMath::i8x3) {
+                    const auto label=std::string("iq-")+math_name(path.math);
+                    gates.push_back({label,[&](float* y){
+                        path.iq_gate_up(g.format,g.data,u.data,w.x,y,n,w.offsets,w.order,s);
+                    }});
+                    downs.push_back({label,[&](float* y){
+                        path.iq_projection(d.format,2,d.data,hidden.data<float>(),y,n,w.offsets,w.order,nullptr,0,s);
+                    }});
+                }
+            }
+        } else if (!packed && (path.math==RoutedMath::i8x2 || path.math==RoutedMath::i8x3)) {
             const char* label=path.math==RoutedMath::i8x2 ? "q6-slot-i8x2" : "q6-slot-i8x3";
             gates.push_back({label,[&](float* y) {
                 for (int p:{0,1})
@@ -242,22 +307,36 @@ int wmain(int argc,wchar_t** argv) try {
 int main(int argc,char** argv) try {
 #endif
     if (argc<6) throw std::invalid_argument(
-        "ae_opbench WEIGHTS PROMPT ROWS MODE LAYER... [--rounds N] [--gpu ID] [--cores N] [--retain | --both | --state] [--bunny N] [--slice] [--prefix N] [--chat TOKENS WINDOW] [--draft MTP LOOKUP AUTO] [--turn INPUT OUTPUT LIMIT PROPOSED ACCEPTED BATCHES]");
+        "ae_opbench WEIGHTS PROMPT ROWS MODE LAYER... [--rounds N] [--gpu ID] [--cores N] "
+        "[--retain | --both | --state | --experts | --verify | --dispatch [--tokens N]] [--vram-mib N] "
+        "[--projection-cache-mib N] [--bunny N] [--slice] [--prefix N] [--chat TOKENS WINDOW] [--draft MTP LOOKUP AUTO] "
+        "[--turn INPUT OUTPUT LIMIT PROPOSED ACCEPTED BATCHES]");
     Probe probe;
     probe.rows=std::stoi(argv[3]);
-    probe.mode=parse_matmul(std::filesystem::path(argv[4]).string());
+    const auto mode=std::filesystem::path(argv[4]).string();
+    if (mode!="boost") probe.mode=parse_matmul(mode);
     struct Turn {
         unsigned input,output,limit,proposed,accepted,batches;
     };
     std::vector<Turn> history;
     Request r;
-    bool slice=false;
-    unsigned cores=4;
+    bool slice=false,dispatch=false,cache_limit=false;
+    unsigned cores=4,tokens=1;
+    uint64_t cap=UINT64_MAX;
     int device=0,request_tokens=0,window=0;
     for (int i=5;i<argc;++i) {
         const auto arg=std::filesystem::path(argv[i]).string();
         if (arg=="--gpu" && i+1<argc) device=std::stoi(argv[++i]);
         else if (arg=="--slice") slice=true;
+        else if (arg=="--experts") probe.expert_only=true;
+        else if (arg=="--verify") probe.verify=true;
+        else if (arg=="--dispatch") dispatch=true;
+        else if (arg=="--vram-mib" && i+1<argc) cap=std::stoul(argv[++i])*MiB;
+        else if (arg=="--projection-cache-mib" && i+1<argc) {
+            r.projection_cache=std::stoul(argv[++i])*MiB;
+            cache_limit=true;
+        }
+        else if (arg=="--tokens" && i+1<argc) tokens=std::stoul(argv[++i]);
         else if (arg=="--cores" && i+1<argc) cores=std::stoul(argv[++i]);
         else if (arg=="--rounds" && i+1<argc) probe.rounds=std::stoi(argv[++i]);
         else if (arg=="--bunny" && i+1<argc) probe.shapes.push_back(std::stoi(argv[++i]));
@@ -280,11 +359,22 @@ int main(int argc,char** argv) try {
         else if (arg=="--prefix" && i+1<argc) probe.prefix=std::stoi(argv[++i]);
         else probe.layers.insert(std::stoi(argv[i]));
     }
+    const int captures=dispatch+probe.expert_only+probe.verify+probe.state;
+    if (captures>1 || (captures && (probe.retain || !probe.shapes.empty())))
+        throw std::invalid_argument("choose a single benchmark mode");
+    if ((!dispatch && tokens!=1) || (!dispatch && !probe.verify && cap!=UINT64_MAX))
+        throw std::invalid_argument("--tokens requires --dispatch, --vram-mib requires --dispatch or --verify");
+    if ((mode=="boost" || cache_limit) && !dispatch && !probe.expert_only)
+        throw std::invalid_argument("production Boost and --projection-cache-mib require --dispatch or --experts");
+    if (probe.verify && probe.rows>12)
+        throw std::invalid_argument("--verify samples verification prefixes up to 12 rows");
+    const int min_rows=dispatch || probe.state ? 1 : captures ? 2 : 32;
     if (probe.layers.empty() || *probe.layers.begin()<0 || *probe.layers.rbegin()>=40 ||
-        probe.rows<(probe.state?1:32) || probe.rows>4096 || probe.rounds<3 || probe.rounds>101 || !(probe.rounds%2))
-        throw std::invalid_argument("select layers 0..39, rows 32..4096 (state 1..4096) and odd rounds 3..101");
-    if (probe.prefix<0 || probe.prefix>262143-probe.rows)
-        throw std::invalid_argument("--prefix requires room for the replay window and one output token");
+        probe.rows<min_rows ||
+        probe.rows>4096 || probe.rounds<3 || probe.rounds>101 || !(probe.rounds%2))
+        throw std::invalid_argument("select layers 0..39, rows 32..4096 (experts 2+, state/dispatch 1+) and odd rounds 3..101");
+    if (probe.prefix<0 || probe.prefix>262143-probe.rows || !tokens || tokens>unsigned(262144-probe.prefix-probe.rows))
+        throw std::invalid_argument("--prefix requires room for the replay window and output tokens");
     if (probe.both && probe.shapes.empty()) throw std::invalid_argument("--both needs --bunny");
     for (int n:probe.shapes) {
         if (probe.state || n>probe.rows || (n!=2 && n!=3 && n<32))
@@ -293,9 +383,9 @@ int main(int argc,char** argv) try {
                       probe.rows<1024 || probe.rows%64))
             throw std::invalid_argument("Bunny Q8 needs guarded layers 0..15 and aligned ROWS >= 1024");
     }
-    if (probe.state && (probe.mode!=MatmulMode::strict || probe.retain))
-        throw std::invalid_argument("--state uses strict mode without --retain");
-    if (!probe.state && probe.mode==MatmulMode::strict && !probe.retain)
+    if ((probe.state || probe.verify) && probe.mode!=MatmulMode::strict)
+        throw std::invalid_argument("--state and --verify use strict mode");
+    if (!captures && probe.mode==MatmulMode::strict && !probe.retain)
         throw std::invalid_argument("strict comparison requires --retain");
     if (slice && (probe.shapes.empty() || probe.prefix || request_tokens || !history.empty()))
         throw std::invalid_argument("--slice requires --bunny without session replay");
@@ -304,15 +394,7 @@ int main(int argc,char** argv) try {
     std::ifstream f(std::filesystem::path(argv[2]),std::ios::binary);
     if (!f) throw std::runtime_error("cannot read workload");
     auto model=read_model(std::array{std::filesystem::path(argv[1])});
-    // Only the full comparison replays the raw Q6_K and Q6x4 kernels.
-    // Check all three matrices before allocating a device or timing a trial.
-    if (!probe.state && probe.shapes.empty()) {
-        for (int layer:probe.layers) for (auto name:{"ffn_gate_exps","ffn_up_exps","ffn_down_exps"}) {
-            const auto& t=model.find("blk."+std::to_string(layer)+"."+name+".weight");
-            if (t.type!="Q6_K")
-                throw std::invalid_argument("expert comparison requires Q6_K, found "+t.type+" in "+t.name);
-        }
-    }
+    // The production weight index checks each expert bank before capture.
     probe.model=&model;
     qwen::Tokenizer tokenizer(model.parts.front());
     std::string prompt{std::istreambuf_iterator<char>(f),{}};
@@ -336,9 +418,9 @@ int main(int argc,char** argv) try {
     const int length=probe.prefix+probe.rows;
     if (r.ids.size()<size_t(length)) throw std::runtime_error("not enough prompt tokens");
     r.ids.resize(length);
-    r.max_tokens=1;
+    r.max_tokens=tokens;
     r.dispatch=qwen::Dispatch::eager;
-    r.context=std::max(8192,length+1);
+    r.context=std::max(8192u,unsigned(length)+tokens);
     unsigned cached=0;
     for (const auto& t:history) {
         if (t.input<=cached || t.input>unsigned(probe.prefix) || !t.output || t.output>t.limit ||
@@ -350,25 +432,56 @@ int main(int argc,char** argv) try {
     if (cached>unsigned(probe.prefix)) throw std::invalid_argument("history exceeds cache range");
     r.prefix_cache=probe.prefix!=0;
     r.window=window?window:(probe.prefix?4096:probe.rows);
+    if (dispatch || probe.verify || probe.expert_only) r.window=std::max(r.window,32u);
     r.sgemm=true;
     Limits lim;
     lim.cores=cores;
     lim.ram=24576*MiB;
     lim.gpus={device};
-    lim.caps={UINT64_MAX};
+    lim.caps={cap};
     auto host=ae::probe(lim.gpus);
     if (host.devices.empty()) throw std::runtime_error("selected GPU unavailable");
     const auto& gpu=host.devices.front();
+    probe.sm=gpu.sm;
+    if (mode=="boost") {
+        const auto resolved=boost_matmul(model,host,lim,r);
+        if (!resolved || *resolved==MatmulMode::flash_iq)
+            throw std::invalid_argument("cannot resolve Qwen4 Boost on this device");
+        probe.mode=*resolved;
+        r.auto_codec=true;
+        // Timed comparisons also need private outputs outside the weight arena.
+        if (dispatch && !cache_limit && probe.mode==MatmulMode::guarded) r.projection_cache=UINT64_MAX;
+        std::cerr<<"resolved_boost="<<matmul_name(probe.mode)<<'\n';
+    }
+    if (dispatch || cache_limit || mode=="boost") r.matmul=probe.mode;
     if (slice) {
         if (auto mode=boost_matmul(model,host,lim,r))
             std::cerr<<"bunny_boost="<<matmul_name(*mode)<<'\n';
-        if (gpu.sm<80) {
-            // Volta's paired FP16 and Turing's staged prefill both omit
-            // Q8x4 digits. Their short HC verification still uses FP32.
+    }
+    bool iq_mma=false;
+    if (!probe.shapes.empty() && std::ranges::max(probe.shapes)>=32) {
+        // K-block input projections do not share Q8x4's kernel IDs.
+        // Preserve the HC sweep without assigning unrelated timings to Q8.
+        const bool q8=std::ranges::all_of(probe.layers,[&](int layer) {
+            const char* key=layer%4==3 ? ".attn_q.weight" : ".attn_qkv_gate.weight";
+            return model.find("blk."+std::to_string(layer)+key).type=="Q8_0";
+        });
+        if (gpu.sm<80 || !q8) {
+            std::cerr<<"bunny_skip_q8="<<(gpu.sm<80?"arch":"layout")<<'\n';
+            // IQ panels reuse a 1024-row mixer sample. The attention output
+            // has twice the mixer's width and consumes two rows per input.
+            const bool iq_window=slice && (gpu.sm==70 || gpu.sm>=80) &&
+                std::ranges::find(probe.shapes,1024)!=probe.shapes.end() &&
+                std::ranges::any_of(probe.layers,[&](int i) {
+                    return i%4!=3 && model.find("blk."+std::to_string(i)+".attn_qkv_gate.weight").type=="Q5_K";
+                });
             std::erase_if(probe.shapes,[](int n){ return n>=32; });
-            if (probe.shapes.empty()) throw std::runtime_error("select --bunny 2 or 3 for this GPU");
-            r.ids.resize(32);
-            probe.rows=32;
+            if (probe.shapes.empty()) throw std::runtime_error("select --bunny 2 or 3 for this GPU and model");
+            if (slice) {
+                iq_mma=iq_window && gpu.sm>=80 && probe.rows>=4096 && gpu.free>=1024*MiB;
+                probe.rows=iq_window ? std::min(probe.rows,2048) : 32;
+                r.ids.resize(probe.rows);
+            }
         }
     }
     int driver=0,runtime=0;
@@ -382,14 +495,18 @@ int main(int argc,char** argv) try {
     for (int id:r.ids) key=key*1000003+id;
     std::cerr<<gpu.name<<" sm_"<<gpu.sm<<" PCI "<<gpu.pci<<" driver_api="<<driver
              <<" runtime="<<runtime<<" cublas="<<major<<'.'<<minor<<'.'<<patch<<" input_key="<<key<<'\n';
-    if (!probe.shapes.empty()) {
+    if (probe.verify) {
+        std::cout<<bench::verify_header;
+    } else if (dispatch) {
+        std::cout<<"layer,rows,gate,down,storage,requested,resolved,implementation";
+    } else if (!probe.shapes.empty()) {
         std::cerr<<"bunny_binding="<<ae::cuda::bunny::binding(device)<<'\n';
         std::cout<<"layer,rows,op,candidate,n,m,k,retained,graph,scratch,exact,median_us,p95_us";
     } else if (probe.state)
         std::cout<<"layer,rows,op,path,prefix,reference,committed,median_us,p95_us,restore_median_us";
     else
         std::cout<<"layer,rows,op,path,n,m,k,active,bucket_p50,bucket_p95,bucket_max,median_us,p95_us,tflops,rel_l2,max_abs,fp64_sample_rel_l2,reference,routes";
-    for (int i=0;i<probe.rounds;++i) std::cout<<",us_"<<i+1;
+    if (!dispatch && !probe.verify) for (int i=0;i<probe.rounds;++i) std::cout<<",us_"<<i+1;
     if (probe.state) for (int i=0;i<probe.rounds;++i) std::cout<<",restore_us_"<<i+1;
     std::cout<<'\n'<<std::setprecision(9);
     if (slice) {
@@ -397,11 +514,11 @@ int main(int argc,char** argv) try {
         require_budget("VRAM",budget,gpu.free);
         require_budget("RAM",budget,host.free_ram);
         check(cudaSetDevice(device));
-        bench::calibrate_slices(model,r.ids,probe.layers,probe.shapes,probe.rounds,probe.retain,probe.both);
+        bench::calibrate_slices(model,r.ids,probe.layers,probe.shapes,probe.rounds,probe.retain,probe.both,gpu.sm,iq_mma);
         return 0;
     }
     Callbacks cb;
-    cb.on_plan=[](const auto& p) {
+    if (!dispatch && !probe.verify) cb.on_plan=[](const auto& p) {
         if (p.resident!=40) throw std::runtime_error("operator capture requires resident weights");
     };
     Engine engine(model,host,lim,r,cb);
@@ -426,13 +543,16 @@ int main(int argc,char** argv) try {
         if (engine.run(warm).cached_tokens!=cached)
             throw std::runtime_error("prefix did not extend the reconstructed history");
     }
-    Probe::active=&probe;
+    auto& hook=dispatch ? Probe::observer : Probe::active;
+    hook=&probe;
     const auto completion=engine.run(r);
-    Probe::active=nullptr;
+    hook=nullptr;
     if (completion.cached_tokens!=unsigned(probe.prefix))
         throw std::runtime_error("state replay missed the requested prefix");
-    if (probe.projections!=int(probe.layers.size()) || (!probe.state && probe.routed!=probe.projections))
-        throw std::runtime_error("missing real operator inputs, use a resident Q6 plan");
+    if (dispatch) {
+        if (!probe.routed) throw std::runtime_error("no expert dispatch recorded");
+    } else if (probe.projections!=int(probe.layers.size()) || (!probe.state && !probe.verify && probe.routed!=probe.projections))
+        throw std::runtime_error("missing real operator inputs, use a resident Qwen4 plan");
 } catch (const std::exception& e) {
     std::cerr<<e.what()<<'\n';
     return 1;

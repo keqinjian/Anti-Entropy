@@ -33,6 +33,19 @@ out/turing/ae devices
 AE_TURING_MMA=1 AE_TEST_EXPECT_TURING=1 out/turing/ae_dense_test
 ```
 
+## Bunny 实验筛选
+
+在源码仓库中运行，按设备调整预算。此模式加载整模，建议独占一张 SM75 显卡。
+
+```sh
+python tools/bunny_kernels.py --mode turing --engine out/turing/ae --weights /path/to/Qwen4-IQ3 \
+  --gpu 0 --cores 2 --vram-mib 13824 --ram-mib 8192 --out out/turing-trial
+```
+
+Bunny 在 512 词元输入上分别比较默认路径、DP4A、MMA 和二者联合。GTX 16 及未知型号只试 DP4A。用另一个 1002 词元输入反序复核最快方案。两次都要求生成的 128 个词元与对应基线一致、专家驻留和投影预算匹配、推理总耗时缩短超过 3%。MMA 还须实际执行整数专家行。
+
+查看 `out/turing-trial/turing.json`。若状态为 `candidate`，将 `cli_environment` 应用于独立的 `ae run` 进程即可试用，`arguments` 为复测所用参数。该模式只给出单卡 Boost CLI 建议，保留已有算子表和服务默认设置。
+
 ## 实测参考：单张 Tesla T4
 
 以 `d0ff9f5` 为基线的同一候选构建（含 Linux 可移植性修复），三个实验开关关闭作为对照。CUDA 13.0.88，[Qwen4 35B A3B UD-IQ3_XXS 固定版本](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda/UD-IQ3_XXS)，两片 SHA-256 分别为 `0a55bfdb706aef740d138c4d1c4c0ac19ca4d715eaf5c37523bb0a028edc20e4` 和 `419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4`。相同权重、输入 token、greedy 输出，context 2048、window 512、显存预算 13824 MiB、RAM 8192 MiB、pinned 128 MiB、1 物理核、MTP/lookup 均关闭。以下是单次观测，不是跨设备性能保证。

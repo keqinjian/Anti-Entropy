@@ -23,3 +23,7 @@ class PrefillProfile(unittest.TestCase):
             result = prefill_profile.profile(trace, other, window=32)
             self.assertFalse(result['baseline']['same_input'])
             self.assertNotIn('delta_ms', result['first']['devices']['0'])
+            self.assertNotIn('layer_delta_us', result)
+            paired = prefill_profile.profile(trace, trace, window=32)['layer_delta_us']
+            self.assertEqual([r['layer'] for r in paired], list(range(40)))
+            self.assertTrue(all(r['gate_up'] == 0 for r in paired))

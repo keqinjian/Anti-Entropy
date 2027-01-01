@@ -173,6 +173,21 @@ class RecommendApiTest(unittest.TestCase):
             self.assertFalse(any(r["ok"] for r in rows))
             self.assertIsNone(self.app.plan)
 
+    def test_replacement_does_not_stop_busy_service(self):
+        svc = self.app.service = Mock(incarnation="current", capture=None)
+        svc.call.return_value = dict(status="ok", active=1, queued=0)
+        task = self.submit("stop", incarnation="current", idle_only=True)
+        self.assertEqual(task["code"], "model_busy")
+        svc.control.assert_not_called()
+        svc.close.assert_not_called()
+
+    def test_replacement_reclaims_only_its_own_plan(self):
+        cards = [dict(self.card, free_bytes=2 << 30), dict(self.card, gpu=2, free_bytes=1 << 30)]
+        plan = dict(stages=[dict(gpu=1, bytes=12 << 30)], prefill_helper=dict(gpu=2, bytes=4 << 30))
+        result = studio_server.studio_recommend.after_unload(cards, plan)
+        self.assertEqual([r["free_bytes"] >> 30 for r in result], [14, 5])
+        self.assertEqual(cards[0]["free_bytes"], 2 << 30)
+
     def test_stop_and_unload_can_be_bound_to_the_displayed_instance(self):
         svc = self.app.service = Mock(incarnation="new", capture=None)
         svc.child.poll.return_value = None
@@ -302,7 +317,7 @@ class RecommendApiTest(unittest.TestCase):
         self.card["sm"] = 75
         probed = [self.card], "--kv-format f32 guarded staged bunny-service-v2 qwen-stream-boost --prefill-helper"
 
-        def plan(cmd):
+        def plan(cmd, *, ops=None):
             self.assertNotIn("--codec-policy", cmd)
             self.assertNotIn("--cpu-experts", cmd)
             self.assertNotIn("--bunny-state", cmd)
@@ -327,12 +342,18 @@ class RecommendApiTest(unittest.TestCase):
                 self.assertFalse(self.app.caps["bunny"] or self.app.caps["quick"] or self.app.caps["prefill_helper"])
                 self.assertEqual(self.app.caps["codec_policies"], ["baseline"])
                 self.assertEqual(self.submit("trial_plan", config=row["config"])["code"], "unsupported_model")
-            with patch.object(native, "Service") as service:
+            # IQ3 can switch verified HC kernels without promoting a Q6 whole-model policy.
+            with (patch.object(self.app.optimizer, "available", True),
+                  patch.object(self.app.optimizer, "tune", return_value={"status": "ready"}),
+                  patch.object(self.app.optimizer, "table", return_value="selected.ops"),
+                  patch.object(native, "Service") as service):
+                self.assertEqual(self.submit("kernels", config=rows[1]["config"], mode="quick")["status"], "done")
+                self.assertEqual(native.preview.call_args.kwargs["ops"], "selected.ops")
                 svc = service.return_value
                 svc.start.return_value = self.app.plan.copy()
                 svc.model = dict(id=native.QWEN, model_id=native.QWEN, matmul="staged")
                 self.assertEqual(self.submit("start", config=rows[1]["config"])["status"], "done")
-                self.assertNotIn("ops", service.call_args.kwargs)
+                self.assertEqual(service.call_args.kwargs["ops"], "selected.ops")
                 self.assertFalse(self.app.caps["bunny"])
 
             with patch.object(native, "probe_selected", side_effect=lambda ae, cfg, devices, _: (devices, probed[1])):

@@ -209,6 +209,12 @@ void report_plan(const qwen::Plan& p,const qwen::Request& r,const Selection& sel
               << ",\"attention_scratch_bytes\":" << p.attention_scratch_bytes
               << ",\"projection_cache_bytes\":" << p.projection_cache_bytes
               << ",\"hc_verify_bytes\":" << p.hc_verify_bytes
+              << ",\"iq_lift_bytes\":" << p.iq_lift_bytes
+              << ",\"iq_mma_bytes\":" << p.iq_mma_bytes
+              << ",\"measured_prefill_bytes\":" << p.measured_prefill_bytes
+              << ",\"estimated_prefill_saved_us\":" << p.saved_window_us
+              << ",\"estimated_verify_saved_us\":" << p.saved_verify_us
+              << ",\"q5_verify_bytes\":" << p.q5_verify_bytes
               << ",\"winner_bytes\":" << p.winner_bytes
               << ",\"prefill_buffer_bytes\":" << p.prefill_buffer_bytes
               << ",\"mtp_max\":" << p.mtp << ",\"lookup_max\":" << p.lookup

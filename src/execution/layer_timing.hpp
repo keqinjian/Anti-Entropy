@@ -4,6 +4,7 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 
 namespace ae::qwen::detail {
 
@@ -65,8 +66,12 @@ class LayerTiming {
         used_=0;
     }
 public:
-    void begin(int rows) {
-        enabled_=rows>=32;
+    static bool trace_short(int n) {
+        static const bool sample=std::getenv("AE_SHORT_SAMPLE")!=nullptr;
+        return sample && (n==2 || n==3);
+    }
+    void begin(int rows,bool eager=false) {
+        enabled_=rows>=32 || (eager && trace_short(rows));
         if (!enabled_) return;
         if (used_) {
             const auto status=cudaEventQuery(stamps_[used_-1]);
@@ -143,7 +148,8 @@ public:
 #else
 public:
     void wait(const cuda::Stream& stream) { stream.wait(); }
-    void begin(int) {}
+    static constexpr bool trace_short(int) { return false; }
+    void begin(int,bool=false) {}
     template<class Matrix> void projection(const Matrix&,int) {}
     template<class Matrix> void output(const Matrix&,const void*) {}
     void experts(cuda::RoutedMath) {}

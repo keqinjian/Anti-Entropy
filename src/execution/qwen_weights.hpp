@@ -84,7 +84,7 @@ struct Layout {
     // The final panels revert to native order on their own.
     // Spread the persistent slots over the other layers to avoid duplicates.
     int seed_end() const { return segment.end-int(adaptive); }
-    bool elastic=false, overlap=false;
+    bool elastic=false, overlap=false, mixed_loans=false;
     uint64_t input_tile=0,input_backing=0,host_input=0; // staged from file or ordinary RAM
     uint64_t map_bytes=0,mapped_input=0; // pinned, not part of the expert payload
     bool indexed=false, input=false;
@@ -96,7 +96,8 @@ struct Layout {
     uint64_t device_total() const { return weights+workspace+transfer+cache_bytes()+projection_bytes; }
     bool q6x4=false;
     uint64_t lift_gates=0,lift_down=0;
-    uint64_t lift_experts(const Model&,uint64_t room);
+    uint64_t mma_gates=0, mma_bytes=0;
+    uint64_t plan_iq(const Model&,uint64_t room,const Request&,int sm,int device);
     bool volta_decode(int sm) const {
         return sm==70 && (q6x4 || mixed) && !slots && resident==segment.end;
     }
@@ -104,11 +105,17 @@ struct Layout {
         return sm==70 && slots && stream_boost(mode,option);
     }
     uint64_t projection_bytes=0;
+    uint64_t measured_prefill_bytes=0;
+    double saved_window_us=0, saved_verify_us=0;
     struct Projection { const Tensor* tensor; uint64_t bytes; bool short_fp32=false; };
     std::vector<Projection> projections;
     std::vector<const Tensor*> verify_inputs;
-    struct VerifyMixer { int layer; bool ffn; };
+    unsigned q5_row_bytes=0;
+    unsigned q5_mask=0,q6_mask=0;
+    unsigned q4_pairs=~0u,iq4_pairs=~0u;
+    struct VerifyMixer { int layer; bool ffn; unsigned rows; };
     std::vector<VerifyMixer> verify_mixers;
+    bool retain_mixers(const Model&,uint64_t room,unsigned rows);
     // The two planes contain all Q8 bytes. Only their norm table is extra.
     static constexpr uint64_t screen_bytes=uint64_t(vocab)*sizeof(float2);
     bool screen=false;
@@ -194,6 +201,7 @@ struct Matrix {
     const float* short_fp32=nullptr;
 
     const std::byte* verify=nullptr;
+    unsigned verify_mask=0;
 
     // A borrowed panel remains valid until the next use of the dense slab.
     const void* half_view(int n,int offset=0) const {
@@ -203,7 +211,10 @@ struct Matrix {
     }
 
     void operator()(const float* in,float* out,cudaStream_t s,int n=1) const {
-        if (n<=3 && verify) return cuda::verify_q5(verify,in,out,rows,n,s);
+        if (n<=3 && (verify_mask&(1u<<n))) {
+            if (format==cuda::Encoding::Q6_K) return cuda::verify_q6_output(data,in,out,n,s);
+            return cuda::verify_q5(verify,in,out,rows,n,s);
+        }
         if (n>=2 && n<=4 && format==cuda::Encoding::Q8x4 && cols==4096 && rows==2048 &&
             cuda::verify_q8_output(data,in,out,s,n)) return;
         if (n>=32 && dense && dense->multiply(format,data,in,out,cols,rows,n,0,expanded,short_fp32)) return;
@@ -235,6 +246,7 @@ struct Mixer {
     Matrix down,up;
     int hc_candidate=cuda::hc_candidate::automatic;
     const void* verify_panel=nullptr;
+    unsigned verify_mask=0;
 };
 struct Gdn { Matrix qkvz, ba; const float *conv,*decay,*bias,*norm; };
 struct Qsa {
@@ -247,6 +259,7 @@ struct Layer {
     Qsa attention{};
     Matrix projection,router,shared_router;
     std::array<Matrix,3> experts,shared; // gate, up, down
+    std::array<const void*,2> gate_panel{};
     size_t expert_stride(int p) const {
         const auto& a=experts[p];
         return cuda::row_bytes(a.format,a.cols)*a.rows;

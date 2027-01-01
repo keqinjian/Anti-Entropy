@@ -9,6 +9,8 @@
 namespace ae::cuda {
 
 struct Routes;
+inline constexpr std::size_t iq_mma_expert_bytes=4096*136;
+void pack_iq_mma(Encoding type,const void* source,void* panel,cudaStream_t s,int experts=256);
 int routed_tensor_target();
 inline bool routed_tensor_supported() { return routed_tensor_target()>=80; }
 // Disjoint FP32 matrices, with four-element aligned rows.
@@ -23,7 +25,8 @@ struct ExpertPath {
     void grouped_raw(const void* w,const float* x,float* y,int k,int m,int routes,
                      const int* offsets,const int* order,const int* slots,int divisor,cudaStream_t) const;
     void iq_gate_up(Encoding,const void* gate,const void* up,const float* x,float* y,int n,
-                    const int* offsets,const int* order,cudaStream_t) const;
+                    const int* offsets,const int* order,cudaStream_t,
+                    const void* gate_panel=nullptr,const void* up_panel=nullptr) const;
     // Call Gate, Up, Down in order. Gate and Up use the same output.
     void iq_projection(Encoding,int p,const void* w,const float* x,float* y,int n,
                        const int* offsets,const int* order,const int* slots,int stride,cudaStream_t) const;
@@ -32,7 +35,7 @@ struct ExpertPath {
     void gate(const void* g,const void* u,const float* x,float* h,float* tmp,int n,
               const Routes*,const int* offsets,const int* order,cudaStream_t) const;
     // Deliver the delayed FFN update in channel slices when the working set fits.
-    bool down_update(const void* w,const float* h,float* routed,int n,const Routes*,
+    bool down_update(Encoding,const void* w,const float* h,float* routed,int n,const Routes*,
                      const int* offsets,const int* order,float* x,const float* shared,
                      const float* score,cudaStream_t) const;
     void down(const void* w,const float* h,float* y,int n,const Routes*,
@@ -72,6 +75,8 @@ public:
     Dense(const Dense&)=delete;
     ~Dense();
     bool enabled() const { return backend_!=nullptr; }
+    // Only during model upload, before the first projection consumes the slab.
+    std::byte* upload_scratch() const { return storage_.data(); }
     bool half_mix() const { return half_mix_; }
     // The shared HC mixer can be enabled independently of Q8x4 tail projections.
     void enable_resident_tiles(Dense& prefix);

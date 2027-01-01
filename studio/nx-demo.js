@@ -103,6 +103,14 @@ window.nxDemo = (() => {
                 decision:{status:'regressed', challenger:null, screening:{compact:{score:.982, regression:true}}, validation:[]}}]},
         task:null, diagnostics:[], prefill_advice:null};
 
+    const lesson = new URLSearchParams(location.search).has('lesson');
+    if (lesson) {
+        Object.assign(state.config, {weights:'', gpus:[]});
+        Object.assign(state.service, {status:'stopped', port:null, model:null, config:null, plan:null, incarnation:null});
+        recent.length = 0;
+        Object.assign(state, {plan:null, command:''});
+    }
+
     // ---------- simulation ----------
     const jobs = [];
     function tick() {
@@ -163,6 +171,7 @@ window.nxDemo = (() => {
         const thinking = args.reasoning_effort ? 60 + Math.round(Math.random() * 120) : 0;
         const answer = {answer:'逆熵把权重按层分配到所选显卡', layers:LAYERS, gpus:state.service.config.gpus.length, ok:true};
         const text = args.response_format ? JSON.stringify(args.response_format === 'json_array' ? [answer] : answer) :
+            lesson ? '你好！这是一条演练回复。你已经走通了模型部署和对话的完整流程。' :
             replies[(args.text.length + (args.history?.length || 0)) % replies.length];
         const needed = thinking + Math.round(text.length / 1.3);
         const total = Math.min(args.max_tokens, needed);
@@ -247,6 +256,11 @@ window.nxDemo = (() => {
     }
 
     const handlers = {
+        check_weights:({weights}) => {
+            const t = begin('check_weights', '模拟权重检查');
+            finish(t, {status:'ok', model_id:'qwen4-35b-a3b', variant:'q6_k_xl', path:weights});
+            return t;
+        },
         refresh:() => { const t = begin('refresh', '正在探测'); after(600, () => finish(t, null, '已探测 2 张显卡')); return t; },
         pick_weights:() => { const t = begin('pick_weights', '等待选择'); after(500, () => finish(t, {weights:WEIGHTS})); return t; },
         plan:({config:c}) => {
@@ -269,7 +283,7 @@ window.nxDemo = (() => {
         },
         start:({config:c}) => {
             const t = begin('start', '正在启动');
-            Object.assign(state.service, {config:structuredClone(c), plan:state.plan, port:++port, restart_required:false});
+            Object.assign(state.service, {config:structuredClone(c), plan:state.plan, port:c.port || ++port, restart_required:false});
             load(t);
             return t;
         },
@@ -345,7 +359,7 @@ window.nxDemo = (() => {
                     catch (error) { return {kind, title, reason, ok:false, error:{message:error.message}}; }
                 };
                 finish(t, {config:c, hardware:state.hardware, recommendations:[tier('balanced', '均衡', '保留常用上下文与缓存，适合日常对话和代码。', 49152, 32768, 1),
-                    tier('speed', '速度优先', '多留专家缓存与锁页内存，减少生成时的权重搬运。', 57344, 16384, 1),
+                    tier('fast', '速度优先', '多留专家缓存与锁页内存，减少生成时的权重搬运。', 57344, 16384, 1),
                     tier('economy', '节省资源', '收紧显存与内存，给其他程序留出空间。', 32768, 8192, .78)]}, '比较完成');
             });
             return t;
@@ -394,5 +408,8 @@ window.nxDemo = (() => {
         const task = handler(args);
         return {task_id:task?.id || state.task?.id};
     }
-    return {active:true, request};
+    // A desktop rehearsal shares its native window with Studio. Closing it
+    // would close the host. Drop the simulator query and fetch live state.
+    const leave = () => location.replace(location.pathname + '#overview');
+    return {active:true, lesson, request, leave};
 })();

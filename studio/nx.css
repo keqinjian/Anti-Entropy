@@ -83,7 +83,7 @@
 
 * { box-sizing: border-box }
 [hidden] { display: none !important }
-html { scrollbar-gutter: stable; scroll-padding-top: 76px }
+html { scrollbar-gutter: stable; scroll-padding-block: 76px 44px }
 body {
     margin: 0; min-height: 100vh; color: var(--ink); background-color: var(--bg);
     background-image: radial-gradient(var(--grid) 1px, transparent 1.2px);
@@ -192,7 +192,10 @@ main:focus { outline: none }
 .nx-tape { flex: 0 1 120px; min-width: 24px; height: 8px; background: repeating-linear-gradient(-45deg, var(--accent) 0 5px, transparent 5px 10px); opacity: .9 }
 .nx-meta { display: flex; flex-wrap: wrap; gap: 12px 16px; flex: 1; min-width: 0; height: 16px; overflow: hidden; font: 12px/16px var(--f-mono); color: var(--ink2); white-space: nowrap }
 .nx-meta span { flex: none }
-.nx-meta span b { color: var(--ink); font-weight: 600; margin-left: 6px }
+.nx-meta b { color: var(--ink); font-weight: 600; margin-left: 6px }
+.nx-meta button { background: none; padding: 0; border: 0; color: inherit; font: inherit; cursor: pointer }
+.nx-meta button.limited, .nx-meta button.limited b { color: var(--warn) }
+.nx-meta button:hover, .nx-meta button:hover b { color: var(--accent) }
 .nx-tools { display: flex; align-items: center; gap: 4px; flex: none }
 
 /* Buttons */
@@ -478,7 +481,7 @@ dialog::backdrop { background: color-mix(in srgb, var(--rail) 55%, transparent);
 .host-row .ellipsis { white-space: normal; overflow-wrap: anywhere }
 .host-row:last-child { border-bottom: 0 }
 .host-row > span:last-child { font: 12.5px var(--f-mono); color: var(--ink2); text-align: right }
-.gpus { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px,1fr)); gap: var(--gap) }
+.gpus { display: grid; gap: var(--gap) }
 .gpu { position: relative; padding: 16px 18px 22px; background: var(--panel); border: 1px solid var(--line); min-width: 0 }
 .gpu[data-role="primary"] { border-color: var(--ink) }
 .gpu .head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px }
@@ -499,6 +502,7 @@ dialog::backdrop { background: color-mix(in srgb, var(--rail) 55%, transparent);
 .dev .who { display: flex; align-items: baseline; flex-wrap: wrap; gap: 5px 10px; min-width: 0; cursor: pointer }
 .dev .who:hover b { color: var(--hi) }
 .dev .who b { font: 700 16px/1.2 var(--f-disp); letter-spacing: .02em }
+.dev .who { overflow-wrap: anywhere }
 .dev .who small { font: 11.5px var(--f-mono); color: var(--ink3) }
 .dev .ctl { grid-column: 2 / 4; display: grid; grid-template-columns: minmax(0,1fr) 110px auto; gap: 12px; align-items: center }
 .dev .ctl .unit { font: 11px var(--f-mono); color: var(--ink3) }
@@ -830,7 +834,6 @@ dialog::backdrop { background: color-mix(in srgb, var(--rail) 55%, transparent);
 .kpis b { font: 700 clamp(19px, 1.7vw, 26px)/1 var(--f-disp); font-stretch: condensed }
 .kpis b small { font: 600 11px var(--f-mono); color: var(--ink3); margin-left: 5px }
 .ov-rig { display: grid; align-self: stretch; align-content: center; min-width: 0 }
-.gpus { grid-template-columns: repeat(auto-fit, minmax(min(100%, 350px),1fr)) }
 .gpu { display: grid; grid-template-columns: clamp(84px, 26%, 140px) minmax(0,1fr); gap: 14px; align-items: center; transition: border-color .2s, transform .2s }
 .gpu:hover { border-color: var(--ink2); transform: translateY(-2px) }
 .gpu[data-role="off"] .gpu-art { opacity: .5 }
@@ -1026,6 +1029,61 @@ main[data-setup] #dp-presets button { flex: 1 1 110px; padding: 12px; text-align
 main[data-setup] #dp-presets .ng-tip { margin-top: 6px }
 main[data-setup] #dp-presets [data-cap] { display: none }
 main[data-setup] .dp-topo .nxh { max-height: 180px }
+/* A transparent cutout keeps the original control interactive. */
+#nx-lesson {
+    position: fixed; inset: 0; z-index: 90; pointer-events: none;
+    --left: 50vw; --right: 50vw; --top: 50vh; --bottom: 50vh;
+    --glow: color-mix(in srgb, var(--accent) 84%, white);
+}
+.nl-mask {
+    position: absolute; inset: 0; pointer-events: auto; background: rgba(4, 8, 16, .79);
+    clip-path: polygon(0 0, 100% 0, 100% 100%, 0 100%, 0 0, var(--left) var(--top),
+        var(--left) var(--bottom), var(--right) var(--bottom), var(--right) var(--top), var(--left) var(--top), 0 0);
+}
+.nl-frame {
+    position: absolute; left: var(--left); top: var(--top); right: calc(100% - var(--right)); bottom: calc(100% - var(--bottom));
+    border: 1px solid var(--glow); box-shadow: 0 0 24px color-mix(in srgb, var(--accent) 23%, transparent);
+    animation: nl-pulse 1.9s ease-in-out infinite alternate;
+}
+@keyframes nl-pulse { to { box-shadow: 0 0 12px color-mix(in srgb, var(--accent) 45%, transparent) } }
+.nl-frame::before, .nl-frame::after {
+    content: ""; position: absolute; inset: -3px; color: var(--glow);
+    background: linear-gradient(currentColor 0 0) left top / 16px 3px, linear-gradient(currentColor 0 0) left top / 3px 16px,
+        linear-gradient(currentColor 0 0) right top / 16px 3px, linear-gradient(currentColor 0 0) right top / 3px 16px;
+    background-repeat: no-repeat;
+}
+.nl-frame::after { transform: rotate(180deg) }
+#nx-lesson aside {
+    position: absolute; pointer-events: auto; width: min(350px, 100vw - 24px); outline: 0;
+    background: #101923; border: 1px solid #415364; color: #f3f8ff; padding: 14px 20px 17px;
+    box-shadow: 0 14px 44px #0008, inset 3px 0 var(--glow);
+}
+#nx-lesson aside::before { content: ""; position: absolute; width: 12px; height: 12px; transform: rotate(45deg); background: var(--glow) }
+#nx-lesson [data-edge=right]::before { right: -7px; top: calc(var(--tip-y) - 6px) }
+#nx-lesson [data-edge=left]::before { left: -7px; top: calc(var(--tip-y) - 6px) }
+#nx-lesson [data-edge=top]::before { top: -7px; left: calc(var(--tip-x) - 6px) }
+#nx-lesson [data-edge=bottom]::before { bottom: -7px; left: calc(var(--tip-x) - 6px) }
+.nl-head,.nl-foot { display: flex; gap: 12px; align-items: center; font-size: 13px }
+.nl-head b { color: var(--glow); letter-spacing: .12em }
+.nl-head span { color: #a9bed2; font: 12px var(--f-mono) }
+#nx-lesson button:not(.b) { padding: 4px 0; border: 0; background: none; color: #b6c9dc }
+.nl-head button { margin-left: auto; display: grid; place-items: center; width: 28px; height: 28px; margin-right: -6px }
+.nl-track { display: flex; gap: 4px; margin: 7px 0 16px }
+.nl-track i { flex: 1; height: 3px; background: #314050 }
+.nl-track .lit { background: var(--glow) }
+#nl-title { font-size: 21px; line-height: 1.3 }
+#nx-lesson p { font-size: 14px; line-height: 1.7; color: #c6d4e1; margin: 7px 0 14px }
+.nl-foot { min-height: 32px; flex-wrap: wrap }
+.nl-foot > :last-child { margin-left: auto }
+.nl-foot span { color: var(--glow); font-weight: 600 }
+.nl-foot i { display: inline-block; width: 6px; height: 6px; margin: 0 8px 2px 0; background: currentColor; box-shadow: 0 0 9px currentColor }
+#nx-lesson button:not(.b):hover,.nl-foot a:hover { color: var(--glow); text-decoration: underline }
+@media (max-height: 620px), (max-width: 500px) {
+    #nx-lesson aside { padding: 8px 14px 12px }
+    #nl-title { font-size: 18px }
+    #nx-lesson p { font-size: 13px; margin: 5px 0 8px }
+    .nl-track { margin: 3px 0 9px }
+}
 #nx-guide, #dp-plan { scroll-margin-top: calc(var(--top-h) + 16px) }
 #nx-guide { position: relative; min-width: 0; margin-bottom: var(--gap); border: 1px solid var(--line2); background: var(--panel) }
 #nx-guide::before { content: ""; position: absolute; left: -1px; top: -1px; width: 66px; height: 4px; background: var(--accent) }
@@ -1035,14 +1093,10 @@ main[data-setup] .dp-topo .nxh { max-height: 180px }
 .ng-mark .tape { width: 36px; height: 11px }
 .ng-mark span { color: var(--ink3); font-size: 11px }
 #ng-skip { position: absolute; right: 12px; top: 12px }
-.ng-intro { display: grid; grid-template-columns: 1.5fr 1fr; background: linear-gradient(112deg, transparent 50%, color-mix(in srgb, var(--accent) 6%, transparent)) }
-.ng-copy, .ng-side, .ng-chat { padding: clamp(20px, 2.5vw, 36px) }
-.ng-art { display: grid; place-items: center; align-content: center; background: radial-gradient(var(--grid) 1px, transparent 1.2px) 0 0 / 14px 14px; padding: 32px 15px 14px; min-width: 0 }
-.ng-art svg { max-height: 242px; max-width: 400px }
-.ng-art small, .ng-spec span { font: 12px var(--f-mono); color: var(--ink2) }
+.ng-side, .ng-chat { padding: clamp(20px, 2.5vw, 36px) }
+.ng-spec span { font: 12px var(--f-mono); color: var(--ink2) }
 .ng-spec { display: flex; align-items: center; gap: 12px clamp(16px, 3vw, 44px); margin-top: 24px; flex-wrap: wrap }
 .ng-spec b { display: block; margin-top: 4px; font: 700 19px var(--f-disp) }
-#nx-guide:not([hidden]):has(.ng-intro) ~ #v-overview #ov-hero { display: none }
 main[data-setup] { display: grid; grid-template-columns: minmax(280px, 30%) minmax(0,1fr); column-gap: var(--gap); align-content: start; align-items: start }
 main[data-setup] > :is(#nx-task,#nx-notice) { grid-column: 1 / -1 }
 main[data-setup] #v-deploy { min-width: 0 }
@@ -1075,7 +1129,10 @@ main[data-setup] #dp-form :is(button,input,summary) { scroll-margin-block: 90px 
 .ng-side small { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font: 12px/1.5 var(--f-mono); color: var(--ink2); margin-top: 3px }
 .ng-proof { padding-top: 16px; color: var(--ink2); font-size: 13px }
 .ng-proof .ic { vertical-align: middle; margin-right: 6px }
-.ng-side #ng-skip { position: static; padding-left: 0; margin-top: 14px }
+.ng-tools { margin-top: 14px }
+.ng-side #ng-skip { position: static; padding-left: 0 }
+body:has(#nx-lesson[data-stage="2"]:not([hidden])) .dev[data-off]:first-child .who b { color: var(--ink) }
+body:has(#nx-lesson[data-stage="2"]:not([hidden])) .dev:first-child input[type=checkbox] { outline: 1px solid var(--hi); outline-offset: 2px }
 @media (max-width: 1040px) {
     #nx-help span { display: none }
     main[data-setup] { display: block }
@@ -1103,8 +1160,7 @@ main[data-setup] #dp-form :is(button,input,summary) { scroll-margin-block: 90px 
     main[data-setup] #dp-presets .ng-tip { display: none }
     #ng-actions { padding: 12px; gap: 8px }
     #nx-guide, #dp-plan { scroll-margin-top: calc(var(--top-h) + 90px) }
-    .ng-intro { display: block }
-    .ng-art, .ng-mark span, .ng-side li b { display: none }
+    .ng-mark span, .ng-side li b { display: none }
     .ng-side li button { text-align: center; padding: 8px 0 }
     #nx-guide h2 { margin-top: 22px }
     #nx-guide p { font-size: 13px; margin-bottom: 12px }
@@ -1124,6 +1180,83 @@ main[data-setup] #dp-form :is(button,input,summary) { scroll-margin-block: 90px 
 }
 @media (max-width: 390px) {
     .nx-tools .nx-iconbtn { padding: 4px }
+}
+
+/* Size the device bay by its own available width, including split windows. */
+#ov-bay { container: bay / inline-size; align-self: stretch; display: flex; flex-direction: column; min-width: 0 }
+#ov-count { font: 600 12px var(--f-mono); color: var(--ink2); white-space: nowrap }
+#ov-bay .ph { flex-wrap: wrap; gap: 8px }
+.gpu-filter { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    padding: 12px 16px; margin: 10px 0 14px; border-left: 3px solid var(--warn); background: var(--panel2); font-size: 13px }
+.gpu-filter b { color: var(--warn) }
+.gpu-filter p, .gpu-filter details { margin: 4px 0 0; color: var(--ink2); overflow-wrap: anywhere }
+.gpu-filter summary { cursor: pointer; color: var(--accent) }
+.gpu-filter details div { margin-top: 6px }
+.gpu-filter code { margin-left: 6px; white-space: nowrap }
+.gpu-filter .b { border-color: var(--warn) }
+#dp-cards .ph { flex-wrap: wrap }
+#dp-selection { color: var(--ink) }
+#ov-gpus { flex: 1; grid-template-columns: repeat(12, minmax(0,1fr)); gap: clamp(9px,1.3cqi,16px) }
+#ov-gpus > * { grid-column: 1 / -1 }
+#ov-gpus .gpu { padding: 16px 16px 20px; grid-template-columns: minmax(64px,24%) minmax(0,1fr); gap: 12px }
+#ov-gpus .gpu-art { width: 100%; max-width: 200px; justify-self: center }
+#ov-gpus .name { overflow-wrap: anywhere; text-wrap: balance }
+#ov-gpus .vbar { height: 18px }
+#ov-gpus .vbar .plan { top: 4px; bottom: 4px }
+#ov-gpus .legend { white-space: normal; flex-wrap: wrap; gap: 4px 8px }
+#ov-gpus .legend span { white-space: nowrap }
+#ov-gpus .gpu[data-role="primary"] { border-color: color-mix(in srgb, var(--accent) 60%, var(--line)); background: linear-gradient(115deg, color-mix(in srgb,var(--accent) 6%,transparent),transparent 55%),var(--panel) }
+#ov-gpus .gpu[data-role="primary"]::before { content: ""; position: absolute; inset: -1px auto auto -1px; width: 34px; height: 3px; background: var(--accent) }
+#ov-gpus.dense .gpu { padding: 13px 14px 16px; gap: 10px }
+#ov-gpus.dense .head, #ov-gpus.dense .spec { margin-bottom: 7px }
+#ov-gpus.dense .name { font-size: 17px }
+#ov-gpus.dense .vbar { height: 12px }
+#ov-gpus.dense .vbar .plan { top: 2px; bottom: 2px }
+#ov-gpus.dense .legend { margin-top: 5px }
+#ov-gpus.dense .pins { height: 3px }
+#ov-host { min-width: 0; align-self: stretch }
+#ov-host .host-row > * { overflow-wrap: anywhere }
+#ov-hero .deco-word { opacity: .46 }
+@container bay (min-width: 600px) {
+    #ov-gpus .gpu { grid-column: span 6 }
+    #ov-gpus .gpu:only-child, #ov-gpus .gpu:first-child:nth-last-child(odd) { grid-column: span 12 }
+    #ov-gpus .gpu:only-child { grid-template-columns: 38% minmax(0,1fr); gap: 5%; padding: 24px }
+    #ov-gpus .gpu:only-child .gpu-art { max-width: 320px }
+    #ov-gpus .gpu:only-child .name { font-size: clamp(24px,3.5cqi,38px) }
+    #ov-gpus .gpu:only-child .vbar { height: 24px }
+}
+@container bay (min-width: 945px) {
+    #ov-gpus:is([data-count="3"],[data-count="5"],[data-count="6"]) .gpu:nth-child(n) { grid-column: span 4 }
+    #ov-gpus[data-count="5"] .gpu:nth-child(-n+2) { grid-column: span 6 }
+}
+@container bay (945px <= width < 1240px) {
+    #ov-gpus[data-count="7"] .gpu:first-child { grid-column: span 6 }
+    #ov-gpus[data-count="7"] .gpu:nth-child(n+5), #ov-gpus[data-count="8"] .gpu:nth-child(n+3) { grid-column: span 4 }
+}
+@container bay (min-width: 1240px) {
+    #ov-gpus:is([data-count="7"],[data-count="8"]) .gpu:nth-child(n) { grid-column: span 3 }
+    #ov-gpus[data-count="7"] .gpu:nth-child(-n+3) { grid-column: span 4 }
+}
+@media (min-width: 1241px) {
+    #ov-gpus[data-count="2"] .gpu { grid-template-columns: minmax(0,1fr); align-content: center; gap: 22px }
+    #ov-gpus[data-count="2"] .gpu-art { max-width: 236px }
+    @container bay (min-width: 945px) {
+        #ov-gpus[data-count="3"] .gpu { grid-template-columns: 1fr; align-content: center; gap: 20px }
+    }
+}
+@container bay (max-width: 599px) {
+    #ov-bay .ph .en { display: none }
+    #ov-gpus .gpu { padding: 12px 12px 17px; gap: 10px }
+}
+@container bay (max-width: 405px) {
+    #ov-bay .ph .tools { margin: 0; width: 100% }
+    #ov-bay .ph .tools > * { flex: 1 }
+}
+html[data-simulation] #nx-link { border-color: var(--warn); color: var(--warn); font-weight: 700 }
+[data-offscreen] .nxh-spin, html[data-suspended] *, html[data-suspended] *::before, html[data-suspended] *::after { animation-play-state: paused !important }
+@media (prefers-reduced-motion: no-preference) {
+    html[data-fx="full"] #ov-bay { animation: bay-in .32s ease-out both }
+    @keyframes bay-in { from { opacity: .45; transform: translateY(5px) } }
 }
 
 @media (prefers-reduced-motion: reduce) {

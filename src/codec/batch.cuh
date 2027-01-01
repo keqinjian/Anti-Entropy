@@ -4,13 +4,16 @@
 namespace ae::cuda {
 
 // Native 12288 x 2048 Q5_K for one to three rows. Borrows n * 2048 floats.
-void volta_q5_qkvz(const void* w, const float* x, float* y, int n, float* scratch, cudaStream_t);
+inline constexpr int q5_dot_row=1472;
+void cache_q5_dot(const void* w, void* dst, int rows, cudaStream_t);
+void volta_q5_qkvz(const void* w, const float* x, float* y, int n, float* scratch, cudaStream_t, bool cached=false);
 
 // Short MTP projections with 2048 inputs. Each warp reuses eight
 // precomputed affine coefficients and a lane-major low plane.
 inline constexpr int q5_panel_bytes=224;
 void cache_q5(const void* w,void* dst,int rows,cudaStream_t);
 void verify_q5(const void* panel,const float* x,float* y,int rows,int n,cudaStream_t);
+void verify_q6_output(const void* w,const float* x,float* y,int n,cudaStream_t);
 
 // In-place from GGUF Q8_0. Each independent tile holds 2048 weights.
 void pack_q8_tiles(void* weights, int count, cudaStream_t stream);

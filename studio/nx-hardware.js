@@ -42,7 +42,7 @@ const nxHw = (() => {
             <g transform="matrix(.866 .5 -.866 .5 0 ${y})">${top}</g></g>`;
     }
     function stack(boards, {state = ''} = {}) {
-        const list = boards.slice(0, 4), top0 = 12, base = top0 + (list.length - 1) * GAP + T + 22;
+        const list = boards, top0 = 12, base = top0 + (list.length - 1) * GAP + T + 22;
         const [bx, by] = iso(-M, -M), far = iso(L + M, W + M)[1];
         const corners = [[0, W], [L, W], [L, 0]].map(([u, v]) => iso(u, v));
         let out = `<g transform="matrix(.866 .5 -.866 .5 ${n2(bx)} ${n2(base + by)})">

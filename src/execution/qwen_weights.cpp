@@ -2,6 +2,7 @@
 #include "execution/sweep_space.hpp"
 #include "codec/matvec.cuh"
 #include "codec/batch.cuh"
+#include "codec/bunny_ops.hpp"
 #include "codec/ple.hpp"
 #include "codec/expert_pull.hpp"
 #include "codec/residency.hpp"
@@ -13,6 +14,7 @@
 #include <chrono>
 #include <cstring>
 #include <numeric>
+#include <sstream>
 #include "core/binary_file.hpp"
 #include "core/load_progress.hpp"
 
@@ -141,6 +143,7 @@ struct View {
     const std::byte* expanded=nullptr;
     const float* short_fp32=nullptr;
     const std::byte* verify=nullptr;
+    unsigned verify_mask=0;
 };
 
 class Bind {
@@ -166,7 +169,7 @@ public:
         const auto type=!v.tiled ? cuda::encoding(v.t->type)
                                 : !experts ? cuda::Encoding::Q8x4
                                 : v.t->type=="IQ3_S" ? cuda::Encoding::IQ3_P : cuda::Encoding::Q6x4;
-        return {v.data,type,int(in),int(out),dense_,v.expanded,v.short_fp32,v.verify};
+        return {v.data,type,int(in),int(out),dense_,v.expanded,v.short_fp32,v.verify,v.verify_mask};
     }
     const float* vec(const std::string& name,uint64_t n) const {
         return reinterpret_cast<const float*>(get(name,{n},"F32").data);
@@ -200,21 +203,108 @@ static codec::Panel panel_cost(Layout::Projection v,int window) {
     return {};
 }
 
-uint64_t Layout::lift_experts(const Model& m,uint64_t room) {
-    if (!mixed || slots || resident!=segment.end || projection_bytes<(screen?screen_bytes:0)+110*MiB) return 0;
-    // IQ3_P and IQ3_S use 134 and 110 bytes per block. Keep projection
-    // pairs together, and never displace an already cached dense projection.
-    uint64_t used=0;
+uint64_t Layout::plan_iq(const Model& m,uint64_t room,const Request& req,int sm,int device) {
+    const auto gains=device<0 ? cuda::bunny::IQGains{} : cuda::bunny::iq_gains(device);
+    // Prefill-first goals and devices without verification measurements
+    // keep their window panels first.
+    const bool verified=gains.gate.measured() || gains.down.measured() || gains.q5.measured();
+    const bool joint=verified && req.goal!=Goal::prefill && req.goal!=Goal::ttft && !slots;
+    if (!joint) retain_projections(m,room,req,sm);
+    if (slots || resident!=segment.end) return 0;
+    // Down-projection granularity consumes no extra space. Only replace
+    // the two measured graph shapes, preserving single and four-row paths.
+    if (gains.q4.measured()) q4_pairs=(q4_pairs&~12u)|gains.q4.rows();
+    if (gains.iq4.measured()) iq4_pairs=(iq4_pairs&~12u)|gains.iq4.rows();
+    if (gains.q6.measured()) q6_mask=gains.q6.rows();
+    // Calibrated costs are additive across uses. For a fresh installation
+    // price a full draft window at the configured output budget. Studio
+    // replaces this prior with per-request means from completed work.
+    double tokens=req.ids.size(),two=0,three=0;
+    if (req.mtp==1) two=req.max_tokens/2.;
+    if (req.mtp>=2) three=req.max_tokens/3.;
+    if (const auto* text=std::getenv("AE_BUNNY_DEMAND"); text && joint && req.ids.empty()) {
+        double fresh,a,b;
+        if (std::istringstream(text)>>fresh>>a>>b && fresh>0 && a>=0 && b>=0 &&
+            fresh<=req.context && a+b<=req.context) {
+            tokens=fresh;
+            two=req.mtp==1 ? a+b : req.mtp ? a : 0;
+            three=req.mtp>=2 ? b : 0;
+        }
+    }
+    enum Kind { input_panel,gate_up,down,window_panel };
+    struct Offer { Kind kind; int layer; uint64_t bytes; double value; const Tensor* input; };
+    std::vector<Offer> offers;
+    auto offer=[&](Kind kind,int layer,uint64_t bytes,cuda::bunny::LayoutGain gain,const Tensor* t=nullptr) {
+        const auto ns=gain.measured() ? two*gain.two+three*gain.three : 0;
+        if (!ns && (gain.measured() || joint)) return;
+        offers.push_back({kind,layer,bytes,ns,t});
+    };
+    if (joint && req.goal!=Goal::decode && req.window>=1024 && req.matmul==MatmulMode::guarded) {
+        const auto windows=tokens ? unsigned(tokens)/req.window+(unsigned(tokens)%req.window>=1024) : 1u;
+        for (int i=segment.begin;i<segment.end && windows;++i) {
+            const bool output=i%4==3;
+            const auto& t=m.find("blk."+std::to_string(i)+(output ? ".attn_output.weight" : ".attn_qkv_gate.weight"));
+            if (t.type!=(output ? "Q6_K" : "Q5_K")) continue;
+            const auto math=prefill_math(req.matmul,i);
+            const auto policy=cuda::MatrixPolicy::resolve(math,sm);
+            const auto bytes=policy.retained_bytes(cuda::encoding(t.type),int(t.dims[0]),int(t.dims[1]));
+            const auto ns=math.dense==MatmulMode::fast ? (output ? gains.half6 : gains.half5)
+                                                       : (output ? gains.win6 : gains.win5);
+            if (ns>0 && bytes) offers.push_back({window_panel,i,bytes,double(ns)*windows,&t});
+        }
+    }
+    if (req.mtp && (sm>=80 || (volta_decode(sm) && gains.q5.measured()))) {
+        q5_row_bytes=volta_decode(sm) ? cuda::q5_dot_row : 8*cuda::q5_panel_bytes;
+        q5_mask=gains.q5.measured() ? gains.q5.rows() : 0b1110;
+        for (const auto& part:m.parts) for (const auto& t:part.tensors) {
+            if (t.type=="Q5_K" && t.dims.size()==2 && t.dims[0]==2048 && t.dims[1]==12288 &&
+                t.name.starts_with("blk.") && needed(t.name,*this))
+                offer(input_panel,0,t.dims[1]*q5_row_bytes,gains.q5,&t);
+        }
+    }
     for (int i=segment.end-1;i>=segment.begin;--i) {
         const auto prefix="blk."+std::to_string(i)+".ffn_";
         auto fits=[&](const char* name) {return m.find(prefix+name+"_exps.weight").type=="IQ3_S";};
-        if (used+48*MiB<=room && fits("gate") && fits("up")) {
-            lift_gates|=1ull<<i;
-            used+=48*MiB;
+        if (fits("gate") && fits("up")) offer(gate_up,i,48*MiB,gains.gate);
+        if (fits("down")) offer(down,i,24*MiB,gains.down);
+    }
+    if (joint) codec::select_measured(offers,room);
+    uint64_t used=0,free=room-projection_bytes;
+    for (const auto& o:offers) {
+        if (o.bytes>free) continue;
+        free-=o.bytes;
+        if (o.kind==window_panel) {
+            projections.push_back({o.input,o.bytes});
+            measured_prefill_bytes+=o.bytes;
+            projection_bytes+=o.bytes;
+            saved_window_us+=o.value/1000;
+            continue;
         }
-        if (used+24*MiB<=room && fits("down")) {
-            lift_down|=1ull<<i;
-            used+=24*MiB;
+        saved_verify_us+=o.value/1000;
+        if (o.kind==input_panel) {
+            verify_inputs.push_back(o.input);
+            projection_bytes+=o.bytes;
+        } else {
+            (o.kind==down ? lift_down : lift_gates)|=1ull<<o.layer;
+            used+=o.bytes;
+        }
+    }
+    if (joint) retain_projections(m,room-used,req,sm);
+    // A second, tensor-ready copy only earns its space on large batches.
+    // Compact decode views and retained projections keep first claim.
+    if (sm>=80 && gains.prefill_gate>0 && req.goal!=Goal::decode && req.window>=2048 && req.window<=4096 &&
+        (tokens==0 || tokens>=2048)) {
+        constexpr uint64_t bytes=2*256*cuda::iq_mma_expert_bytes;
+        const auto first=std::max(segment.begin,prefill_schedule(req.matmul).two_digit_start);
+        for (int i=first;i<segment.end && bytes<=room-used-projection_bytes;++i) {
+            const auto prefix="blk."+std::to_string(i)+".ffn_";
+            if (m.find(prefix+"gate_exps.weight").type!="IQ3_S" ||
+                m.find(prefix+"up_exps.weight").type!="IQ3_S") continue;
+            mma_gates|=1ull<<i;
+            mma_bytes+=bytes;
+            projection_bytes+=bytes;
+            measured_prefill_bytes+=bytes;
+            saved_window_us+=gains.prefill_gate*std::max(1.,tokens/2048.)/1000;
         }
     }
     weights+=used;
@@ -253,41 +343,25 @@ void Layout::retain_projections(const Model& m,uint64_t room,const Request& req,
             if (policy.select(enc,k,rows,int(n),true).retained) main+=count;
             else if (half && math.half_min_rows>32) short_fp32+=count;
         });
-        if (!direct && main>1) candidates.push_back({view,{t.bytes,view.bytes,0,0,main}});
+        if (!direct && main>1 && std::none_of(projections.begin(),projections.end(),
+                [&](const Projection& p){ return p.tensor==&t && !p.short_fp32; }))
+            candidates.push_back({view,{t.bytes,view.bytes,0,0,main}});
         if (short_fp32>1) {
             const auto size=uint64_t(k)*rows*sizeof(float);
             candidates.push_back({{&t,size,true},{t.bytes,size,0,0,short_fp32}});
         }
     }
     const auto visits=reads ? reads : 1u;
-    codec::select_panels(candidates,{room,visits,visits},[](const Candidate& c){ return c.cost; });
+    codec::select_panels(candidates,{room-projection_bytes,visits,visits},[](const Candidate& c){ return c.cost; });
     for (const auto& c:candidates) {
         projections.push_back(c.view);
         projection_bytes+=c.view.bytes;
     }
 
-    if (mixed && sm>=80 && !reads && req.mtp && resident==segment.end && stream_boost(req.matmul)) {
-        for (const auto& part:m.parts) for (const auto& t:part.tensors) {
-            if (t.type!="Q5_K" || t.dims.size()!=2 || t.dims[0]!=2048 || t.dims[1]!=12288 ||
-                !t.name.starts_with("blk.") || !needed(t.name,*this)) continue;
-            const auto size=t.dims[1]*8*cuda::q5_panel_bytes;
-            if (projection_bytes+size>room) break;
-            verify_inputs.push_back(&t);
-            projection_bytes+=size;
-        }
-    }
     // Never evict a prefill panel or an expert. Reserve complete pairs
     // from the same device and projection limits as the existing views.
     if (reads || sm<89 || !req.mtp || req.matmul==MatmulMode::tiled || resident!=segment.end) return;
-    for (int i=segment.begin;i<segment.end;++i) {
-        for (bool ffn:{false,true}) {
-            if (projection_bytes+cuda::hc_verify_bytes>room) return;
-            const auto name="blk."+std::to_string(i)+(ffn ? ".hc_ffn_" : ".hc_attn_");
-            if (m.find(name+"down_inject.weight").type!="Q8_0" || m.find(name+"up.weight").type!="Q8_0") continue;
-            verify_mixers.push_back({i,ffn});
-            projection_bytes+=cuda::hc_verify_bytes;
-        }
-    }
+    if (!retain_mixers(m,room,(1u<<2)|(1u<<3))) return;
     // A changed guide can change which drafts get verified. Keep the
     // strict profile's proposal stream on complete target scores.
     if (req.matmul==MatmulMode::guarded && req.parallel==1 && !req.cpu_sampling && segment.end==blocks &&
@@ -295,6 +369,20 @@ void Layout::retain_projections(const Model& m,uint64_t room,const Request& req,
         screen=true;
         projection_bytes+=screen_bytes;
     }
+}
+
+bool Layout::retain_mixers(const Model& m,uint64_t room,unsigned rows) {
+    if (!rows) return false;
+    for (int i=segment.begin;i<segment.end;++i) {
+        for (bool ffn:{false,true}) {
+            if (projection_bytes+cuda::hc_verify_bytes>room) return false;
+            const auto name="blk."+std::to_string(i)+(ffn ? ".hc_ffn_" : ".hc_attn_");
+            if (m.find(name+"down_inject.weight").type!="Q8_0" || m.find(name+"up.weight").type!="Q8_0") continue;
+            verify_mixers.push_back({i,ffn,rows});
+            projection_bytes+=cuda::hc_verify_bytes;
+        }
+    }
+    return true;
 }
 
 // The sweep uses the tail of each projection for inter-window residuals.
@@ -793,9 +881,18 @@ Weights::Weights(const Model& m,const Layout& plan,int gpu,const std::function<b
             auto dst=(cpu ? (plan.map_bytes ? locked_.data() : ram_.get()) : gpu_.data())+offset;
             offset+=allocation;
             if (lift) {
-                auto* temp=gpu_.data()+weight_end;
-                load(temp,false);
-                cuda::pack_iq3s_tiles(temp,dst,int(t.bytes/110),upload.stream());
+                // A 110 MiB bank no longer requires an idle projection cache.
+                // Stage half a bank per pass, preserving aligned 8 MiB reads.
+                constexpr int batch=1<<19;
+                static_assert(batch*110<=cuda::Dense::max_elements*sizeof(float));
+                auto* temp=dense->upload_scratch();
+                for (uint64_t b=0;b<t.bytes/110;b+=batch) {
+                    for (uint64_t i=0;i<batch*110;i+=chunk) {
+                        if (cancelled && cancelled()) throw Cancelled{};
+                        upload.copy(file,t.offset+b*110+i,temp+i,std::min(chunk,batch*110-i));
+                    }
+                    cuda::pack_iq3s_tiles(temp,dst+b*134,batch,upload.stream());
+                }
                 weights.emplace(t.name,View{dst,&t,true});
                 progress.submit(t);
                 continue;
@@ -852,9 +949,12 @@ Weights::Weights(const Model& m,const Layout& plan,int gpu,const std::function<b
     }
     for (const auto* t:plan.verify_inputs) {
         auto& view=weights.at(t->name);
-        cuda::cache_q5(view.data,dst,int(t->dims[1]),upload.stream());
+        const bool dot=plan.q5_row_bytes==cuda::q5_dot_row;
+        (dot ? cuda::cache_q5_dot : cuda::cache_q5)(view.data,dst,int(t->dims[1]),upload.stream());
         view.verify=dst;
-        dst+=t->dims[1]*8*cuda::q5_panel_bytes;
+        // DP4A needs GDN scratch and is dispatched by the recurrent stage.
+        view.verify_mask=dot ? 0 : plan.q5_mask;
+        dst+=t->dims[1]*plan.q5_row_bytes;
     }
     Bind root(weights,dense);
     if (plan.input) input=root.matrix("token_embd",width,vocab);
@@ -889,6 +989,7 @@ Weights::Weights(const Model& m,const Layout& plan,int gpu,const std::function<b
                 a.ink=b.vec("indexer.k_norm.weight",128);
             }
             layer.projection=b.matrix("attn_output",4096,2048);
+            if (layer.projection.format==cuda::Encoding::Q6_K) layer.projection.verify_mask=plan.q6_mask;
         } else {
             auto conv=b.get("ssm_conv1d.weight",{4,8192},"F32");
             layer.recurrent={b.matrix("attn_qkv_gate",2048,12288),b.matrix("ssm_beta_alpha",2048,64),
@@ -901,13 +1002,20 @@ Weights::Weights(const Model& m,const Layout& plan,int gpu,const std::function<b
                              cuda::Encoding::F32,2048,1};
         layer.experts={b.matrix("ffn_gate_exps",2048,512,true),b.matrix("ffn_up_exps",2048,512,true),
                        b.matrix("ffn_down_exps",512,2048,true)};
+        if (plan.mma_gates>>i&1) for (int j=0;j<2;++j) {
+            const auto& bank=layer.experts[j];
+            cuda::pack_iq_mma(bank.format,bank.data,dst,upload.stream());
+            layer.gate_panel[j]=dst;
+            dst+=256*cuda::iq_mma_expert_bytes;
+        }
         layer.shared={b.matrix("ffn_gate_shexp",2048,512),b.matrix("ffn_up_shexp",2048,512),
                       b.matrix("ffn_down_shexp",512,2048)};
     }
-    for (auto [i,ffn]:plan.verify_mixers) {
+    for (auto [i,ffn,rows]:plan.verify_mixers) {
         auto& mixer=ffn ? layers[i].ffn : layers[i].attn;
         cuda::pack_hc_verify(mixer.down.data,mixer.up.data,dst,upload.stream());
         mixer.verify_panel=dst;
+        mixer.verify_mask=rows;
         dst+=cuda::hc_verify_bytes;
     }
     upload_gbps=upload.finish();

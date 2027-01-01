@@ -74,6 +74,20 @@ static_assert([] {
            budget_mask(singles,1,true)==0 && budget_mask(singles,1,false)==1;
 }());
 #else
+// sched_getaffinity may expose every core on a quota-limited host.
+void clamp_cpu_quota(Host& host) {
+    const std::string root = "/sys/fs/cgroup/";
+    std::ifstream cpu(root+"cpu.max");
+    int64_t quota = 0, period = 0;
+    if (cpu) cpu >> quota >> period;
+    else {
+        std::ifstream(root+"cpu/cpu.cfs_quota_us") >> quota;
+        std::ifstream(root+"cpu/cpu.cfs_period_us") >> period;
+    }
+    if (quota > 0 && period > 0)
+        host.cores = std::min<int64_t>(host.cores, 1+(quota-1)/period);
+}
+
 std::vector<int> core_masks() {
     cpu_set_t available;
     if (sched_getaffinity(0, sizeof(available), &available))
@@ -139,6 +153,7 @@ Host probe_host(const std::vector<int>& gpus, bool inventory, unsigned core_budg
         if (key=="MemAvailable:") { host.free_ram = value*1024; break; }
     }
 #ifdef __linux__
+    clamp_cpu_quota(host);
     detail::clamp_cgroup_memory(host.total_ram,host.free_ram);
 #endif
 #endif

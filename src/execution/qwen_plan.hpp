@@ -3,6 +3,7 @@
 #include "backends/cpu_features.hpp"
 #include "execution/qwen_mtp.hpp"
 #include "codec/matvec.cuh"
+#include "codec/bunny_ops.hpp"
 #include "codec/ple.hpp"
 #include "core/resources.hpp"
 #include "planner/stage_cost.hpp"
@@ -660,13 +661,15 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
             p.stages.push_back({d.ordinal,seg.begin,seg.end,mem.device_total(),mem.slots,graph,branch});
             p.stages.back().sm=d.sm;
             account_experts(p,mem);
-            if (mem.elastic && mem.slots && (mem.map_bytes || (req.parallel==1 && !req.cpu_experts)) &&
+            const bool mixed_loans=mem.mixed && mem.map_bytes &&
+                packing.storage(banks,0)==packing.storage(banks,banks-1);
+            if ((mem.elastic || mixed_loans) && mem.slots && (mem.map_bytes || (req.parallel==1 && !req.cpu_experts)) &&
                 req.window>1 && req.residency==Residency::automatic) {
                 const auto outputs=output_rows(req);
                 if (req.window>codec::PullMap::max_rows && verify_rows(req)<=codec::PullMap::max_rows) {
                     const auto full=Workspace(req.window,nullptr,outputs,false,d.sm).bytes;
                     const auto small=Workspace::decode_view(req.window,nullptr,outputs,d.sm).bytes;
-                    mem.work_slots=unsigned((full-small)/(3*expert_bytes));
+                    mem.work_slots=unsigned((full-small)/(3*mem.slot_bytes()));
                 }
                 // Fit only mixes widths on fully resident stages. A streamed
                 // stage has one physical pitch for every loanable plane.
@@ -679,7 +682,8 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
                     mem.work_slots-=split;
                     p.expert_down_slots=mem.down_slots=3*split;
                 }
-                const auto total=space.lend(0,mem.work_slots);
+                const auto total=SweepSpace::loans(physical,0,mem.work_slots,space.planes,space.pitch,mem.slot_bytes());
+                mem.mixed_loans=mixed_loans && total;
                 if (!total) mem.work_slots=0;
                 p.stages.back().kv_loan_slots=total-mem.work_slots;
                 p.stages.back().decode_extra_slots=mem.work_slots;
@@ -736,15 +740,28 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
             for (size_t i=0;i<depth;++i) {
                 auto& mem=result.stages[i].memory;
                 if (mem.resident!=mem.segment.end) continue;
-                const auto room=spare[i]-(interleave?parked:0);
-                mem.retain_projections(m,std::min(room,req.projection_cache),req,devices[device_index(i)]->sm);
+                const auto& device=*devices[device_index(i)];
+                auto room=std::min(spare[i]-(interleave?parked:0),req.projection_cache);
                 if (mem.mixed && stream_boost(req.matmul)) {
-                    auto extra=mem.lift_experts(m,std::min(room,req.projection_cache)-mem.projection_bytes);
+                    auto extra=mem.plan_iq(m,room,req,device.sm,
+                                           result.stages[i].graph && req.mtp ? device.ordinal : -1);
+                    p.iq_lift_bytes+=extra;
+                    p.iq_mma_bytes+=mem.mma_bytes;
+                    p.measured_prefill_bytes+=mem.measured_prefill_bytes;
+                    p.saved_window_us+=mem.saved_window_us;
+                    p.saved_verify_us+=mem.saved_verify_us;
+                    p.q5_verify_bytes+=mem.verify_inputs.size()*12288*mem.q5_row_bytes;
+                    room-=extra;
                     p.stages[i].bytes+=extra;
                     p.device_bytes+=extra;
                     p.expert_cache_bytes+=extra;
                     p.expert_full_bytes+=extra;
-                }
+                } else mem.retain_projections(m,room,req,device.sm);
+                // Before Ada, opt in only on measured graph shapes. Charge the
+                // copies last so they cannot displace projections or IQ experts.
+                if (device.sm<89 && result.stages[i].graph && req.mtp && req.matmul!=MatmulMode::tiled &&
+                    room>=mem.projection_bytes+cuda::hc_verify_bytes)
+                    mem.retain_mixers(m,room,cuda::bunny::hc_panel_rows(device.ordinal));
                 p.hc_verify_bytes+=mem.verify_mixers.size()*cuda::hc_verify_bytes;
                 if (mem.screen) p.winner_bytes+=mem.screen_bytes;
                 p.stages[i].bytes+=mem.projection_bytes;

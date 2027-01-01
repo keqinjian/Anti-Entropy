@@ -52,7 +52,7 @@ bool has_iq_pairs();
 bool has_iq_mma();
 bool has_volta_mma();
 void prepare_packed_output();
-bool prepare_attention();
+int prepare_attention();
 void pack_rank(cudaStream_t,Byte* weights,int rows);
 // Reorder compressed Gate and Up in place only in a complete permanent bank.
 bool stripe_experts(cudaStream_t,Code,Byte* base,std::size_t stride);
@@ -96,7 +96,7 @@ void mix(cudaStream_t,cuda::Dense&,const Tables*,Branch,float* residual,float* n
 // Each fresh projection contains rows * kv FP32 elements from row zero.
 void attention(cudaStream_t,float* q,float* key,float* value,const int* selected,float* output,
                const float* qnorm,const float* knorm,int pos,int rows,const int* cursor=nullptr,
-               float* scratch=nullptr,bool share_keys=false,bool wide=false,
+               float* scratch=nullptr,bool share_keys=false,int window_bytes=0,
                KvStorage storage=KvStorage::f32,const float* fresh_k=nullptr,const float* fresh_v=nullptr);
 // The RT draft uses all previous cells. Long histories reduce one
 // numerically stable softmax partial per head and 2,048 positions.

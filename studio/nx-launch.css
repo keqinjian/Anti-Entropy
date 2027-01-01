@@ -1,0 +1,11 @@
+.launch-diff {
+    margin: 10px 0 0;
+    padding: 0;
+    list-style: none;
+    font-size: 13px;
+    line-height: 1.6;
+    overflow-wrap: anywhere;
+    font-variant-numeric: tabular-nums;
+}
+.launch-diff li { padding: 6px 0; border-bottom: 1px solid var(--line) }
+.launch-diff li:last-child { border-bottom: 0 }

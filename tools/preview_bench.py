@@ -55,10 +55,10 @@ RECIPES = {
     **{f"q4-boost-mapped-{gib}": _mapped(gib, math="boost") for gib in (7, 12, 24)},
     **{f"q4-iq3-boost-{gib}": (16384, f"--vram-mib {gib * 1024} --cores 8 --goal balanced --codec-policy baseline "
                                       "--sgemm --matmul boost --mtp auto --lookup 7 --pinned-mib 128 --ram-mib 24576")
-       for gib in (5, 7, 11, 15, 18, 22, 31)},
+       for gib in (5, 7, 9, 11, 15, 16, 18, 22, 31, 44)},
     **{f"q4-iq3-mapped-{gib}": (16384, f"--vram-mib {gib * 1024} --cores 8 --goal balanced --codec-policy mapped "
                                        f"--sgemm --matmul boost --mtp auto --lookup 0 --pinned-mib {pin} --ram-mib 24576")
-       for gib, pin in ((5, 13596), (7, 12288), (11, 8192), (15, 3072))},
+       for gib, pin in ((5, 13596), (7, 12288), (9, 10240), (11, 8192), (15, 3072))},
     "q4-elastic-7": (16384, _DESKTOP + "--pinned-mib 128 --codec-policy elastic --mtp 0"),
     **{name: (16384, _DESKTOP + f"--pinned-mib 25600 --codec-policy mapped --cpu-experts 4 --mtp {mtp}")
        for name, mtp in (("q4-direct-7", 0), ("q4-compact-7", 2))},

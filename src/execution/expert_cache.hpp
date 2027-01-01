@@ -87,7 +87,7 @@ class ExpertCache {
     SweepSpace space_{};
     const Weights& weights_;
     const size_t slot_bytes_;
-    const bool mixed_;
+    const bool mixed_,mixed_loans_;
     const int slots_,pitch_,stripe_,whole_end_,ahead_rows_;
     const bool parallel_reads_,elastic_,overlap_,recycle_single_;
     ExpertSlots directory_;
@@ -235,7 +235,7 @@ public:
     uint64_t bytes=0,missing_layers=0,layers=0,cpu_picks=0,prefetch_bytes=0;
 
     ExpertCache(const Layout& plan,const Weights& weights,const Request& req,int max_cpu,unsigned threads,std::byte* work)
-        : weights_(weights),slot_bytes_(plan.slot_bytes()),mixed_(plan.mixed),
+        : weights_(weights),slot_bytes_(plan.slot_bytes()),mixed_(plan.mixed),mixed_loans_(plan.mixed_loans),
           slots_(plan.slots-plan.gate_slots),pitch_(plan.slots),
           stripe_(plan.upload_slots),
           whole_end_(std::min(plan.segment.end,blocks-1)),
@@ -336,10 +336,14 @@ public:
 
     // Only one side owns the map. Phase changes happen outside graph
     // capture and before a sweep may lend the end of the expert banks.
-    void phase(bool device,cudaStream_t stream,unsigned end=0,float* keys=nullptr,unsigned pool=0) {
+    void phase(bool device,cudaStream_t stream,unsigned end=0,const Context* ctx=nullptr,unsigned pool=0) {
         const auto capacity=pool?pool:space_.capacity;
-        const int slots=device && capacity && !mixed_ ?
-            int(SweepSpace::loans(capacity,end,work_slots_,space_.planes,space_.pitch)):0;
+        int slots=0;
+        if (device && mixed_loans_)
+            slots=SweepSpace::loans(ctx->physical,end,work_slots_,SweepSpace::plane_count(ctx->segment),
+                                    ctx->kv_pitch(),slot_bytes_);
+        else if (device && capacity && !mixed_)
+            slots=SweepSpace::loans(capacity,end,work_slots_,space_.planes,space_.pitch);
         if (!map_bytes_) {
             if (spill_.empty()) return;
             if (slots && !moves_.limit) {
@@ -347,7 +351,7 @@ public:
                 moves_.hand=0;
             }
             moves_.limit=moves_.limit?std::min(moves_.limit,slots):slots;
-            reserve_=slots?keys:nullptr;
+            reserve_=slots?ctx->keys:nullptr;
             return;
         }
         auto& state=*host_map_.data<codec::PullMap::State>();
@@ -525,7 +529,7 @@ public:
             }
             if (!device_only()) gates_->wake();
         }
-        phase(device,stream,pool_end?pool_end:end,ctx.keys,pool_end?unsigned(ctx.physical):0);
+        phase(device,stream,pool_end?pool_end:end,&ctx,pool_end?unsigned(ctx.physical):0);
         // A single tile on a multi-GPU pipeline bypasses Sweep.
         if (!device && loans_) loans_->resume(space_,ctx.keys,end);
     }

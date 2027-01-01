@@ -30,13 +30,15 @@ template<int N,int limbs,class Bank>
 __global__ __launch_bounds__(256,2) void pair(const Bank* gate,const Bank* up,
         const Codes<limbs>* x,const float* scales,float* y,const int* offsets,const int* order) {
     static_assert(N==32 || (N==64 && limbs==2));
-    const int lane=threadIdx.x,warp=threadIdx.y,key=blockIdx.y;
+    [[maybe_unused]] const int lane=threadIdx.x,warp=threadIdx.y,key=blockIdx.y;
     const int e=bucket<true,N>(offsets,key),begin=offsets[e];
     const int first=begin+N*(key-e-begin/N),count=min(N,offsets[e+1]-first);
     if (count<=0) return;
     order+=first;
-    const Bank* w=(warp<4 ? gate : up)+e*4096;
+    constexpr bool predecoded=std::is_same_v<Bank,IQMma>;
+    [[maybe_unused]] const Bank* w=(warp<4 ? gate : up)+e*(predecoded ? 64 : 4096);
 #if __CUDA_ARCH__ == 700
+    if constexpr (!predecoded) {
     // Four planes hold either two alternating K halves for a 32-row tile,
     // or two sets of digits for a 64-row tile. The latter uses each weight
     // and warp exchange once for both sets of 32 routes.
@@ -96,7 +98,9 @@ __global__ __launch_bounds__(256,2) void pair(const Bank* gate,const Bank* up,
     if constexpr (N==64) if (count>32) return tile(std::integral_constant<int,64>{});
     if (count<=16) tile(std::integral_constant<int,16>{});
     else tile(std::integral_constant<int,32>{});
+    }
 #elif __CUDA_ARCH__ == 750
+    if constexpr (!predecoded) {
     __shared__ turing::Panel<limbs,N> panel;
     static_assert(sizeof(panel)<=48*1024);
     const int row=8*(4*blockIdx.x+warp%4);
@@ -104,14 +108,27 @@ __global__ __launch_bounds__(256,2) void pair(const Bank* gate,const Bank* up,
     turing::product<2048>(w+row*8,x,scales,order,0,count,panel,sum);
     auto token=[&](int j) { return 8*j+lane/4; };
     finish(reinterpret_cast<float2*>(panel.codes),sum,token,y,order,count,row+2*(lane%4));
+    }
 #elif __CUDA_ARCH__ >= 800
     __shared__ int4 codes[limbs][N][16];
     __shared__ Factors<N,8> factors;
+    constexpr bool staged=std::is_same_v<Bank,IQ3P>;
+    IQWarpTile* tiles=nullptr;
+    Operand* operand=nullptr;
+    if constexpr (predecoded) {
+        __shared__ Operand operands[8];
+        operand=operands+warp;
+    }
+    if constexpr (staged) {
+        __shared__ IQWarpTile weights;
+        static_assert(sizeof(weights)+sizeof(codes)+sizeof(factors)<=48*1024);
+        tiles=&weights;
+    }
     const int row=8*(4*blockIdx.x+warp%4);
     float acc[N/16][4]={};
     auto tile=[&](auto height) {
-        joint_product<2048,decltype(height)::value>(w,row*2,x,scales,order,count,
-                                                   codes,acc,nullptr,&factors);
+        joint_product<2048,decltype(height)::value,staged>(w,row*2,x,scales,order,count,
+                                                          codes,acc,nullptr,&factors,tiles,operand);
     };
     if (N==32 && count<=8) tile(std::integral_constant<int,8>{});
     else if (count<=16) tile(std::integral_constant<int,16>{});

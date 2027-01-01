@@ -13,6 +13,8 @@
 .EXAMPLE
 .\Install.cmd -CheckOnly
 .EXAMPLE
+.\Install.cmd -Shortcut
+.EXAMPLE
 .\Install.cmd -Offline -NoShortcut -Exe D:\ae\ae.exe -Python D:\py\python.exe
 .EXAMPLE
 .\Install.cmd -InstallBuildTools
@@ -23,7 +25,10 @@ param(
     [string] $Report,
     [switch] $CheckOnly,
     [switch] $Offline,
+    [switch] $Shortcut,
     [switch] $NoShortcut,
+    [switch] $Desktop,
+    [switch] $Browser,
     [switch] $NoOpen,
     [switch] $BuildOnly,
     [switch] $PrivatePython,
@@ -264,16 +269,19 @@ function Test-StudioCuBLAS {
     return $main -and $main -eq $lt
 }
 
-function New-StudioShortcut {
+function New-StudioShortcut([string] $application, [string] $arguments) {
     try {
+        $choice = "$root\.local\desktop-shortcut"
+        if (-not $Shortcut -and (Test-Path -LiteralPath $choice) -and
+            [IO.File]::ReadAllText($choice) -eq 'skip') { return }
         $desktop = [Environment]::GetFolderPath('DesktopDirectory')
         $links = @((Join-Path $desktop '逆熵 Studio.lnk'))
         if ((Split-Path -Leaf $root) -match '^Anti-Entropy-(v\d+\.\d+\.\d+(?:-preview(?:\.\d+)?)?)$') {
             $links += Join-Path $desktop "逆熵 Studio $($Matches[1]).lnk"
         }
         $shell = New-Object -ComObject WScript.Shell
-        $arguments = '-Interactive -Offline -NoShortcut -Exe "{0}" -Python "{1}"' -f $Exe, $Python
         $link = $null
+        $owned = $false
         # 先找已有入口，避免用户删掉旧版快捷方式后重复创建新版。
         foreach ($candidate in $links) {
             if (-not (Test-Path -LiteralPath $candidate)) {
@@ -281,21 +289,38 @@ function New-StudioShortcut {
                 continue
             }
             $existing = $shell.CreateShortcut($candidate)
-            if ($existing.TargetPath -eq "$root\Install.cmd" -and $existing.WorkingDirectory -eq $root -and
+            if ($existing.TargetPath -eq $application -and $existing.WorkingDirectory -eq $root -and
                 $existing.Arguments -eq $arguments) {
                 Write-Host "桌面快捷方式已就绪。$candidate"
                 return
+            }
+            if ($existing.WorkingDirectory -eq $root -and $existing.TargetPath -eq "$root\Install.cmd" -and
+                $existing.Arguments -eq $legacyArgs -and $application -eq $desktopExe) {
+                $link = $candidate
+                $owned = $true
+                break
             }
         }
         if (-not $link) {
             Write-Warning '已保留同名的桌面快捷方式。请从当前目录双击 Install.cmd 启动。'
             return
         }
-        $shortcut = $shell.CreateShortcut($link)
-        $shortcut.TargetPath = "$root\Install.cmd"
-        $shortcut.WorkingDirectory = $root
-        $shortcut.Arguments = $arguments
-        $shortcut.Save()
+        if (-not $owned -and -not $Shortcut) {
+            $answer = ([string](Read-Host '在桌面添加「逆熵 Studio」快捷方式吗？[Y/n]')).Trim()
+            if ($answer -notin '', 'y', 'yes', '是') {
+                [void][IO.Directory]::CreateDirectory("$root\.local")
+                [IO.File]::WriteAllText($choice, 'skip')
+                Write-Host '已跳过。以后可运行 Install.cmd -Shortcut 添加。'
+                return
+            }
+        }
+        $item = $shell.CreateShortcut($link)
+        $item.TargetPath = $application
+        $item.WorkingDirectory = $root
+        $item.Arguments = $arguments
+        $item.Description = 'Anti-Entropy'
+        $item.Save()
+        if ([IO.File]::Exists($choice)) { [IO.File]::WriteAllText($choice, 'installed') }
         Write-Host "桌面快捷方式已就绪。$link"
     } catch {
         Write-Warning "无法创建桌面快捷方式，可再次双击 Install.cmd。$($_.Exception.Message)"
@@ -305,6 +330,13 @@ function New-StudioShortcut {
 try {
     # Keep the benchmark default of GPU 0 separate from automatic Studio selection.
     $preview = @{}
+    if ($Shortcut -and ($NoShortcut -or $UseApiKey -or $Browser -or $Doctor -or $CheckOnly -or
+        $BuildOnly -or $Benchmark -or $Serve)) {
+        throw '-Shortcut 用于安装并启动工作台。请勿与 -NoShortcut、单独检查、构建或其它启动模式混用。'
+    }
+    if ($Desktop -and ($Browser -or $NoOpen -or $UseApiKey -or $Weights -or $PSBoundParameters.ContainsKey('Port'))) {
+        throw '桌面模式使用模型库和本机自动端口。自定义启动参数请用浏览器模式。'
+    }
     foreach ($name in 'Recommend', 'RamMiB', 'PinnedMiB', 'VramMiB', 'Cores') {
         if ($PSBoundParameters.ContainsKey($name)) { $preview[$name] = $PSBoundParameters[$name] }
     }
@@ -469,7 +501,7 @@ try {
         if (-not $cmakeFile) { $cmakeFile = Install-PrivateTool $cmake }
         if (-not $ninjaFile) { $ninjaFile = Install-PrivateTool $ninja }
         $env:Path = "$(Split-Path -Parent $cmakeFile);$(Split-Path -Parent $ninjaFile);$env:Path"
-        & $launcher -BuildOnly -DownloadDeps:(-not $Offline)
+        & $launcher -BuildOnly -DownloadDeps:(-not $Offline) -BuildDesktop:$Desktop
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
         $Exe = "$root\out\studio\ae.exe"
     }
@@ -497,7 +529,20 @@ try {
         & $Python -B "$PSScriptRoot\preview_bench.py" @options
         exit $LASTEXITCODE
     }
-    if (-not $NoShortcut -and -not $UseApiKey) { New-StudioShortcut }
+    $desktopExe = Join-Path (Split-Path -Parent $Exe) 'AntiEntropy.exe'
+    $legacyArgs = '-Interactive -Offline -NoShortcut -Exe "{0}" -Python "{1}"' -f $Exe, $Python
+    $desktopArgs = '--python "{0}" --ae "{1}"' -f $Python, $Exe
+    $hasDesktop = [IO.File]::Exists($desktopExe)
+    if ($Desktop -and -not $hasDesktop) { throw '缺少 AntiEntropy.exe，请使用含桌面端的安装包，或从源码构建。' }
+    if (($Shortcut -or ($Interactive -and -not $Weights)) -and -not $NoShortcut -and -not $UseApiKey -and -not $Browser) {
+        if ($hasDesktop) { New-StudioShortcut $desktopExe $desktopArgs }
+        else { New-StudioShortcut "$root\Install.cmd" $legacyArgs }
+    }
+    if ($hasDesktop -and -not ($Browser -or $NoOpen -or $UseApiKey -or $Weights -or $PSBoundParameters.ContainsKey('Port'))) {
+        $env:Path = (@(Get-CudaRuntimeFolders) + $env:Path) -join ';'
+        Start-Process -FilePath $desktopExe -ArgumentList $desktopArgs -WorkingDirectory $root
+        exit 0
+    }
     if (-not $QuickTune) { Write-Host '正在启动本机工作台。使用期间请保留本窗口，按 Ctrl+C 退出。' }
     $studioPort = if ($PSBoundParameters.ContainsKey('Port')) { $Port } else { 0 }
     & $launcher -Exe $Exe -Python $Python -Weights $Weights -Port $studioPort -NoOpen:$NoOpen -UseApiKey:$UseApiKey @preview

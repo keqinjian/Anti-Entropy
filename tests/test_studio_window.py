@@ -63,7 +63,8 @@ class WindowTest(unittest.TestCase):
             ae = root / 'ae.exe'
             argv = ['studio_server.py', '--ae', str(ae), '--state', str(root), '--open']
 
-            def discover(*args):
+            def discover(*args, desktop):
+                self.assertFalse(desktop)
                 with StudioWindow(ae, root) as again:
                     self.assertFalse(again.owner)
                 return app.return_value

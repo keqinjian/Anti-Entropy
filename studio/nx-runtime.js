@@ -1,5 +1,11 @@
 'use strict';
 
+function codeBlock(language, text) {
+    return html`<div class="rt-code"><div class="row between"><span>${language}</span>
+        <button type="button" class="b sm ghost" data-copy-code>${ic('copy')} 复制代码</button></div>
+        <pre data-lang="${language}"><code>${text}</code></pre></div>`;
+}
+
 // Plain-text Markdown subset. Every fragment is escaped before any tag is added.
 function nxMarkdown(text) {
     const inline = s => esc(s).replace(/`([^`\n]+)`/g, '<code>$1</code>').replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>');
@@ -18,7 +24,7 @@ function nxMarkdown(text) {
             flush();
             const body = [];
             while (++i < lines.length && !/^\s*```/.test(lines[i])) body.push(lines[i]);
-            out += `<pre data-lang="${esc(fence[1] || 'text')}">${esc(body.join('\n'))}</pre>`;
+            out += esc(codeBlock(fence[1] || 'text', body.join('\n')));
             continue;
         }
         const head = line.match(/^(#{1,6})\s+(.*)/), ul = line.match(/^\s*[-*+]\s+(.*)/), ol = line.match(/^\s*\d+[.)]\s+(.*)/), bq = line.match(/^>\s?(.*)/);
@@ -42,14 +48,15 @@ function nxMarkdown(text) {
 
 nx.register('runtime', (() => {
     const efforts = {off:'关闭', low:'低', high:'高', xhigh:'极高'};
-    const budgets = {off:512, low:2048, high:4096, xhigh:8192};
+    const budgets = {off:2048, low:2048, high:4096, xhigh:8192};
     const formats = {text:'文本', json_object:'JSON 对象', json_array:'JSON 数组'};
     const greedy = {temperature:0, top_k:0, top_p:1, seed:42};
     const phases = {queued:'排队', paused:'已暂停', waiting_kv:'等待 KV', cancelling:'正在取消'};
     const MILESTONES = [30, 60, 100, 150, 200, 250];
     const encoder = new TextEncoder(), LIMIT = 2 * 1024 * 1024;
-    let root, serviceKey = null, sampling = null, pinned = null, limitEdited = false, follow = false;
-    let items = [], messages = [], exchange = null, seen = null, receiptTimer = 0;
+    const MAX_TURNS = 32;
+    let root, serviceKey = null, sampling = null, pinned = null, limitEdited = false, follow = true;
+    let items = [], history = [], exchange = null, editing = null, seen = null, receiptTimer = 0;
     const samples = [];
     const nodes = new Map(), jobs = new Map();
 
@@ -60,45 +67,63 @@ nx.register('runtime', (() => {
     // ---------- conversation ----------
     const hasTopic = () => items.at(-1)?.type === 'turn';
     function clearTopic(label) {
-        messages = [];
+        history = [];
         if (!hasTopic()) return;
         items.forEach(i => { i.past = true; });
         items.push({type:'sep', label});
     }
+    // Each request keeps its own prefix. Replaying a turn never feeds its old answer back to the model.
     function remember(turn) {
-        if (!follow || turn.ctx || !complete(turn.task)) return;
-        messages.push({role:'user', content:turn.input}, {role:'assistant', content:turn.task.result.text});
-        turn.ctx = true;
+        if (!turn.round || !complete(turn.task)) return;
+        const next = [...turn.prefix, turn];
+        for (const old of history) if (!next.includes(old)) old.past = true;
+        // Failed and truncated retries can also refer to a branch we just retired.
+        for (const item of items) if (item.prefix?.at(-1)?.past) item.past = true;
+        for (const item of next) item.ctx = true;
+        history = next;
     }
-    function send() {
+    function finishEdit() {
+        const area = $('rt-prompt');
+        area.value = editing?.draft || '';
+        editing = null;
+        autosize(area);
+    }
+    function send(source = editing?.turn, more = false) {
         const s = nx.state, area = root.querySelector('#rt-prompt');
-        if (!s || nx.busy() || exchange?.task.status === 'running' || s.service.status !== 'ok' || messages.length > 64) return;
-        const question = area.value;
+        if (!s || nx.busy() || exchange?.task.status === 'running' || s.service.status !== 'ok' || source?.past) return;
+        const prefix = more ? [...source.prefix, source] : source?.prefix || history;
+        if (prefix.length > MAX_TURNS) return nx.notice('最多附带 32 轮上文，请开始新话题。');
+        const typed = !source || !!editing;
+        const question = more ? '从上次中断处继续作答，不要重复已经输出的内容。' : typed ? area.value : source.question;
         if (!question.trim()) { area.focus(); return; }
         const limit = root.querySelector('#rt-limit');
         if (!limit.checkValidity()) { limit.reportValidity(); return; }
         const effort = root.querySelector('#rt-effort').value, format = root.querySelector('#rt-format').value;
-        const input = pinned && !messages.length ? pinned.prefix + question : question;
+        if (more && format !== 'text') return nx.notice('请切回文本格式后再续写。');
+        const material = !!pinned && !prefix.length;
+        const input = material ? pinned.prefix + question : question;
         const data = {text:input, max_tokens:limit.valueAsNumber, ...sampling};
         if (effort !== 'off') data.reasoning_effort = effort;
         if (format !== 'text') data.response_format = format;
         if (s.service.incarnation) data.incarnation = s.service.incarnation;
-        if (follow && messages.length) data.history = messages;
+        if (prefix.length) data.history = prefix.flatMap(t => [
+            {role:'user', content:t.input}, {role:'assistant', content:t.task.result.text}
+        ]);
         if (encoder.encode(JSON.stringify({action:'chat', ...data})).byteLength > LIMIT) {
             nx.notice('完整请求超过 2 MiB，请缩短材料或问题，或开始新话题。');
             return;
         }
-        const turn = {type:'turn', id:null, question, input, effort, format, task:{status:'running', result:null},
-            round:follow ? messages.length / 2 + 1 : 0, material:Boolean(pinned && !messages.length), at:new Date()};
+        const turn = {type:'turn', id:null, question, input, effort, format, prefix, material, at:new Date(),
+            task:{status:'running', result:null}, round:follow ? prefix.length + 1 : 0,
+            action:more ? '续写' : editing ? '编辑重发' : source ? '重新生成' : ''};
         items.push(turn);
         exchange = turn;
-        area.value = '';
-        autosize(area);
+        if (typed) finishEdit();
         // Attach the ID before the first state read, even if the reply is already complete.
         nx.act('chat', data, null, id => { turn.id = id; }).then(id => {
             if (id || exchange !== turn) return;
             turn.task = {status:'error', message:'请求未提交。'};
-            if (!area.value) { area.value = question; autosize(area); }
+            if (!source && !area.value) { area.value = question; autosize(area); }
             render(nx.state);
         });
         const box = root.querySelector('#rt-thread');
@@ -127,7 +152,7 @@ nx.register('runtime', (() => {
             ${fmt.finite(input) ? html` · 输入 ${fmt.num(input)}${cached ? html`（命中 ${fmt.num(cached)}）` : ''}` : ''}
             ${fmt.finite(output) ? html` · 输出 ${fmt.num(output)}${thinking > 0 ? html`（思考 ${fmt.num(thinking)}）` : ''}` : ''}
             ${fmt.finite(row?.decode_tps) ? html` · <b>${fmt.dec(row.decode_tps, 1)}</b> tok/s` : ''}
-            ${follow && !complete(t) && !turn.ctx ? ' · 未加入上文' : ''}`;
+            ${turn.round && !turn.ctx ? ' · 未加入上文' : ''}`;
     }
     function answer(turn) {
         const r = turn.task.result, running = turn.task.status === 'running';
@@ -137,7 +162,7 @@ nx.register('runtime', (() => {
         if (turn.format !== 'text') {
             let body = r.text;
             if (!running) try { body = JSON.stringify(JSON.parse(r.text), null, 2); } catch { /* Show the raw reply. */ }
-            return html`<pre data-lang="json">${body}</pre>${running ? html`<span class="caret"></span>` : ''}`;
+            return html`${codeBlock('json', body)}${running ? html`<span class="caret"></span>` : ''}`;
         }
         return html`${nxMarkdown(r.text)}${running ? html`<span class="caret"></span>` : ''}`;
     }
@@ -145,8 +170,13 @@ nx.register('runtime', (() => {
         if (item.type === 'sep') return html`<div class="msg sep">— ${item.label || '新话题'} · 之前的问答不再随请求发送 —</div>`;
         const running = item.task.status === 'running', r = item.task.result;
         const model = s.service.model || modelName(s.service.plan?.model_id) || 'MODEL';
+        const replay = !running && !item.past;
+        const resume = replay && item.task.status === 'done' && item.format === 'text' &&
+            r?.finish_reason === 'length' && r.text?.trim() && !item.ctx;
         return html`<div class="msg user"><div class="who">YOU · ${fmt.clock(item.at)}
                 ${item.round ? html`<span class="tag">多轮 · 第 ${item.round} 轮</span>` : html`<span class="tag">单轮</span>`}
+                ${item.action ? html`<span class="tag">${item.action}</span>` : ''}
+                ${item.past ? html`<span class="tag">已移出上文</span>` : ''}
                 ${item.material ? html`<span class="tag">附材料</span>` : ''}
                 ${item.effort !== 'off' ? html`<span class="tag">思考 · ${efforts[item.effort]}</span>` : ''}
                 ${item.format !== 'text' ? html`<span class="tag">${formats[item.format]}</span>` : ''}</div>
@@ -156,14 +186,16 @@ nx.register('runtime', (() => {
                 <div class="row between"><div class="status">${turnStatus(item, s)}</div>
                     <div class="row" style="gap:4px">${running && r?.request_id ? html`<button class="b sm ghost" data-stop="${r.request_id}">${ic('stop')} 停止生成</button>` : ''}
                     ${!running && r?.text ? html`<button class="b sm ghost" data-copy-turn="${i}">${ic('copy')} 复制</button>` : ''}
-                    ${!running && !item.past && item.task.status === 'error' ? html`<button class="b sm ghost" data-retry-turn="${i}">${ic('refresh')} 重新编辑</button>` : ''}</div></div></div>`;
+                    ${replay ? html`<button class="b sm ghost" data-retry-turn="${i}">编辑重发</button>
+                        <button class="b sm ghost" data-regenerate="${i}" title="按当前参数和原问题之前的上文重新生成，成功后替换本轮及后续上文">${ic('refresh')} 重新生成</button>` : ''}
+                    ${resume && s.service.incarnation ? html`<button class="b sm" data-continue="${i}" title="把本轮问题和未完正文一起发给模型">${item.round ? '续写' : '附本轮续写'}</button>` : ''}</div></div></div>`;
     }
     function thread(s) {
         const box = root.querySelector('#rt-thread');
         if (!items.length) {
             nodes.clear();
-            write(box, html`<div class="empty" style="padding:60px 10px">${ic('send')}${online(s) ? '向本机模型发送第一条消息。Ctrl + Enter 发送。' : '服务就绪后即可发送请求。'}
-                <div class="waybill" style="margin-top:14px">PRTS · CHANNEL OPEN</div></div>`);
+            write(box, html`<div class="empty"><div class="waybill">PRTS · ${online(s) ? 'CHANNEL OPEN' : 'STANDBY'}</div>
+                ${online(s) ? html`<button class="b ghost" id="rt-compose">${ic('send')} 向本机模型提问</button>` : '服务就绪后即可发送请求。'}</div>`);
             return;
         }
         if (!nodes.size) write(box, '');
@@ -186,6 +218,11 @@ nx.register('runtime', (() => {
                 (item.task.status === 'done' && (!item.task.result?.request_id ||
                     s.recent.some(r => r.id === item.task.result.request_id)));
         });
+        const locked = nx.busy() || s.service.status !== 'ok' || !!editing;
+        if (box.replayLocked !== locked) {
+            box.replayLocked = locked;
+            box.querySelectorAll('[data-retry-turn], [data-regenerate], [data-continue]').forEach(b => b.disabled = locked);
+        }
         if (near) box.scrollTop = box.scrollHeight;
     }
 
@@ -247,7 +284,7 @@ nx.register('runtime', (() => {
             write('rt-doc-size', size ? fmt.mem(size) : '≤ 2 MiB');
             apply.disabled = Boolean(error || !area.value.trim());
             write('rt-doc-status', error ? html`<span class="err">${error}</span>` :
-                (follow ? '多轮模式只在首问附上材料。' : '单轮模式每次都会附上材料。') + '更换材料将开启新话题。');
+                (follow ? '材料随首问发送，追问时包含在上文中。' : '单轮模式每次都会附上材料。') + '更换材料将开启新话题。');
         };
         area.oninput = () => { ++revision; inspect(); };
         $('rt-doc-pick').onclick = () => file.click();
@@ -277,10 +314,10 @@ nx.register('runtime', (() => {
     function stopService() {
         if (!nx.state || nx.busy() || noProcess(nx.state)) return;
         const svc = nx.state.service, key = serviceKey;
-        const text = svc.status === 'unloaded' ? '模型已卸载。停止后将关闭本机 API 地址。' :
+        const text = svc.status === 'unloaded' ? '模型已卸载。停止后将关闭本机 API 地址。' + draftWarning() :
             (svc.active || svc.queued || svc.counting ? '停止接单，等在途请求完成后释放模型并关闭本机 API。排空超时可稍后重试。' :
             '释放模型并关闭本机 API。若要保留地址，可选择「卸载模型」。') +
-            (items.length || pinned ? '当前对话和固定材料会清空。' : '');
+            (items.length || pinned ? '当前对话和固定材料会清空。' : '') + draftWarning();
         nx.confirm('停止服务', text, '停止服务', () => {
             if (key !== serviceKey) return nx.notice('服务已变化，请核对当前模型后再停止。');
             nx.act('stop', {incarnation:svc.incarnation});
@@ -401,7 +438,7 @@ nx.register('runtime', (() => {
                 <div class="row" style="margin-top:6px">${svc.port ? html`<div class="endpoint" style="margin:0"><code>http://127.0.0.1:${svc.port}/v1</code>
                     <button data-copy="http://127.0.0.1:${svc.port}/v1" title="复制 API 地址" aria-label="复制 API 地址">${ic('copy')}</button></div>` : ''}
                     <button class="b sm" id="rt-api" data-api-open aria-haspopup="dialog">API 接入 · DSH</button>
-                    <span class="small muted">${info[st] || ''}</span>
+                    <span class="small muted rt-info">${info[st] || ''}</span>
                     ${s.optimization?.armed ? html`<a href="#tuning" class="small warn">${s.optimization.mode === 'reload' ?
                         '已预约 · 空闲 90 秒后重载实测' : '已预约 · 卸载后实测'} ${ic('arrow')}</a>` : ''}</div></div>
             <div class="controls">
@@ -481,7 +518,19 @@ nx.register('runtime', (() => {
     // ---------- lifecycle ----------
     function autosize(area) {
         area.style.height = 'auto';
-        area.style.height = Math.min(260, Math.max(76, area.scrollHeight + 2)) + 'px';
+        area.style.height = Math.min(260, Math.max(58, area.scrollHeight + 2)) + 'px';
+    }
+    function draftWarning() {
+        if (editing) return editing.draft ? '编辑中的内容会清空，原草稿保留在本页。' : '编辑中的草稿保留在本页。';
+        return $('rt-prompt')?.value.trim() ? '未发送的草稿保留在本页。' : '';
+    }
+    function setView(monitor) {
+        root.dataset.monitor = monitor ? 'on' : 'off';
+        $('rt-view-chat').setAttribute('aria-pressed', !monitor);
+        $('rt-view-monitor').setAttribute('aria-pressed', monitor);
+        render(nx.state);
+        if (!monitor) $('rt-prompt').focus({preventScroll:true});
+        $('rt-switch').scrollIntoView({block:'nearest'});
     }
     function mount(node) {
         root = node;
@@ -489,21 +538,30 @@ nx.register('runtime', (() => {
             <section class="p c12 svc" id="rt-svc"></section>
             <section class="p c12" id="rt-load" hidden></section>
             <section class="p c12 sb" id="rt-standby" hidden></section>
+            <div class="c12 row between" id="rt-switch">
+                <div class="row" role="group" aria-label="运行视图">
+                    <button class="b sm" id="rt-view-chat" aria-pressed="true" aria-controls="rt-main">对话优先</button>
+                    <button class="b sm" id="rt-view-monitor" aria-pressed="false" aria-controls="rt-side">运行监控</button>
+                </div>
+                <div class="lab" id="rt-pulse"></div>
+            </div>
             <div class="c8" id="rt-main">
                 <section class="p chat">
                     <div class="ph"><span class="pi">01</span><h2>对话</h2><span class="en">CHANNEL</span>
                         <div class="tools" id="rt-topic"></div></div>
                     <div class="thread" id="rt-thread" aria-live="polite"></div>
                     <form class="composer" id="rt-form" autocomplete="off">
-                        <div class="material" id="rt-material"></div>
-                        <textarea id="rt-prompt" rows="3" aria-label="请求消息" placeholder="输入要发送给本机模型的消息"></textarea>
+                        <div class="row between" id="rt-edit" hidden></div>
+                        <div class="rt-entry">
+                            <textarea id="rt-prompt" rows="2" aria-label="请求消息" placeholder="输入消息，Ctrl + Enter 发送"></textarea>
+                            <span id="rt-send-box"></span>
+                        </div>
                         <div class="opts">
+                            <div class="material" id="rt-material"></div>
                             <label class="inline" id="rt-effort-wrap">思考 <select id="rt-effort"></select></label>
                             <label class="inline" id="rt-format-wrap">格式 <select id="rt-format"></select></label>
                             <button type="button" class="b sm ghost" id="rt-sampling">${ic('settings')} <span id="rt-sampling-label">采样 · 贪心</span></button>
                             <label class="inline">输出上限 <input type="number" id="rt-limit" min="1" required></label>
-                            <span class="spacer"></span>
-                            <span id="rt-send-box"></span>
                         </div>
                         <div class="hint" id="rt-hint"></div>
                     </form>
@@ -530,12 +588,18 @@ nx.register('runtime', (() => {
         </div>`);
 
         const area = root.querySelector('#rt-prompt');
+        root.dataset.monitor = 'off';
+        window.addEventListener('beforeunload', event => {
+            if (!draftWarning() && !($('nx-modal').open && $('rt-doc-text')?.value.trim())) return;
+            event.preventDefault();
+            event.returnValue = true;
+        });
         area.addEventListener('input', () => autosize(area));
         area.addEventListener('keydown', event => {
             if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.isComposing) { event.preventDefault(); send(); }
         });
         root.querySelector('#rt-form').addEventListener('submit', event => { event.preventDefault(); send(); });
-        root.querySelector('#rt-limit').addEventListener('input', () => { limitEdited = true; });
+        root.querySelector('#rt-limit').addEventListener('input', () => { limitEdited = true; updateHint(nx.state); });
         root.querySelector('#rt-effort').addEventListener('change', event => {
             const limit = root.querySelector('#rt-limit');
             if (!limitEdited) limit.value = Math.min(budgets[event.target.value], Number(limit.max) || Infinity);
@@ -545,8 +609,7 @@ nx.register('runtime', (() => {
         root.addEventListener('change', event => {
             if (event.target.id !== 'rt-follow') return;
             follow = event.target.checked;
-            if (follow) { const last = items.findLast(i => i.type === 'turn'); if (last && !last.past) remember(last); }
-            else clearTopic('单轮模式');
+            clearTopic(follow ? '连续对话' : '单轮模式');
             render(nx.state);
         });
         root.addEventListener('click', event => {
@@ -556,7 +619,7 @@ nx.register('runtime', (() => {
             if (b.dataset.svc) {
                 const a = b.dataset.svc;
                 if (a === 'stop') stopService();
-                else if (a === 'unload') nx.confirm('卸载模型', '释放模型占用的显存和内存，API 地址保留。当前对话和固定材料会清空。', '卸载',
+                else if (a === 'unload') nx.confirm('卸载模型', '释放模型占用的显存和内存，API 地址保留。当前对话和固定材料会清空。' + draftWarning(), '卸载',
                     () => nx.act('unload', {incarnation:s.service.incarnation}));
                 else if (a === 'load' && !nxDeploy.clean(s)) {
                     const key = serviceKey;
@@ -569,7 +632,19 @@ nx.register('runtime', (() => {
             if (b.hasAttribute('data-rt-start')) nxDeploy.start();
             if (b.dataset.stop || b.dataset.cancel) nx.act('cancel', {id:b.dataset.stop || b.dataset.cancel});
             if (b.dataset.copyTurn) nx.copy(items[b.dataset.copyTurn].task.result.text, b);
-            if (b.dataset.retryTurn) { area.value = items[b.dataset.retryTurn].question; autosize(area); area.focus(); }
+            if (b.hasAttribute('data-copy-code')) nx.copy(b.closest('.rt-code').querySelector('pre').textContent, b);
+            if (b.id === 'rt-view-chat' || b.id === 'rt-view-monitor') setView(b.id === 'rt-view-monitor');
+            if (b.id === 'rt-compose') area.focus();
+            if (b.dataset.regenerate) send(items[b.dataset.regenerate]);
+            if (b.dataset.continue) send(items[b.dataset.continue], true);
+            if (b.dataset.retryTurn) {
+                editing = {turn:items[b.dataset.retryTurn], draft:area.value};
+                area.value = editing.turn.question;
+                autosize(area);
+                render(s);
+                area.focus();
+            }
+            if (b.id === 'rt-edit-cancel') { finishEdit(); render(s); area.focus(); }
             if (b.id === 'rt-new') { clearTopic('新话题'); render(s); area.focus(); }
             if (b.id === 'rt-sampling') configureSampling();
             if (b.id === 'rt-doc') configureMaterial();
@@ -584,7 +659,7 @@ nx.register('runtime', (() => {
     function resetFor(s) {
         const svc = s.service, cap = svc.capabilities;
         if ($('nx-modal').open && ($('rt-sampling-form') || $('rt-doc-text'))) $('nx-modal').close();
-        items = []; messages = []; exchange = null; pinned = null; sampling = null; follow = false; limitEdited = false;
+        items = []; history = []; exchange = null; pinned = null; sampling = null; follow = !!svc.incarnation; limitEdited = false;
         nodes.clear();
         samples.length = 0;
         seen = null;
@@ -592,9 +667,8 @@ nx.register('runtime', (() => {
         if (!root) return;
         root.querySelector('#rt-receipt').classList.remove('show');
         write(root.querySelector('#rt-thread'), '');
-        const area = root.querySelector('#rt-prompt');
-        area.value = '';
-        area.style.height = '';
+        if (editing?.draft) finishEdit();
+        editing = null;
         const pick = (id, labels, supported) => {
             const opts = Object.entries(labels).filter(([k], i) => i === 0 || supported?.includes(k));
             write(root.querySelector('#' + id), opts.map(([k, v]) => html`<option value="${k}">${v}</option>`));
@@ -637,15 +711,34 @@ nx.register('runtime', (() => {
         seen = ids;
     }
 
+    function updateHint(s) {
+        const svc = s.service, st = svc.status, limit = $('rt-limit');
+        const prefix = editing?.turn.prefix || history;
+        if (st !== 'ok') return write('rt-hint', st === 'draining' ? '恢复接单后即可发送。' :
+            st === 'unloaded' ? (svc.restart_required ? '请停止服务并重新部署。' : '重新装载后即可发送。') : '装载完成后即可发送。');
+        if (prefix.length > MAX_TURNS) return write('rt-hint', '一次最多附带 32 轮上文，请开始新话题。');
+        const context = svc.capabilities?.context_length ?? svc.plan?.context_per_lane ?? svc.config?.context;
+        const thinking = $('rt-effort').value !== 'off', json = $('rt-format').value !== 'text';
+        const modeHint = svc.capabilities?.json_with_reasoning || $('rt-effort').options.length < 2 || $('rt-format').options.length < 2 ? '' :
+            json ? '切回文本格式可开启思考。' : thinking ? '关闭思考可选 JSON 格式。' : '';
+        const input = context - limit.valueAsNumber, last = prefix.at(-1)?.task.result.usage?.prompt_tokens;
+        const tight = last >= input;
+        write('rt-hint', html`<span>${prefix.length ? `携带 ${prefix.length} 轮上文` : follow ? '新对话' : '单轮 · 不带上文'}</span>
+            <span>上下文 ${fmt.num(context)} token</span>
+            ${limit.validity.valid ? html`<span title="上下文扣除本轮输出预留，输入包括材料、历史、问题和对话模板">输入预算 ${fmt.num(input)}</span>` : ''}
+            <span>输出上限可设至 ${fmt.num(Number(limit.max))}${thinking ? '，含思考与正文' : ''}</span>
+            ${tight ? html`<span class="warn">上一轮输入已占 ${fmt.num(last)} token，建议减少输出预留或开始新话题。</span>` : ''}${modeHint}`);
+    }
     function render(s) {
         if (!root || !s) return;
         if (root.dataset.ready === undefined) { serviceKey = null; observe(s); root.dataset.ready = ''; }
         const svc = s.service, st = svc.status, idle = noProcess(s);
-        const loading = st === 'loading' || (st === 'unloading');
+        const monitor = root.dataset.monitor === 'on';
         root.querySelector('#rt-svc').hidden = idle;
         root.querySelector('#rt-standby').hidden = !idle;
         root.querySelector('#rt-load').hidden = !(st === 'loading' && svc.load_trace);
-        root.querySelector('#rt-main').hidden = root.querySelector('#rt-side').hidden = idle || (st === 'error');
+        $('rt-switch').hidden = $('rt-main').hidden = idle || st === 'error';
+        $('rt-side').hidden = !monitor || $('rt-main').hidden;
         if (idle) { write(root.querySelector('#rt-standby'), standby(s)); return; }
         write(root.querySelector('#rt-svc'), service(s));
         if (st === 'loading' && svc.load_trace) write(root.querySelector('#rt-load'), loadBox(s));
@@ -665,25 +758,27 @@ nx.register('runtime', (() => {
             `采样 · T ${sampling.temperature} · K ${sampling.top_k} · P ${sampling.top_p}` : '采样 · 贪心';
         root.querySelector('#rt-prompt').disabled = !online(s);
         root.querySelector('#rt-limit').disabled = locked;
-        const full = messages.length > 64;
-        write(root.querySelector('#rt-topic'), svc.incarnation ? html`<label class="check" style="margin:0"><input type="checkbox" id="rt-follow" ${attr('checked', follow)} ${attr('disabled', locked)}>沿用上文</label>
-            <button class="b sm ghost" id="rt-new" ${attr('disabled', locked || !hasTopic())}>新话题</button>` : '');
-        write(root.querySelector('#rt-material'), html`<button type="button" class="b sm ghost" id="rt-doc" ${attr('disabled', locked)}>${ic('attach')} ${pinned ? '更换材料' : '固定材料'}</button>
-            <span class="${pinned ? '' : 'faint'}">${pinned ? `已固定 · ${fmt.mem(pinned.size)} · ${follow ? '只附在首问' : '每次提问都附上'}` : '粘贴文档或代码，然后反复改问'}</span>
-            ${pinned ? html`<span class="spacer"></span><button type="button" class="b sm ghost" id="rt-doc-remove" ${attr('disabled', locked)}>移除</button>` : ''}`);
+        const full = (editing?.turn.prefix || history).length > MAX_TURNS;
+        const fixed = locked || chatting || !!editing;
+        write('rt-topic', html`<label class="check" title="切换模式会开始新话题，不再附带之前的问答">
+            <input type="checkbox" id="rt-follow" ${attr('checked', follow)} ${attr('disabled', fixed || !svc.incarnation)}>
+            <span class="${follow ? 'current' : ''}">连续对话</span><span class="${!follow ? 'current' : ''}">单轮</span></label>
+            <button class="b sm ghost" id="rt-new" ${attr('disabled', fixed || !hasTopic())}>新话题</button>`);
+        $('rt-edit').hidden = !editing;
+        if (editing) write('rt-edit', html`<span>编辑重发${editing.turn.round ? ` · 成功后替换第 ${editing.turn.round} 轮及后续上文` : ''}</span>
+            <button type="button" class="b sm" id="rt-edit-cancel">取消编辑</button>`);
+        write('rt-material', html`<button type="button" class="b sm ghost" id="rt-doc" ${attr('disabled', fixed)}>${ic('attach')} ${pinned ? '材料 · ' + fmt.mem(pinned.size) : '固定材料'}</button>
+            ${pinned ? html`<button type="button" class="b sm ghost" id="rt-doc-remove" ${attr('disabled', fixed)}>移除</button>` : ''}`);
         root.querySelector('#rt-material').classList.toggle('on', !!pinned);
         const activeId = exchange?.task.result?.request_id;
         write(root.querySelector('#rt-send-box'), chatting && activeId ?
             html`<button type="button" class="b dan" data-stop="${activeId}">${ic('stop')} 停止生成</button>` :
-            html`<button type="button" class="b pri" id="rt-send" ${attr('disabled', locked || full || chatting)}>${ic('send')} 发送</button>`);
-        const limit = root.querySelector('#rt-limit');
-        const blocked = st === 'draining' ? '恢复接单后即可发送。' : st === 'unloaded' ? (svc.restart_required ? '请停止服务并重新部署。' : '重新装载后即可发送。') : '装载完成后即可发送。';
-        const modeHint = compatible || effort.options.length < 2 || format.options.length < 2 ? '' :
-            json ? '切回文本格式可开启思考。' : thinking ? '关闭思考可选 JSON 格式。' : '';
-        write(root.querySelector('#rt-hint'), st !== 'ok' ? blocked : full ? '一次最多附带 32 轮上文，请开始新话题。' :
-            `${follow ? `已保留 ${messages.length / 2} 轮上文` : json ? '单轮 JSON' : '单轮文本'} · 最多 ${fmt.num(Number(limit.max))} token${thinking ? '，含思考与正文' : ''} · Ctrl + Enter 发送 ${modeHint}`);
+            html`<button type="button" class="b pri" id="rt-send" ${attr('disabled', locked || full || chatting)}>${ic('send')} ${editing ? '重发' : '发送'}</button>`);
+        updateHint(s);
 
         thread(s);
+        write('rt-pulse', `运行 ${svc.active ?? 0} · 排队 ${svc.queued ?? 0}`);
+        if (!monitor) return;
         gauge(s);
         write(root.querySelector('#rt-count'), `运行 ${svc.active} · 排队 ${svc.queued}${svc.counting ? ' · 统计输入 ' + svc.counting : ''}`);
         queue(s);
@@ -702,7 +797,7 @@ nx.register('runtime', (() => {
     return {mount, render, observe, commands:s => !s ? [] : [
         {label:'API 接入与密钥', hint:'API', keys:'dsh deepseek harness openai client key 客户端 思考等级', run:nxApi.open},
         {label:'发送请求', hint:'CHAT', keys:'chat send prompt', run:() => { location.hash = 'runtime'; setTimeout(() => root?.querySelector('#rt-prompt')?.focus(), 60); }, off:!online(s)},
-        {label:'新话题', hint:'TOPIC', keys:'new topic clear', run:() => { clearTopic('新话题'); render(nx.state); }, off:nx.busy() || !hasTopic()},
+        {label:'新话题', hint:'TOPIC', keys:'new topic clear', run:() => { clearTopic('新话题'); render(nx.state); }, off:nx.busy() || !!editing || !hasTopic()},
         {label:'排空请求', hint:'DRAIN', keys:'drain', run:() => nx.act('drain'), off:s.service.status !== 'ok' || nx.busy()},
         {label:'停止服务', hint:'STOP', keys:'stop service', run:stopService, off:noProcess(s) || nx.busy()},
     ]};

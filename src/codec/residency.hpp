@@ -4,6 +4,7 @@
 #include "planner/execution_cost.hpp"
 #include <algorithm>
 #include <cstdint>
+#include <numeric>
 #include <vector>
 
 namespace ae::codec {
@@ -68,6 +69,36 @@ struct Panel {
         return bytes<=l.room ? double((visits-1)*(packed+bytes))/bytes : 0;
     }
 };
+
+// Each entry is indivisible. Work in exact allocation units, normally
+// whole MiB for layer views, and skip the search when all views fit.
+template<class T>
+void select_measured(std::vector<T>& items,std::uint64_t room) {
+    std::uint64_t total=0,unit=0;
+    for (const auto& item:items) {
+        total+=item.bytes;
+        unit=std::gcd(unit,item.bytes);
+    }
+    if (total<=room) return;
+    auto remaining=room/unit;
+    std::vector<double> best(remaining+1);
+    std::vector<std::vector<bool>> take(items.size(),std::vector<bool>(remaining+1));
+    for (size_t i=0;i<items.size();++i) {
+        const auto width=items[i].bytes/unit;
+        for (auto b=remaining;b>=width;--b) {
+            const auto saved=best[b-width]+items[i].value;
+            if (saved<=best[b]) continue;
+            take[i][b]=true;
+            best[b]=saved;
+        }
+    }
+    size_t start=items.size();
+    for (auto i=start;i-->0;) if (take[i][remaining]) {
+        remaining-=items[i].bytes/unit;
+        items[--start]=items[i];
+    }
+    items.erase(items.begin(),items.begin()+start);
+}
 
 // Streaming expert banks consist of fixed layers followed by a shared
 // slot pool. Keep enough dynamic slots for a sweep and the decode horizon.

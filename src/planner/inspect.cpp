@@ -1,5 +1,8 @@
 #include "planner/inspect.hpp"
 #include "codec/ple.hpp"
+#ifdef AE_CUDA
+#include "codec/matrix_path.cuh"
+#endif
 #include <algorithm>
 #include <charconv>
 #include <iostream>
@@ -165,8 +168,11 @@ void print_host(const Host& h, bool inventory) {
         if (!first) cout << ',';
         first=false;
         cout << "{\"gpu\":" << d.ordinal << ",\"name\":" << quote(d.name)
-             << ",\"pci\":" << quote(d.pci) << ",\"sm\":" << d.sm
-             << ",\"vram_bytes\":" << d.total << ",\"free_bytes\":"
+             << ",\"pci\":" << quote(d.pci) << ",\"sm\":" << d.sm;
+#ifdef AE_CUDA
+        if (d.sm==75) cout << ",\"turing_tensor_device\":" << (cuda::turing_tensor_device(d.name)?"true":"false");
+#endif
+        cout << ",\"vram_bytes\":" << d.total << ",\"free_bytes\":"
              << (inventory ? "null" : std::to_string(d.free)) << '}';
     }
     cout << "]}";

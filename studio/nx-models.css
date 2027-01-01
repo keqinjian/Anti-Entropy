@@ -1,0 +1,22 @@
+#ml-library { display: grid; gap: 14px; overflow-wrap: anywhere }
+#ml-status { display: inline-flex; gap: 8px; align-items: center; font-weight: 600 }
+.ml-dirs { border: 1px solid var(--line); background: var(--panel2); padding: 12px 14px }
+.ml-dirs summary { cursor: pointer; font-weight: 600 }
+.ml-dirs summary .ic { vertical-align: middle; margin: 0 4px }
+#ml-count { font: 12px var(--f-mono); color: var(--ink2); margin-left: 4px }
+#ml-edit { display: flex; flex-wrap: wrap; gap: 6px; margin: 12px 0 8px }
+#ml-path { flex: 1 1 230px }
+.ml-root, .ml-item { display: grid; gap: 8px; align-items: center; border-top: 1px solid var(--line) }
+.ml-root { grid-template-columns: minmax(0, 1fr) auto auto; padding: 6px 0 }
+#ml-roots:not(:empty), #ml-error:not(:empty) { margin-top: 10px }
+#ml-issue:empty { display: none }
+.ml-item { grid-template-columns: minmax(0, 1fr) auto; padding: 14px 8px 14px 14px; position: relative }
+.ml-item::before { content: ""; position: absolute; left: 0; top: 16px; bottom: 16px; width: 3px; background: var(--warn) }
+.ml-item[data-ready="true"]::before { background: var(--ok) }
+.ml-item:hover { background: var(--hover) }
+.ml-item .small { margin-top: 4px }
+@media (max-width: 560px) {
+    .ml-root { grid-template-columns: auto 1fr; justify-items: start; gap: 4px }
+    .ml-root > div { grid-column: 1 / -1 }
+    #ml-path { flex-basis: 100% }
+}

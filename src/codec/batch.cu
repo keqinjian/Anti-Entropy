@@ -3,6 +3,7 @@
 #include "q5_dot.cuh"
 #include "gated.cuh"
 #include "q6x4.detail.cuh"
+#include "q6_rows.cuh"
 #include "backends/warp.cuh"
 #include <cstdint>
 #include <type_traits>
@@ -10,12 +11,19 @@
 
 namespace ae::cuda {
 
-void volta_q5_qkvz(const void* w, const float* x, float* y, int n, float* scratch, cudaStream_t stream) {
+void cache_q5_dot(const void* w, void* dst, int rows, cudaStream_t s) {
+    using namespace detail::q5_dot;
+    static_assert(sizeof(Panel)==q5_dot_row);
+    prepare<<<rows,dim3(32,8),0,s>>>(static_cast<const detail::Q5*>(w),static_cast<Panel*>(dst));
+}
+
+void volta_q5_qkvz(const void* w, const float* x, float* y, int n, float* scratch, cudaStream_t stream, bool cached) {
     using namespace detail::q5_dot;
     auto* packed = reinterpret_cast<Input*>(scratch);
     encode<<<dim3(8, n), 32, 0, stream>>>(reinterpret_cast<const float4*>(x), packed);
-    auto kernel = n == 2 ? project<2> : n == 3 ? project<3> : project<1>;
-    kernel<<<12288 / 8, dim3(32, 4), 0, stream>>>(static_cast<const detail::Q5*>(w), packed, y);
+    auto kernel = cached ? (n == 2 ? project<2,true> : n == 3 ? project<3,true> : project<1,true>)
+                         : (n == 2 ? project<2,false> : n == 3 ? project<3,false> : project<1,false>);
+    kernel<<<12288 / 8, dim3(32, 4), 0, stream>>>(w, packed, y);
 }
 
 namespace {
@@ -298,6 +306,9 @@ __device__ __forceinline__ void tile(const T* w, const float* x, float* y,
         constexpr int depth = M == 1 ? 16 : 4;
         #pragma unroll depth
         for (int k = 0; k < limit; k += span) step(k);
+    } else if constexpr (std::is_same_v<T,Q6> && M==1) {
+        #pragma unroll 2
+        for (int k = 0; k < limit; k += span) step(k);
     } else {
         for (int k = 0; k < limit; k += span) step(k);
     }
@@ -551,6 +562,47 @@ void multiply(Encoding type, const void* weights, const float* x, float* y,
             launch<1>(w, x, y, cols, rows, n, offsets, order, slots, divisor, stream);
     });
 }
+// A 4096-wide attention row has exactly 16 Q6 blocks. Each lane pair reads
+// one header, separating the even/odd gains used by the two half-warps.
+template<int N>
+__global__ void q6_output(const Q6* __restrict__ w,const float* __restrict__ x,float* y) {
+#if __CUDA_ARCH__ == 700
+    const int row=blockIdx.x*warps+threadIdx.y,lane=threadIdx.x;
+    w+=row*16;
+    const auto& header=w[lane/2];
+    // Native blocks are 210 bytes apart, so only 16-bit loads are aligned.
+    const auto* g=reinterpret_cast<const unsigned short*>(header.scales)+4*(lane&1);
+    const unsigned a=g[0]|unsigned(g[1])<<16,b=g[2]|unsigned(g[3])<<16;
+    const unsigned even=__byte_perm(a,b,0x6420),odd=__byte_perm(a,b,0x7531);
+    const unsigned peer=__shfl_xor_sync(~0u,lane&1 ? even : odd,1);
+    const unsigned low=lane&1 ? peer : even,high=lane&1 ? odd : peer;
+    const float scale=__half2float(header.d);
+    float sums[N==3 ? 4 : N]={};
+    #pragma unroll 2
+    for (int i=0;i<16;++i) {
+        const auto& q=w[i];
+        const int owner=2*i+lane/16;
+        q6_rows::Block8 block;
+        block.d=__shfl_sync(~0u,scale,owner);
+        block.gains[0]=__shfl_sync(~0u,low,owner);
+        block.gains[1]=__shfl_sync(~0u,high,owner);
+        block.lo=q.lo[lane]|q.lo[lane+32]<<8|q.lo[lane+64]<<16|unsigned(q.lo[lane+96])<<24;
+        block.hi=q.hi[lane]|q.hi[lane+32]<<8;
+        #pragma unroll
+        for (int p=0;p<8;++p) {
+            const float v=block.at(p);
+            #pragma unroll
+            for (int t=0;t<N;++t) sums[t]=fmaf(v,x[t*4096+i*256+32*p+lane],sums[t]);
+        }
+    }
+    const float result=transpose_sum(sums,lane);
+    if (lane<N) y[lane*2048+row]=result;
+#else
+    const int row=blockIdx.x*warps+threadIdx.y;
+    tile<1,N>(w+row*16,x,y+row,4096,2048,16,N,nullptr,1);
+#endif
+}
+
 struct alignas(32) Q5Panel {
     unsigned lo[32];
     unsigned char hi[32];
@@ -605,6 +657,11 @@ __global__ void k_verify(const Q5Panel* __restrict__ w,const float* __restrict__
     }
 }
 } // namespace
+
+void verify_q6_output(const void* w,const float* x,float* y,int n,cudaStream_t stream) {
+    auto kernel=n==2 ? q6_output<2> : q6_output<3>;
+    kernel<<<2048/warps,dim3(32,warps),0,stream>>>(static_cast<const Q6*>(w),x,y);
+}
 
 void cache_q5(const void* w,void* dst,int rows,cudaStream_t stream) {
     k_panel<<<rows,dim3(32,8),0,stream>>>(static_cast<const Q5*>(w),static_cast<Q5Panel*>(dst));

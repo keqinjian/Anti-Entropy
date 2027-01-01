@@ -60,7 +60,33 @@ const nxFacts = (() => {
             return {device, label:`GPU ${g.gpu}`, fill:plan ? fmt.pct(stageBytes(plan, g.gpu), lim) : fmt.pct(lim, device?.vram_bytes)};
         });
     };
-    return {liveConfig, livePlan, stageBytes, canStart, modelOf, fan, boards};
+    // Driver inventory is informational. Only CUDA devices are selectable.
+    function visibility(id, s) {
+        const node = $(id), adapters = s.capabilities.adapters || [];
+        const filter = s.diagnostics.find(d => d.code === 'gpu_filter');
+        const visible = new Set(s.devices.map(d => d.pci?.toLowerCase()));
+        const missing = adapters.filter(d => !visible.has(d.pci));
+        node.hidden = !filter && !missing.length;
+        if (node.hidden) return;
+        const local = filter && s.capabilities.desktop, running = !!s.service.config || s.service.status !== 'stopped';
+        const info = local ? running ? '先停止模型服务，再切换显卡范围。' : '本次启动受 CUDA_VISIBLE_DEVICES 限制。'
+            : filter?.message || '驱动与 CUDA 设备列表不同。请核对驱动、引擎支持的架构和设备模式。';
+        write(node, html`<div><b>${adapters.length ? '驱动识别 ' + adapters.length + ' 张 · ' : ''}CUDA 可见 ${s.devices.length} 张</b>
+            <p>${info}</p>
+            ${missing.length ? html`<details><summary>查看其余 ${missing.length} 张显卡</summary>
+                ${missing.map(d => html`<div>${fmt.gpu(d)} <code>PCI ${d.pci}</code></div>`)}
+            </details>` : ''}</div>
+            ${local ? html`<button class="b sm" type="button" data-show-gpus ${attr('disabled',running || nx.busy() || nxLaunch.status.busy)}>显示全部显卡 ${ic('arrow')}</button>` : ''}`);
+    }
+    document.addEventListener('click', event => {
+        if (!event.target.closest('[data-show-gpus]')) return;
+        nx.confirm('本次显示全部显卡？',
+            '工作台将重新探测设备，保留已选显卡并清除旧的执行计划。显卡编号可能变化，启动模型前请重新预览。系统环境变量保持原样。',
+            '重新探测', () => nx.act('refresh', {show_all:true}, task => {
+                if (task.status === 'done') nx.notice(`CUDA 已识别 ${nx.state.devices.length} 张显卡，请确认分配。`, 'ok');
+            }));
+    });
+    return {liveConfig, livePlan, stageBytes, canStart, modelOf, fan, boards, visibility};
 })();
 
 nx.register('overview', (() => {
@@ -69,18 +95,25 @@ nx.register('overview', (() => {
         root = node;
         root.innerHTML = esc(html`<div class="g">
             <section class="p c12 ov-hero" id="ov-hero"></section>
-            <div class="c8"><div class="ph"><span class="pi">02</span><h2>显卡模块</h2><span class="en">DEVICE BAY</span>
-                <div class="tools"><button class="b sm" id="ov-probe">${ic('refresh')} 重新探测</button><a class="b sm" href="#deploy">调整分配 ${ic('arrow')}</a></div></div>
+            <a class="c12" id="ov-optimization" href="#tuning"></a>
+            <div class="c8" id="ov-bay"><div class="ph"><span class="pi">02</span><h2>显卡模块</h2><span class="en">DEVICE BAY</span><span id="ov-count"></span>
+                <div class="tools"><button class="b sm" id="ov-probe">${ic('refresh')} 重新探测</button><button class="b sm" data-ov="budget">调整分配 ${ic('arrow')}</button></div></div>
+                <div id="ov-filter" class="gpu-filter" hidden></div>
                 <div class="gpus" id="ov-gpus"></div></div>
             <section class="p c4" id="ov-host"></section>
             <section class="p c8" id="ov-recent"></section>
             <section class="p c4" id="ov-diag"></section>
         </div>`);
+        const visible = new IntersectionObserver(entries => {
+            for (const entry of entries) entry.target.toggleAttribute('data-offscreen', !entry.isIntersecting);
+        });
+        for (const id of ['ov-hero','ov-bay']) visible.observe($(id));
         root.addEventListener('click', event => {
             const b = event.target.closest('[data-ov]');
-            if (b?.dataset.ov === 'start') nxDeploy.start();
             if (b?.dataset.ov === 'download') nxDownload.open();
             if (b?.dataset.ov === 'api') nxApi.open();
+            if (b?.dataset.ov === 'budget') nxQuick.show('custom');
+            if (b?.dataset.ov === 'switch') nxModels.open();
             if (event.target.closest('#ov-probe')) nx.act('refresh');
             const row = event.target.closest('tr[data-id]');
             if (row) nxXray.detail(nx.state?.recent.find(r => r.id === row.dataset.id));
@@ -121,7 +154,7 @@ nx.register('overview', (() => {
             title = st === 'ok' ? '服务运行中' : '正在排空请求';
             text = html`<span class="model"><b>${svc.model || model}</b> · ${svc.active} 运行 · ${svc.queued} 排队</span>`;
             actions = st === 'draining' ? html`<a class="b pri" href="#runtime">管理接单</a>` :
-                html`<a class="b pri" href="#runtime">${ic('send')} 发送请求</a><a class="b" href="#runtime">管理服务</a>
+                html`<a class="b pri" href="#runtime">${ic('send')} 开始对话</a><button class="b" data-ov="switch">切换模型</button>
                     <button class="b" data-ov="api" aria-haspopup="dialog">API 接入</button>`;
         } else if (st === 'loading' || st === 'unloading') {
             title = st === 'loading' ? '正在装载模型' : '正在释放资源';
@@ -129,28 +162,12 @@ nx.register('overview', (() => {
             actions = html`<a class="b" href="#runtime">查看进度 ${ic('arrow')}</a>`;
         } else if (st === 'unloaded') {
             title = '模型已卸载';
-            text = svc.restart_required ? '部署方案已变化，请停止旧服务后按新方案启动。' : 'API 地址保留，可重新装载原方案。';
+            text = svc.restart_required ? '新部署方案待应用。可在部署页核对并切换。' : 'API 地址保留，可重新装载原方案。';
             actions = html`<a class="b pri" href="#runtime">${svc.restart_required ? '管理服务' : '重新装载原方案'}</a>`;
         } else if (st === 'error' && svc.config) {
             title = '服务异常';
             text = html`<span class="model err">${s.diagnostics.find(d => d.level === 'error')?.message || '请查看诊断。'}</span>`;
             actions = html`<a class="b" href="#runtime">处理服务</a>`;
-        } else if (!nxDeploy.clean(s)) {
-            title = '部署修改待确认';
-            text = '显卡和内存显示草稿限额。请回到部署页预览，或撤销修改。';
-            actions = html`<a class="b pri" href="#deploy">继续配置 ${ic('arrow')}</a>`;
-        } else if (!weights) {
-            title = '选择第一个模型';
-            text = html`<span class="model">选择本机 GGUF 权重和显卡，先预览资源分配，再启动服务。</span>`;
-            actions = html`<a class="b pri" href="#deploy">${ic('folder')} 选择权重</a><a class="b" href="#archive">查看实测档案</a>`;
-        } else if (nxDeploy.launchable(s)) {
-            title = '方案已就绪';
-            text = html`<span class="model"><b>${model || fmt.base(weights)}</b> · 计划显存 ${fmt.gib(plan.vram_bytes)} GiB</span>`;
-            actions = html`<button class="b pri" data-ov="start" ${attr('disabled', nx.busy() || !s.capabilities.server)}>${ic('play')} 启动服务</button><a class="b" href="#deploy">查看方案</a>`;
-        } else {
-            title = '等待核算预算';
-            text = html`<span class="model"><b>${model || fmt.base(weights)}</b> · 确认显卡与上限后预览。</span>`;
-            actions = html`<a class="b pri" href="#deploy">预览预算 ${ic('arrow')}</a>`;
         }
         root.querySelector('#ov-hero').classList.toggle('online', st === 'ok');
         const last = (s.recent || [])[0];
@@ -161,8 +178,9 @@ nx.register('overview', (() => {
         return html`<span class="deco-word" aria-hidden="true">INFERENCE</span>
             <div class="ov-copy">
                 <div class="state-en"><span class="tag ${st === 'ok' ? 'acc' : 'solid'}" data-tone="${L.serviceTone[st]}">${L.serviceEn[st] || st}</span>
-                    <span class="lab">${nxOpt.weightLabel(plan) || 'AE / CORE'} · ${fmt.clock()}</span></div>
-                <h2>${title}</h2>${text}
+                    <span class="lab">${nxOpt.weightLabel(plan) || 'AE / CORE'} · ${nxOpt.mixed(nxFacts.liveConfig(s)) ? 'BOOST' : 'STRICT'}</span></div>
+                <h2>${st === 'ok' ? svc.model || model || title : title}</h2>${st === 'ok' ?
+                    html`<span class="model">服务运行中 · ${svc.active} 个请求 · ${svc.queued} 排队</span>` : text}
                 ${svc.config && (!nxDeploy.clean(s) || svc.restart_required) ? html`<p class="note warn">${st === 'unloaded' ?
                     '下方显示待部署的配置。' : '部署页有新配置，下方仍显示运行中的资源分配。'}</p>` : ''}
                 ${svc.port ? html`<div class="endpoint"><code>http://127.0.0.1:${svc.port}/v1</code>
@@ -175,8 +193,8 @@ nx.register('overview', (() => {
             ${dial(s)}<span class="serial">AE-0.1 · 逆熵 · NX</span>`;
     }
 
-    function host(s) {
-        const h = s.host, cores = h.physical_cores || 0, config = nxFacts.liveConfig(s), budget = config.cores;
+    function host(s, config) {
+        const h = s.host, cores = h.physical_cores || 0, budget = config.cores;
         const d = s.download;
         return html`<div class="ph"><span class="pi">03</span><h2>主机</h2><span class="en">HOST</span></div>
             <div class="host-top"><div class="host-art">${nxHw.chip(cores, budget)}</div>
@@ -195,21 +213,36 @@ nx.register('overview', (() => {
             <p class="note">内存上限 ${fmt.mibGiB(config.ram_mib)} GiB · 分配 ${budget} 个物理核</p>`;
     }
 
-    function gpus(s) {
-        const plan = nxFacts.livePlan(s);
-        if (!s.devices.length) return html`<div class="p empty">${ic('alert')}未发现 CUDA 设备。请核对驱动与 CUDA_VISIBLE_DEVICES 后重新探测。</div>`;
-        return s.devices.map(d => {
-            const grants = nxFacts.liveConfig(s).gpus;
-            const index = grants.findIndex(g => g.gpu === d.gpu), grant = grants[index];
+    let lastDevices = '';
+    function renderDevices(s, config, plan) {
+        nxFacts.visibility('ov-filter', s);
+        const group = $('ov-gpus');
+        const grants = config.gpus;
+        const entries = s.devices.map(d => {
+            const index = grants.findIndex(g => g.gpu === d.gpu);
+            return {d, index, limit:(grants[index]?.vram_mib || 0) * 2**20,
+                planned:nxFacts.stageBytes(plan, d.gpu), fan:index < 0 ? '' : nxFacts.fan(s, d.gpu)};
+        });
+        const signature = JSON.stringify(entries);
+        if (lastDevices === signature) return;
+        lastDevices = signature;
+        const count = entries.length, selected = entries.filter(e => e.index >= 0).length;
+        group.dataset.count = count;
+        group.classList.toggle('dense', count >= 5);
+        write('ov-count', `${selected} / ${count} 已选`);
+        write(group, gpus(entries));
+    }
+    function gpus(entries) {
+        if (!entries.length) return html`<div class="p empty">${ic('alert')}未发现 CUDA 设备。请核对驱动与 CUDA_VISIBLE_DEVICES 后重新探测。</div>`;
+        return entries.map(({d, index, limit, planned, fan}) => {
             const used = fmt.finite(d.free_bytes) ? d.vram_bytes - d.free_bytes : 0;
-            const limit = grant ? grant.vram_mib * 2**20 : 0, planned = nxFacts.stageBytes(plan, d.gpu);
             const role = index === 0 ? 'primary' : index > 0 ? 'helper' : 'off';
             const art = nxHw.face(d, {fill:planned ? fmt.pct(planned, d.vram_bytes) : fmt.pct(limit, d.vram_bytes),
-                state:index >= 0 ? nxFacts.fan(s, d.gpu) : '', color:index >= 0 ? nxHw.COLORS[index % 4] : 'var(--ink3)'});
+                state:fan, color:index >= 0 ? nxHw.COLORS[index % 4] : 'var(--ink3)'});
             return html`<article class="gpu" data-role="${role}">
                 <div class="gpu-art">${art}</div><div class="gpu-info">
                 <div class="head"><span class="ord">GPU ${String(d.gpu).padStart(2,'0')}</span>
-                    <span class="role ${role === 'primary' ? 'primary' : ''}">${role === 'primary' ? '主卡' : role === 'helper' ? `辅卡 ${index + 1}` : '未选'}</span>
+                    <span class="role ${role === 'primary' ? 'primary' : ''}">${role === 'primary' ? '主卡' : role === 'helper' ? `辅卡 ${index}` : '未选'}</span>
                     <span class="spacer"></span><span class="barcode" style="width:46px;height:12px"></span></div>
                 <div class="name">${fmt.gpu(d)}</div>
                 <div class="spec" title="PCI ${d.pci || '—'}">${fmt.gib(d.vram_bytes)} GiB · SM ${d.sm ? (d.sm / 10).toFixed(1) : '—'}
@@ -248,9 +281,15 @@ nx.register('overview', (() => {
     }
 
     function render(s) {
-        write(root.querySelector('#ov-hero'), hero(s));
-        write(root.querySelector('#ov-host'), host(s));
-        write(root.querySelector('#ov-gpus'), gpus(s));
+        const auto = nxFacts.canStart(s) && nxQuick.target(s);
+        const config = auto ? auto.display : nxFacts.liveConfig(s);
+        const plan = auto && !auto.checked ? null : nxFacts.livePlan(s);
+        write('ov-hero', auto ? '' : hero(s));
+        const tuning = nxTuning.summary(s);
+        write('ov-optimization', html`<span class="tag" data-tone="${tuning.tone}">自动调优</span>
+            <b>${tuning.title}</b><small>${tuning.detail}</small>${ic('arrow')}`);
+        write('ov-host', host(s, config));
+        renderDevices(s, config, plan);
         write(root.querySelector('#ov-recent'), recent(s));
         write(root.querySelector('#ov-diag'), diag(s));
         root.querySelector('#ov-probe').disabled = nx.busy();

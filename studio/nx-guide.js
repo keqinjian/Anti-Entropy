@@ -6,8 +6,13 @@ const nxGuide = (() => {
     const steps = ['模型文件','选择显卡','配置预算','确认启动','首次对话'];
     const samples = ['用一句话介绍你自己。', '用一个生活中的例子解释什么是熵。', '写一个 Python 函数，合并两个有序列表。'];
     const cookie = 'ae_nx_guide_v1';
-    let hidden = false, page = 0, report, selected, receipt, preferBoost = true;
+    const practice = !!nxDemo.lesson;
+    let hidden = false, page = practice ? 1 : 0, report, selected, receipt, preferBoost = true;
     try { hidden = document.cookie.split('; ').includes(cookie + '=off'); } catch { /* local preview */ }
+    if (practice) hidden = false;
+    const lesson = nxLesson(practice, move);
+    const rehearse = html`<a class="b pri" href="?demo&amp;lesson#deploy" target="_blank" rel="noopener">
+        ${ic('arrow')} 免下载演练</a>`;
 
     function remember(off) {
         hidden = off;
@@ -18,29 +23,42 @@ const nxGuide = (() => {
         page = n;
         const view = n === 5 ? 'runtime' : n ? 'deploy' : 'overview';
         if (view !== nx.view) location.hash = view;
-        else render(nx.state);
+        else nx.paint();
         requestAnimationFrame(() => {
+            if (!$('nx-lesson').hidden) return;
             $('ng-title')?.focus({preventScroll:true});
             window.scrollTo(0, 0);
         });
     }
     function close() {
+        if (practice) return nxDemo.leave();
+        lesson.stop();
         remember(true);
         page = 0;
-        render(nx.state);
+        if (main.dataset.setup) nxQuick.show('pro');
+        else nx.paint();
         help.focus({preventScroll:true});
     }
-    function begin() {
+    function startGuide() {
         const s = nx.state;
         if (!s) return;
         remember(false);
+        lesson.start();
         if (!nxFacts.canStart(s)) return move(5);
+        nxQuick.useChoice();
         move(page && page < 5 ? page : nxDeploy.current(s) ? 4 : 1);
     }
+    function begin() {
+        if (!nx.state) return;
+        if (practice) return startGuide();
+        nx.modal({title:'跟着做一次', sec:'新手引导 / FIRST RUN',
+            body:html`<p>用示例模型和模拟显卡练习选卡、预览预算和对话。完成或退出演练后，工作台会重新读取本机设备。</p>
+                ${rehearse}`,
+            actions:[{label:'取消'}, {label:nxFacts.canStart(nx.state) ? '继续部署' : '引导我发消息', run:startGuide}]});
+    }
     help.onclick = () => {
-        if (root.hidden || (nx.view === 'overview' && ready(nx.state))) return begin();
-        if (root.getBoundingClientRect().bottom < help.getBoundingClientRect().bottom) return root.scrollIntoView();
-        close();
+        if (root.hidden || nx.view === 'overview') return begin();
+        startGuide();
     };
 
     const button = (id, text, primary = false, disabled = false) => html`<button type="button" class="b ${primary ? 'pri' : ''}"
@@ -53,27 +71,11 @@ const nxGuide = (() => {
 
     function welcome(s,c) {
         const resume = page && page < 5;
-        const cards = s.devices.map(d => {
-            const grant = c.gpus.find(g => g.gpu === d.gpu);
-            return {device:d, label:'GPU ' + d.gpu, fill:fmt.pct((grant?.vram_mib || 0) * 2**20, d.vram_bytes)};
-        });
-        const action = resume ? '继续 · ' + steps[page-1] : nxDeploy.current(s) ? '核对启动方案' :
-            c.weights ? '检查已有配置' : '使用本地权重';
-        return html`<div class="ng-intro">
-            <div class="ng-copy">
-                <div class="ng-mark"><i class="tape"></i>新手引导 <span> / FIRST RUN</span></div>
-                <h2 id="ng-title" tabindex="-1">${ready(s) ? '让模型在这台电脑上运行' : '先检查运行环境'}</h2>
-                <p>${ready(s) ?
-                    '选择模型和显卡，按本机资源比较方案。最后一步由你确认装载。' : '请在本机诊断中检查 CUDA 设备和引擎的 HTTP 服务支持。'}</p>
-                <div class="row">${ready(s) ? button('weights', action, true) : button('diagnostics','本机诊断',true)}
-                    ${ready(s) && s.download ? button('download',nxDownload.label(s.download),false,nx.busy()) : ''}
-                </div>
-                <div class="ng-spec">${metric('可见显卡',s.devices.length+' 张')}${metric('物理核心',s.host.physical_cores ?? '—')}
-                    ${metric('可用内存',fmt.mem(s.host.available_bytes))}</div>
-            </div>
-            <div class="ng-art">${cards.length ? nxHw.stack(cards) : ''}
-                <small>${cards.length ? '各卡显存限额 / 总容量' : '等待设备'}</small></div>
-            ${skip('跳过引导')}
+        return html`<div class="ng-invite">
+            <div class="ng-mark"><i class="tape"></i>新手引导 <span> / FIRST RUN</span></div>
+            ${rehearse}
+            ${ready(s) ? button('weights', resume ? '继续 · ' + steps[page-1] : '引导我部署本机权重') : button('diagnostics','本机诊断')}
+            ${skip('收起')}
         </div>`;
     }
     // Only a new, checked weight gets the first-run preference. A saved deployment,
@@ -102,7 +104,8 @@ const nxGuide = (() => {
         const switchTier = readyPlan && s.plan.model_id === nxOpt.QWEN &&
             (nxOpt.mixed(c) || !nxOpt.performanceIssue(c, s, nxOpt.QWEN));
         const titles = ['从哪里加载模型？','让哪些显卡参与？','为你的任务分配资源','最后核对一次'];
-        const hints = ['已有 GGUF 就选文件或整个分片目录。也可以直接下载 Qwen4 的两片权重。',
+        const hints = [practice ? '使用示例文件完成演练。所有设备、速度和回复均为模拟数据。' :
+            '已有 GGUF 就选文件或整个分片目录。也可以直接下载 Qwen4 的两片权重。',
             iq3 ? 'IQ3 实验档使用单卡。选一张空闲显存充足的卡，给桌面和其他程序留些余量。' :
                 '先选空闲显存充足的卡。多卡时可调整顺序，第一张为主卡。拖动滑块给桌面和其他程序留些余量。',
             iq3 ? 'IQ3 先用「日常 8K」单路。比较推荐方案时，留意主存权重、锁页上限和 MTP。' : recommended ? budgetHint :
@@ -128,7 +131,7 @@ const nxGuide = (() => {
         write('ng-actions',html`<div role="status" class="${problem ? 'warn' : 'muted'}">${problem || summary}</div>
             <div class="row">${previous}${actions[page-1]}</div>`);
         return html`<div class="ng-side">
-            <div class="ng-mark">新手引导 <span> / 0${page} OF 05</span></div>
+            <div class="ng-mark">${practice ? '模拟演练' : '新手引导'} <span> / 0${page} OF 05</span></div>
             <h2 id="ng-title" tabindex="-1">${titles[page-1]}</h2>
             <p>${hints[page-1]}</p>
             ${first ? html`<div class="ng-tier">
@@ -148,7 +151,7 @@ const nxGuide = (() => {
                 ${i+1 < page ? ic('arrow') : ''}</button></li>`)}</ol>
             ${valid && !report.demo && page > 1 ? html`<div class="ng-proof">${ic('check')}${report.tensors ? report.quantization + ' · ' + report.tensors + ' 个张量' : 'GGUF 文件头通过检查'}
                 <small>${report.shards} 个文件 · ${fmt.mibGiB(report.total_mib)} GiB</small></div>` : ''}
-            ${skip('切换到完整部署')}
+            <div class="row ng-tools">${button('spot','逐步提示')}${skip('切换到完整部署')}</div>
         </div>`;
     }
     function chat(s) {
@@ -157,8 +160,8 @@ const nxGuide = (() => {
         if (receipt && !receipt.row) receipt.row = s.recent.find(r => r.id === receipt.request_id);
         const row = receipt?.row;
         return html`<div class="ng-chat"><div class="ng-mark">${row ? '引导完成' : '新手引导'} <span> / 05 OF 05</span></div>
-            ${skip(row ? '完成引导' : '退出引导')}
-            <h2 id="ng-title" tabindex="-1">${row ? '你的模型已答复' : online ? '发送第一条消息' : L.service[s.service.status]}</h2>
+            ${skip(practice ? '返回本机' : row ? '完成引导' : '退出引导')}
+            <h2 id="ng-title" tabindex="-1">${row ? practice ? '模拟对话已完成' : '你的模型已答复' : online ? '发送第一条消息' : L.service[s.service.status]}</h2>
             ${row ? html`<div class="ng-spec">${metric('首字时间',fmt.num(receipt.first_answer_ms) + ' ms')}
                     ${metric('输出',fmt.num(row.output_tokens) + ' token')}${metric('生成速度',fmt.dec(row.decode_tps,1) + ' tok/s')}
                     ${button('recent','查看请求剖面')}${button('api','接入 DSH')}</div>` :
@@ -181,10 +184,16 @@ const nxGuide = (() => {
         if ($('ng-actions')) $('ng-actions').hidden = !focus;
         root.hidden = !s || hidden || !(focus || (nx.view === 'overview' && nxFacts.canStart(s)) || (runtime && page && !nxFacts.canStart(s)));
         help.setAttribute('aria-expanded', String(!root.hidden));
-        if (root.hidden) return;
+        if (root.hidden) {
+            // During startup the service can be ready one frame before the runtime view mounts.
+            const starting = deploy && page === 4 && s?.task?.action === 'start';
+            if (!starting && (s || !practice)) lesson.stop();
+            return;
+        }
         const c = nxDeploy.base(s);
         if (runtime) page = 5;
         write(root, focus ? wizard(s,c) : runtime ? chat(s) : welcome(s,c));
+        lesson.sync(focus || runtime ? page : 0, c, receipt?.row);
     }
 
     function check() {
@@ -224,7 +233,7 @@ const nxGuide = (() => {
         if (!action) return;
         if (action === 'close') return close();
         if (action === 'diagnostics') return $('nx-link').click();
-        if (action === 'weights') return begin();
+        if (action === 'weights' || action === 'spot') return startGuide();
         if (action === 'download') { move(1); return nxDownload.open(); }
         if (action === 'back') return move(page-1);
         if (Number(action)) return move(Number(action));

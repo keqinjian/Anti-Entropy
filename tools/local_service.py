@@ -57,7 +57,7 @@ def check_benchmark_host():
 def benchmark_environment(env=None):
     """Keep a private benchmark independent of accounts set up for a public API."""
     child = dict(os.environ if env is None else env)
-    for key in ('AE_API_KEY', 'AE_CLIENT_KEYS', 'AE_CONTROL_KEY',
+    for key in ('AE_API_KEY', 'AE_CLIENT_KEYS', 'AE_CONTROL_KEY', 'AE_BUNNY_DEMAND',
                 'AE_TURING_MMA', 'AE_TURING_Q5_DP4A', 'AE_QWEN_PROMPT_WINDOW', 'AE_TEST_EXPECT_TURING'):
         child.pop(key, None)
     return child

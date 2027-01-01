@@ -10,7 +10,7 @@ struct PullMap {
     struct Entry { int slot, last; float frequency, priority; };
     struct Counters {
         uint64_t loads, misses, layers, swaps, host_gates, late_gates, gate_batches, down_hits;
-        uint64_t packed_bytes;
+        uint64_t packed_bytes, packed_reuse;
     };
 
     static constexpr int routes=8, max_rows=3;

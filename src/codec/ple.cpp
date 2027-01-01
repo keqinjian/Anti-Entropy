@@ -1,4 +1,8 @@
 #include "codec/ple.hpp"
+#if defined(_M_X64) || defined(__SSSE3__)
+#include "backends/cpu_features.hpp"
+#include <tmmintrin.h>
+#endif
 #include "codec/sparse_views.hpp"
 #include "core/workers.hpp"
 #include "flash/grids.hpp"
@@ -27,6 +31,27 @@ void pack_row(const std::byte* src,size_t stride,Packed& dst) {
         std::memcpy(dst.data(),src,sizeof(Packed));
         return;
     }
+#if defined(_M_X64) || defined(__SSSE3__)
+    // A complete IQ4_NL lookup table fits in a single shuffle register.
+    static const bool simd=cpu::supports_avx2();
+    if (simd) {
+        static constexpr auto table=[] {
+            std::array<int8_t,16> codes{};
+            for (int i=0;i<16;++i) codes[i]=int8_t(flash::grid::iq4[i]);
+            return codes;
+        }();
+        const auto lut=std::bit_cast<__m128i>(table);
+        const auto mask=_mm_set1_epi8(15);
+        for (int b=0;b<4;++b) {
+            auto* out=dst.data()+34*b;
+            std::memcpy(out,src+18*b,2);
+            const auto pair=_mm_loadu_si128(reinterpret_cast<const __m128i*>(src+18*b+2));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out+2),_mm_shuffle_epi8(lut,_mm_and_si128(pair,mask)));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(out+18),_mm_shuffle_epi8(lut,_mm_and_si128(_mm_srli_epi16(pair,4),mask)));
+        }
+        return;
+    }
+#endif
     for (int b=0;b<4;++b) {
         const auto* block=reinterpret_cast<const unsigned char*>(src)+18*b;
         auto* out=dst.data()+34*b;

@@ -107,7 +107,10 @@ __global__ void lookup(PullMap map,int capacity,int base,int per_layer,const int
             exchanges(*map.state,map.shadow,tags+map.state->down_slots,base,8*rows):0;
         c.swaps+=swaps;
         c.loads+=loads-swaps;
-        if constexpr (!gates) c.packed_bytes+=uint64_t(loads-swaps)*payload;
+        if constexpr (!gates) {
+            c.packed_bytes+=uint64_t(loads-swaps)*payload;
+            c.packed_reuse+=uint64_t(swaps)*payload;
+        }
         if constexpr (gates) {
             c.loads+=__popc(map.state->gate_mask);
             if (map.state->down_slots) c.down_hits+=index_down(map,base,tags);
@@ -146,7 +149,6 @@ __device__ uint4* down_address(const PullBank& bank,int slot) {
     return static_cast<uint4*>(bank.work)+(3*bank.work_slots+slot)*(bank.span/sizeof(uint4));
 }
 
-// PCIe reads are contiguous and stay in the source encoding. Repeated
 // Each DMA-sized read is also the layout conversion. Keep the source in
 // the native codec with no page padding or secondary copies in locked RAM.
 __global__ void gather_packed(PullMap map,int base,PullBank bank) {
@@ -156,7 +158,21 @@ __global__ void gather_packed(PullMap map,int base,PullBank bank) {
     const int width=bank.packed[p]/sizeof(uint4);
     const auto* src=static_cast<const uint4*>(p==0?bank.gate:p==1?bank.up:bank.down)+size_t(id)*width;
     auto* dst=static_cast<uint4*>(bank.memory)+(size_t(p)*bank.capacity+slot)*(bank.span/sizeof(uint4));
-    for (int i=threadIdx.x+blockIdx.x*blockDim.x;i<width;i+=blockDim.x*gridDim.x) dst[i]=src[i];
+    const int first=threadIdx.x+blockIdx.x*blockDim.x, step=blockDim.x*gridDim.x;
+    if (!map.state->limit) {
+        for (int i=first;i<width;i+=step) dst[i]=src[i];
+        return;
+    }
+    // The displaced layer can be wider than the incoming projection.
+    // Preserve its full device stride, but never read host-side padding.
+    const int x=map.state->exchange[blockIdx.y];
+    auto* spare=loan_address(bank,x,p);
+    if (x>=0) src=spare;
+    for (int i=first;i<int(bank.span/sizeof(uint4));i+=step) {
+        const auto prior=dst[i];
+        if (i<width) dst[i]=src[i];
+        spare[i]=prior;
+    }
 }
 
 // IDs across speculative rows require one fill before any row can read.

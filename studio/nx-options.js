@@ -17,7 +17,7 @@ const nxOpt = (() => {
     function weightVariant(s,c) {
         if (!c.weights) return;
         return (c.weights === s.config.weights && (s.plan?.variant || s.capabilities.variant)) ||
-            nxGuide.checkedVariant(c) || s.download?.variants?.find(v => v.status === 'ready' && v.folder === c.weights)?.variant;
+            nxGuide.checkedVariant(c) || nxModels.lookup(s,c.weights)?.variant || s.download?.variants?.find(v => v.status === 'ready' && v.folder === c.weights)?.variant;
     }
     const isIQ3XXS = (s, c = s.config) => weightVariant(s,c) === 'iq3_xxs';
     const rtLimit = s => s.capabilities.flash_rt_context_max || 16384;

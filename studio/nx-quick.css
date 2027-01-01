@@ -1,0 +1,54 @@
+/* Deployment surfaces use the same editable controls and budget limits. */
+#nx-quick { margin-bottom:var(--gap) }
+#nx-guide .ng-invite { padding:12px 18px; display:flex; flex-wrap:wrap; align-items:center; gap:12px }
+.ng-invite .ng-mark { margin-right:auto }
+.ng-invite #ng-skip { position:static }
+.ng-invite .b { min-height:34px }
+.nq-bar { margin:0 0 var(--gap) }
+.nq-bar .seg { max-width:100% }
+.nq-draft { color:var(--warn); font-size:13px; margin-bottom:8px }
+.nq-picker b { overflow-wrap:anywhere }
+.nq-hero.p { display:grid; grid-template-columns:minmax(0,1.4fr) minmax(270px,1fr); padding:0; position:relative;
+    background:linear-gradient(105deg,var(--panel) 46%, color-mix(in srgb,var(--accent) 8%,var(--panel))) }
+.nq-body { min-width:0; padding:clamp(20px,2.2vw,38px) }
+.nq-kicker { display:flex; align-items:center; gap:10px; font:700 12px var(--f-mono); color:var(--hi); letter-spacing:.12em }
+.nq-kicker .tape { width:34px; height:10px }
+.nq-body h2 { font:800 clamp(24px,2.5vw,44px)/1.18 var(--f-disp); letter-spacing:-.025em; margin:18px 0 7px;
+    overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
+.nq-description { font-size:14px; color:var(--ink2); line-height:1.6; overflow-wrap:anywhere }
+.nq-body .nq-files { margin-top:16px }
+.nq-metrics { display:flex; flex-wrap:wrap; gap:16px 32px; margin:24px 0 18px; font-size:12px; color:var(--ink3) }
+.nq-metrics b { display:block; margin-top:4px; color:var(--ink); font:600 14px var(--f-mono) }
+.nq-graphic { min-width:0; display:grid; align-content:center; padding:20px; gap:12px; position:relative;
+    background-image:linear-gradient(90deg,var(--line) 1px,transparent 1px),linear-gradient(var(--line) 1px,transparent 1px);
+    background-size:36px 36px; background-position:center }
+.nq-graphic > span { color:var(--ink2); text-align:center; font:12px var(--f-mono) }
+.nq-graphic > svg { max-height:255px }
+.nq-status { margin-top:8px; overflow-wrap:anywhere; font-size:13px }
+#ov-optimization { display:flex; align-items:center; gap:14px; padding:14px 18px; color:var(--ink);
+    border:1px solid var(--line); background:var(--panel); text-decoration:none; flex-wrap:wrap; font-size:14px }
+#ov-optimization:hover { border-color:var(--accent) }
+#ov-optimization small { flex:1; color:var(--ink2); font-size:13px }
+#ov-optimization .ic { margin-left:auto; color:var(--hi) }
+main[data-quick=auto] #ov-hero, main[data-quick=auto] #dp-form,
+main[data-quick=custom] :is(#dp-model,#dp-opts-panel,#dp-form>.sticky,#dp-hardware),
+main:not([data-quick=custom]) #nq-dock { display:none }
+main[data-quick=custom] #dp-form { display:block }
+main[data-quick=custom] #dp-form>.stack { grid-template-columns:repeat(2,minmax(0,1fr)); align-items:start }
+#nq-dock { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; padding:14px 18px; gap:10px;
+    position:sticky; bottom:10px; z-index:4; margin-top:var(--gap); border:1px solid var(--line2); background:var(--panel);
+    box-shadow:0 8px 18px #0002 }
+@media(max-width:1100px) {
+    main[data-quick=custom] #dp-form>.stack { grid-template-columns:minmax(0,1fr) }
+}
+@media(max-width:800px) {
+    .nq-hero.p { grid-template-columns:100% }
+    .nq-graphic, .nq-bar > span { display:none }
+    .nq-metrics { gap:12px 18px }
+    .ng-invite .ng-mark, #ov-optimization small { flex-basis:100% }
+    #nx-guide .ng-invite { gap:8px; padding:12px }
+    .ng-invite .b { font-size:12px; padding:6px 8px }
+    .nq-bar .seg button { padding:8px; font-size:13px }
+    #nq-dock { bottom:4px; padding:10px }
+    #nq-dock .b { padding-inline:10px }
+}

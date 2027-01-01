@@ -229,6 +229,19 @@ def _fast(base, sm, host, sample, plan):
             "由引擎按各卡显存分配专家、预填窗口和草稿。", None)
 
 
+def after_unload(devices, plan):
+    """Estimate a replacement's budget without changing the live inventory."""
+    released = {}
+    parts = list(plan.get("stages", ()))
+    if helper := plan.get("prefill_helper"):
+        parts.extend([helper, *helper.get("following", ())])
+    for part in parts:
+        gpu = part["gpu"]
+        released[gpu] = released.get(gpu, 0) + part.get("bytes", 0)
+    return [dict(d, free_bytes=min(d["vram_bytes"], d["free_bytes"] + released[d["gpu"]]))
+            if d.get("free_bytes") is not None and d["gpu"] in released else d for d in devices]
+
+
 def recommend(host, devices, config, *, calibration=None, baseline=None, variant="q6_k_xl"):
     """Use only selected devices and authorized limits. No probing or model I/O."""
     variant = (baseline or {}).get("variant", variant)

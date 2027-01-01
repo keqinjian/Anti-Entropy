@@ -18,6 +18,7 @@ param(
     [ValidateRange(1, 256)] [int] $Jobs = 8,
     [string] $Architectures = 'native',
     [switch] $DownloadDeps,
+    [switch] $BuildDesktop,
     [switch] $CheckHeaders,
     [switch] $BuildOnly,
     [string] $Exe,
@@ -265,9 +266,16 @@ try {
             "-DCMAKE_CUDA_COMPILER:FILEPATH=$nvcc", "-DCMAKE_CUDA_ARCHITECTURES=$Architectures"
             "-DAE_DEPS:PATH=$Deps", '-UAE_HTTP_INCLUDE', '-UAE_JSON_INCLUDE'
         )
+        $targets = @('ae', 'ae_calibrate', 'ae_opbench')
+        if ($BuildDesktop) {
+            $config += '-DAE_DESKTOP=ON'
+            if ($env:AE_WEBVIEW2_SDK) { $config += "-DAE_WEBVIEW2_SDK:PATH=$env:AE_WEBVIEW2_SDK" }
+            elseif (-not $DownloadDeps) { throw '离线构建桌面版请先设置 AE_WEBVIEW2_SDK 指向已解压的 WebView2 SDK。' }
+            $targets += 'ae_desktop'
+        } else { $config += '-DAE_DESKTOP=OFF' }
         & cmake.exe @config
         if ($LASTEXITCODE) { throw "CMake 配置失败。请检查上方日志，必要时用 -BuildDir 指定全新目录。$BuildDir" }
-        & cmake.exe --build $BuildDir --parallel $Jobs --target ae ae_calibrate ae_opbench
+        & cmake.exe --build $BuildDir --parallel $Jobs --target @targets
         if ($LASTEXITCODE) { throw '构建失败。请检查上方编译错误，内存不足时可降低 -Jobs。' }
         $Exe = Join-Path $BuildDir 'ae.exe'
         $buildLock.Dispose()

@@ -364,22 +364,29 @@ using Panel = Tile<8>;
 
 // Read each vocabulary row once for all positions in a verification window.
 // Preserve the native plane order, FP32 accumulators and warp reduction.
-template<int M, int N>
+template<int M, int N, bool vectorized = false>
 __device__ __forceinline__ float dot(const Panel* w, int row, const float* x, int lane, int n) {
+    constexpr int active = vectorized && N == 4 ? 3 : N;
     float sum[M * N]{};
     #pragma unroll 1
     for (int b = 0; b < 8; ++b) {
+        Block8 blocks[M];
+        if constexpr (vectorized) {
+            #pragma unroll
+            for (int m = 0; m < M; ++m)
+                blocks[m].load(w[row / 8], row % 8 + m, b, lane);
+        }
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int k = 256 * b + 32 * j + lane;
-            float input[N];
+            float input[active];
             #pragma unroll
-            for (int t = 0; t < N; ++t) input[t] = x[(N >= 4 && t >= n ? 0 : t) * 2048 + k];
+            for (int t = 0; t < active; ++t) input[t] = x[(!vectorized && N >= 4 && t >= n ? 0 : t) * 2048 + k];
             #pragma unroll
             for (int m = 0; m < M; ++m) {
-                const float v = weight(w, row + m, b, j, lane);
+                const float v = vectorized ? blocks[m].at(j) : weight(w, row + m, b, j, lane);
                 #pragma unroll
-                for (int t = 0; t < N; ++t) sum[m * N + t] = fmaf(v, input[t], sum[m * N + t]);
+                for (int t = 0; t < active; ++t) sum[m * N + t] = fmaf(v, input[t], sum[m * N + t]);
             }
         }
     }
@@ -393,12 +400,12 @@ struct Guided {
     }
 };
 
-template<int N, int M>
+template<int N, int M, bool vectorized = false>
 __global__ void score(const Panel* w, const float* __restrict__ x, float* __restrict__ logits, int rows, int n) {
     // Wider windows share each input read among four vocabulary rows.
     const int row = (blockIdx.x * warps + threadIdx.y) * M, lane = threadIdx.x;
     const int first = blockIdx.y * N, t = lane % N;
-    const float v = dot<M, N>(w, row, x + 2048 * first, lane, n - first);
+    const float v = dot<M, N, vectorized>(w, row, x + 2048 * first, lane, n - first);
     if (lane < M * N && first + t < n)
         logits[(first + t) * rows + row + lane / N] = v;
 }
@@ -409,6 +416,11 @@ void pack(void* w, int rows, cudaStream_t s) {
 }
 
 void project(const void* w, const float* x, float* logits, int rows, int n, cudaStream_t s) {
+    if (n == 2 || n == 3) {
+        auto kernel = n == 2 ? score<2, 2, true> : score<4, 2, true>;
+        kernel<<<rows / (warps * 2), dim3(32, warps), 0, s>>>(static_cast<const Panel*>(w), x, logits, rows, n);
+        return;
+    }
     auto launch = [&](auto window) {
         constexpr int N = decltype(window)::value, M = N <= 2 ? 2 : 4;
         const dim3 grid(rows / (warps * M), (n + N - 1) / N);

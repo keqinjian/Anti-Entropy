@@ -62,6 +62,8 @@ def operators(receipt):
     shapes = defaultdict(lambda: defaultdict(dict))
     for row in receipt["runs"][0]["records"]:
         op, i = row["op"], row["candidate"]
+        if op not in observation.OP_REFERENCE:
+            continue  # Share only operator contracts supported by Observatory.
         if op == "q8" and (i == 0 or row["n"] < 1024):
             continue  # FP32 controls and small Q8 rows use a different contract.
         shape = (op, row["m"], row["n"], row["k"], row["retained"], row["graph"], row["scratch"])

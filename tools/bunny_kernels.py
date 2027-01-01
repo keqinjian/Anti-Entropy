@@ -149,6 +149,8 @@ def _sweep(engine, weights, out, options, budget, env, *, artifact=None, trial=N
         if options.matmul == "boost":
             device = info["runs"][0]["device"].splitlines()
             info["mode"] = next((s.split("=", 1)[1] for s in device if s.startswith("bunny_boost=")), "boost")
+        info["skip_q8"] = next((s.split("=", 1)[1] for s in info["runs"][0]["device"].splitlines()
+                                if s.startswith("bunny_skip_q8=")), None)
         if artifact:
             if (identity != artifact["artifacts"]["ae"]["sha256"]
                     or info["binary_sha256"] != artifact["artifacts"]["ae_opbench"]["sha256"]
@@ -164,14 +166,14 @@ def _sweep(engine, weights, out, options, budget, env, *, artifact=None, trial=N
         # Interrupted measurements leave the last usable selection intact.
         table.replace(out / (info["table_sha256"] + ".ops"))
         pending.replace(receipt)
-    choices = [c for c in info["choices"] if c["path"] != c["static_path"]]
+    choices = [c for c in info["choices"] if bench_ops.applies(c)]
     selected = verified_table(engine, receipt)
     if choices and not selected:
         raise ValueError("引擎或算子表已变化，请重新标定。")
     return dict(status="ready" if selected else "unchanged", engine=str(engine), receipt=str(receipt),
                 table=selected, overrides=len(choices), choices=choices, sm=sm,
-                verify_panel=info["verify_panel"], measured=sorted({c["op"]
-                                                                    for c in info["choices"]}))
+                verify_panel=info["verify_panel"], skip_q8=info["skip_q8"],
+                measured=sorted({c["op"] for c in info["runs"][0]["records"]}))
 
 
 def _sample_trial(weights, options):
@@ -222,11 +224,81 @@ def _specialize(engine, weights, out, options, budget, env, build, sm, trial):
     return result
 
 
+def _turing(engine, weights, out, options, budget, env):
+    """CLI-only whole-model trial. Never publish an approximate path as a bitwise .ops override."""
+    if options.matmul != "boost" or not options.vram_mib or not options.ram_mib:
+        raise ValueError("图灵实测需要 Boost、显存和 RAM 预算。")
+    local_service.check_benchmark_host()
+    host = budget.execute([engine, "devices"], env=env, check=True, capture_output=True)
+    card = next((d for d in json.loads(host.stdout)["devices"] if d["gpu"] == options.gpu), {})
+    if card.get("sm") != 75 or "turing_tensor_device" not in card:
+        raise ValueError("当前设备或程序不支持 SM75 实验标定。")
+    inputs = Path(__file__).resolve().parents[1] / "docs" / "benchmark-inputs"
+    command = [engine, "run", weights, "--gpu", str(options.gpu), "--cores", str(options.cores),
+               "--vram-mib", str(options.vram_mib), "--ram-mib", str(options.ram_mib), "--pinned-mib", "128",
+               "--context", "2048", "--window", "512", "--ple-source", "file", "--matmul", "boost",
+               "--mtp", "0", "--lookup", "0", "--effort", "off", "--temperature", "0", "--seed", "42",
+               "--trace-output", "--max-tokens", "128"]
+    mma, dp = "AE_TURING_MMA", "AE_TURING_Q5_DP4A"
+    runs = []
+
+    def measure(rows, flags):
+        budget.check("turing")
+        tokens = (inputs / f"turing-prompt-{rows}.txt").read_text(encoding="ascii").strip()
+        trial = budget.execute([*command, "--tokens", tokens], env={**env, **flags}, capture_output=True)
+        if trial.returncode:
+            raise RuntimeError(trial.stderr.decode(errors="replace")[-400:])
+        log = {}
+        for line in trial.stderr.splitlines():
+            if line.startswith(b"{"):
+                log.update(json.loads(line))
+        if log.get("variant") != "iq3_xxs" or log["prompt_tokens"] != rows or log["prefill_window"] != 512:
+            raise ValueError("图灵实测需要 Qwen4 IQ3 和固定 512 行窗口。")
+        expert = log["prefill_expert_rows"]
+        digits = expert["i8x2"] + expert["i8x3"]
+        ids = log["output_ids"]
+        if len(ids) != 128 or not log["decode_tps"]:
+            raise ValueError("图灵对照需要完整生成 128 个词元。")
+        # Compare inference alone. Assembly, model loading and disk cache warming are excluded.
+        run = dict(input_tokens=rows, flags=flags, mma_rows=digits, prefill_tps=log["prefill_tps"],
+                   decode_tps=log["decode_tps"], total_ms=log["ttft_ms"] + (len(ids)-1)*1000 / log["decode_tps"])
+        runs.append(run)
+        return run, ids, (log["resident_expert_layers"], log["expert_cache_slots"], log["projection_cache_bytes"])
+
+    def wins(trial, base):
+        row, ids, layout = trial
+        row["matched"] = ids == base[1] and layout == base[2]
+        return (row["matched"] and bool(row["mma_rows"]) == (mma in row["flags"])
+                and row["total_ms"] < .97 * base[0]["total_ms"])
+
+    base = measure(512, {})
+    best = base
+    candidates = [{dp: "1"}]
+    if card["turing_tensor_device"]:
+        candidates.extend([{mma: "1"}, {mma: "1", dp: "1"}])
+    for flags in candidates:
+        trial = measure(512, flags)
+        if wins(trial, base) and trial[0]["total_ms"] < best[0]["total_ms"]:
+            best = trial
+    # Reverse order on a second prompt to reject cold-start and single-input wins.
+    selected = best[0]["flags"]
+    if selected and not wins(measure(1002, selected), measure(1002, {})):
+        selected = {}
+    recommendation = {name: selected.get(name, "0") for name in (mma, dp, "AE_QWEN_PROMPT_WINDOW")}
+    report = dict(status="candidate" if selected else "unchanged", cli_environment=recommendation,
+                  sm=75, gpu=options.gpu, engine_sha256=bench_ops.digest(engine), runs=runs,
+                  arguments=command[3:], scope="Qwen4 IQ3 standalone Boost CLI")
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "turing.json").write_text(json.dumps(report, allow_nan=False, indent=2) + "\n", encoding="utf8")
+    return report
+
+
 def calibrate(engine, weights, gpu, out, *, mode="quick", seconds=None, cores=4, vram_mib=None, ram_mib=None,
               matmul="boost", build=None, cancel=None, observer=None, env=None, trial=None):
     """GPU is the ordinal within env's CUDA_VISIBLE_DEVICES, if present."""
-    if mode not in ("quick", "deep") or gpu < 0 or cores < 2:
-        raise ValueError("请选择 quick 或 deep、有效的 GPU 编号及至少两个 CPU 核心。")
+    minimum = 1 if mode == "turing" and os.name != "nt" else 2
+    if mode not in ("quick", "deep", "turing") or gpu < 0 or cores < minimum:
+        raise ValueError(f"请选择 quick、deep 或 turing、有效的 GPU 编号及至少 {minimum} 个 CPU 核心。")
     if matmul not in ("strict", "boost", "staged", "guarded"):
         raise ValueError("请选择 Qwen4 的 strict、boost、staged 或 guarded 计算方案。")
     if seconds is None:
@@ -244,7 +316,10 @@ def calibrate(engine, weights, gpu, out, *, mode="quick", seconds=None, cores=4,
         budget.check()
         if options.workspace < 512:
             raise ValueError("快速算子标定需要至少 512 MiB 可用显存和 RAM。")
-        result = _sweep(engine, weights, out, options, budget, env)
+        if mode == "turing":
+            result.update(_turing(engine, weights, out, options, budget, env))
+        else:
+            result = _sweep(engine, weights, out, options, budget, env)
         if mode == "deep":
             result["deep"] = _specialize(engine, weights, out, options, budget, env, build, result["sm"], trial)
     except InterruptedError:
@@ -263,7 +338,8 @@ def main():
     for key in ("engine", "weights", "out"):
         parser.add_argument("--" + key, type=Path, required=True)
     parser.add_argument("--gpu", type=int, default=0, help="CUDA ordinal in the current device mask")
-    parser.add_argument("--mode", choices=("quick", "deep"), default="quick")
+    parser.add_argument("--mode", choices=("quick", "deep", "turing"), default="quick",
+                        help="turing runs opt-in whole-model Qwen4 IQ3 comparisons for the Boost CLI only")
     parser.add_argument("--matmul", choices=("strict", "boost", "staged", "guarded"), default="boost")
     parser.add_argument("--seconds", type=float, help="wall time budget, including optional compilation")
     parser.add_argument("--cores", type=int, default=4)
