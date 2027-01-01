@@ -29,6 +29,9 @@ public:
     bool ready() const;
     // The caller helps process any unclaimed single-phase tiles.
     void wait();
+    // Retire launched workers without claiming tiles. Safe even if job
+    // preparation failed before start(). Used during error/teardown only.
+    void drain() noexcept;
     void run(std::span<const ExpertJob> jobs,const float* x,float* y) {
         submit(jobs,x,y);
         wait();

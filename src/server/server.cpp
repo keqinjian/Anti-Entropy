@@ -3,6 +3,7 @@
 #include "duet.hpp"
 #include "usage.hpp"
 #include "model/qwen_vision.hpp"
+#include "execution/stream_health.hpp"
 #include <cpp-httplib/httplib.h>
 
 #include <algorithm>
@@ -821,6 +822,8 @@ struct Service {
             if (output) finish(std::move(result));
         } catch (const Error& e) {
             finish({}, e);
+        } catch (const qwen::detail::StreamUnavailable& e) {
+            finish({}, Error{503, "runtime_unavailable", e.what()});
         } catch (const qwen::ContextOverflow& e) {
             finish({}, Error{400, "context_length_exceeded", e.what()});
         } catch (const std::invalid_argument& e) {

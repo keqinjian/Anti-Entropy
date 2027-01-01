@@ -866,11 +866,20 @@ public:
         }
     }
 
-    ~Stage() {
-        cudaSetDevice(device_);
-        cudaStreamSynchronize(stream_);
-        if (handoff_stream_) cudaStreamSynchronize(*handoff_stream_);
+    bool drain() noexcept {
+        bool ok=cudaSetDevice(device_)==cudaSuccess;
+        auto wait=[&](cudaStream_t stream) {
+            if (cudaStreamSynchronize(stream)!=cudaSuccess) ok=false;
+        };
+        wait(stream_);
+        if (shared_fork_) wait(shared_fork_->side);
+        if (retire_) wait(*retire_);
+        if (handoff_stream_) wait(*handoff_stream_);
+        if (cache_ && !cache_->drain()) ok=false;
+        return ok;
     }
+
+    ~Stage() { (void)drain(); }
     Segment segment() const { return plan_.segment; }
     // Select once before any lazy joint graph is captured. The same mask
     // and journal ownership checks apply when a wide group shrinks.

@@ -226,6 +226,7 @@ void ExpertPool::wait() {
     if (impl_->first && !impl_->second) impl_->phase(0,impl_->first);
     impl_->wait();
 }
+void ExpertPool::drain() noexcept { impl_->wait(); }
 void ExpertPool::gather(std::span<const int> ids,const std::byte* src,std::byte* dst,size_t bytes,const Read& read) {
     if (ids.empty()) return;
     wait();

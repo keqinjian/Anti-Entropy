@@ -10,6 +10,7 @@
 #include <chrono>
 #include <thread>
 #include <cstring>
+#include <exception>
 
 namespace ae::qwen {
 
@@ -293,6 +294,29 @@ public:
         }
     }
 
+    // The copy stream can still read the pinned stripe after a failed
+    // submission. Join host work before its activation/weight owners die.
+    // The caller retires the main and side streams first.
+    bool drain() noexcept {
+        bool ok=cudaStreamSynchronize(copy_)==cudaSuccess;
+        if (batch_ && !batch_->drain()) ok=false;
+        auto wait=[](cpu::ExpertPool* pool) {
+            // Failed preparation may leave partially built batches with
+            // stale tile counters. Join only workers actually launched.
+            if (pool) pool->drain();
+        };
+        wait(prefill_pool_);
+        prefill_pool_=nullptr;
+        wait(cpu_.get());
+        wait(stagers_.get());
+        // GateWorker joins its coordinator and private pool while the
+        // mapped task, activation slab and immutable weights are alive.
+        gates_.reset();
+        return ok;
+    }
+
+    ~ExpertCache() { (void)drain(); }
+
     int slot_bytes() const { return mixed_ ? int(slot_bytes_) : 0; }
     std::byte* projection(int p) const { return weights_.expert_bank.data()+p*pitch_*slot_bytes_; }
 
@@ -432,6 +456,7 @@ public:
         float* keys_;
         const int tile_,plane_,last_,in_kv_,rows_;
         const size_t stride_;
+        const int exceptions_=std::uncaught_exceptions();
     public:
         Sweep(ExpertCache& cache,Workspace& w,int n,int tile,float* keys,unsigned end,cudaStream_t stream,
               bool parkable=true)
@@ -459,6 +484,9 @@ public:
         ~Sweep() {
             park();
             cache_.borrowers_&=~(1u<<plane_);
+            // Unwinding retires the streamed runtime. Do not restore
+            // directory links or panel identities from a failed sweep.
+            if (std::uncaught_exceptions()>exceptions_) return;
             if (!cache_.borrowers_) {
                 cache_.first_host_layer_=blocks;
                 cache_.whole_=cache_.ahead_=false;
