@@ -16,9 +16,11 @@ from pathlib import Path, PureWindowsPath
 from urllib.request import Request, urlopen
 
 if __package__:
+    from . import cuda_pause
     from .observation import ENGINE
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import cuda_pause
     from observation import ENGINE
 
 
@@ -90,19 +92,35 @@ def _valid(folder, version):
     return match is not None and match[1] == version
 
 
+def _prepared_message(target, latest):
+    reason = cuda_pause.block_reason(ROOT) or cuda_pause.block_reason(target)
+    if reason:
+        return f"已准备好 {latest}，但 CUDA 已暂停或状态无法确认。{reason}。请勿启动新版；可重新运行旧版 Update.cmd 同步暂停记录。", True
+    # Older prepared directories may not have a migration record yet.
+    # Checking is read-only; a deliberate Update.cmd invocation fills it.
+    if cuda_pause.source_name(target) != ROOT.name:
+        return f"已准备好 {latest}，请先运行旧版 Update.cmd 确认升级来源，再启动新版。", False
+    if not all((target / name).is_file() for name in ("tools/cuda-pause.ps1", "tools/cuda_pause.py")):
+        return (f"已准备好 {latest}。此版本可能不支持启动时检查升级来源；请启动前再次运行旧版 Update.cmd "
+                "确认无 CUDA 暂停。", False)
+    return f"已准备好 {latest}，请退出旧版并双击新版目录中的 Install.cmd。", False
+
+
 def _check():
     latest, name, asset = _release()
     target = ROOT.parent / f"Anti-Entropy-v{latest}"
     newer = _version(latest) > _version(ENGINE)
     installed = newer and _valid(target, latest)
+    if installed:
+        cuda_pause.plain_directory(target)
     available = newer and not installed
     if available and os.path.lexists(target):
         raise ValueError("同名目录已存在，无法确认版本。请先移走同名目录，更新不会覆盖已有文件。")
-    message = (f"已准备好 {latest}，请退出旧版并双击新版目录中的 Install.cmd。" if installed else
-               f"可更新到 {latest}，旧版将保留。" if available else "已是最新版本。")
+    message, paused = (_prepared_message(target, latest) if installed else
+                       (f"可更新到 {latest}，旧版将保留。" if available else "已是最新版本。", False))
     result = dict(current=ENGINE, latest=latest, available=available, installed=installed,
                   size_bytes=asset["size"] if available else 0, url=f"{RELEASES}/tag/v{latest}",
-                  folder=str(target) if installed else "", message=message)
+                  folder=str(target) if installed else "", message=message, paused=paused)
     return result, target, name, asset
 
 
@@ -163,6 +181,49 @@ def _extract(archive, folder):
                 shutil.copyfileobj(src, dest, MIB)
 
 
+def _local_directory(folder):
+    # Never write migration state through a linked existing installation.
+    cuda_pause.plain_directory(folder)
+    local = folder / ".local"
+    local.mkdir(exist_ok=True)
+    cuda_pause.plain_directory(local)
+
+
+def _sync_pause(folder):
+    # A paused or unresolved predecessor cannot be treated as recovered.
+    # Exclusive creation leaves every incident note, including a concurrent
+    # one, untouched. A failed write aborts preparation/launch.
+    if not cuda_pause.block_reason(ROOT):
+        return
+    _local_directory(folder)
+    try:
+        with (folder / cuda_pause.MARKER).open("x", encoding="utf-8") as pause:
+            pause.write("升级来源已暂停 CUDA 或状态无法确认，请先检查主机和旧目录中的暂停记录。\n")
+    except FileExistsError:
+        pass
+
+
+def _record_source(folder, target):
+    cuda_pause.plain_directory(ROOT)
+    name = cuda_pause.validate_source(ROOT.name, target.name)
+    _local_directory(folder)
+    record = folder / cuda_pause.SOURCE
+    try:
+        with record.open("x", encoding="utf-8", newline="") as stream:
+            stream.write(name)
+    except FileExistsError:
+        # A real existing link (or one created by a competing updater) is
+        # not ours to replace. Reject a conflicting source rather than
+        # silently dropping its future pause checks.
+        if cuda_pause.source_name(folder, root_name=target.name) != name:
+            raise ValueError("新版已记录另一升级来源，原记录已保留；不能自动更换升级来源。") from None
+
+
+def _prepare_source(folder, target):
+    _sync_pause(folder)
+    _record_source(folder, target)
+
+
 def install(expected=None, *, verbose=False):
     """Recheck the selected release and publish a verified sibling directory in one rename."""
     info, target, name, asset = _check()
@@ -170,6 +231,9 @@ def install(expected=None, *, verbose=False):
     if expected is not None and latest != expected:
         raise ValueError("官方最新版本已发生变化，请重新检查更新。")
     if not info["available"]:
+        if info["installed"]:
+            _prepare_source(target, target)
+            info["message"], info["paused"] = _prepared_message(target, latest)
         return info
 
     with tempfile.TemporaryDirectory(prefix=".ae-update-", dir=ROOT.parent) as tmp:
@@ -181,16 +245,17 @@ def install(expected=None, *, verbose=False):
         _extract(archive, folder)
         if not _valid(folder, latest):
             raise ValueError("发行包缺少启动文件或版本与标签不符。")
-        # A host-wide CUDA pause must survive switching to the new installation.
-        if (ROOT / ".local/PAUSE-CUDA").exists():
-            (folder / ".local").mkdir(exist_ok=True)
-            with (folder / ".local/PAUSE-CUDA").open("x", encoding="utf-8") as pause:
-                pause.write("旧版已暂停 CUDA，请先检查主机和旧目录中的暂停记录。\n")
+        # Publish the source link with the verified release. A later launch
+        # can inspect its direct predecessor even after this updater exits.
+        _prepare_source(folder, target)
         if os.path.lexists(target):
             raise ValueError("同名目录已存在，已取消安装。")
         folder.rename(target)
+    # A pause may have appeared while publishing the sibling directory.
+    _sync_pause(target)
+    message, paused = _prepared_message(target, latest)
     info.update(installed=True, available=False, fresh=True, folder=str(target),
-                message=f"{latest} 已准备好。请退出旧版 Studio，再双击新版目录中的 Install.cmd。")
+                message=message, paused=paused)
     return info
 
 
@@ -221,15 +286,26 @@ def main(argv=None):
         if args.json:
             print(json.dumps(info))
         else:
-            if args.pause and info.get("fresh") and hasattr(os, "startfile"):
+            if args.pause and info.get("fresh") and not info["paused"] and hasattr(os, "startfile"):
                 print(f"{info['latest']} 安装完成，旧版和权重已保留。请先退出旧版 Studio。")
                 try:
-                    if not input("按回车启动新版，或输入 N 稍后手动启动。").strip():
-                        folder = Path(info["folder"])
-                        os.startfile(str(folder / "Install.cmd"), cwd=str(folder))
-                        return 0
-                except (EOFError, OSError):
-                    pass  # A detached console can still reveal the verified launcher.
+                    launch = not input("按回车启动新版，或输入 N 稍后手动启动。").strip()
+                except EOFError:
+                    launch = False
+                if launch:
+                    folder = Path(info["folder"])
+                    # The owner may have been waiting here when another
+                    # experiment recorded a host pause. Do not launch it.
+                    _sync_pause(folder)
+                    message, paused = _prepared_message(folder, info["latest"])
+                    if paused:
+                        print(message)
+                    else:
+                        try:
+                            os.startfile(str(folder / "Install.cmd"), cwd=str(folder))
+                            return 0
+                        except OSError:
+                            pass  # The verified launcher can still be revealed.
             else:
                 print(info["message"])
             if info["installed"] and not args.check:

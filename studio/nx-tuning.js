@@ -122,6 +122,7 @@ const nxTuning = (() => {
                 h ? '' : html`<p class="small muted">${demo() ? '演示数据，不会调用本机显卡。' :
                     s.hardware?.source === 'local' ? '上次标定与所选显卡或顺序不符，可按当前顺序重新测量。' :
                     '测量显卡算力与传输带宽，供推荐和调优选样使用。无需加载模型。'}</p>`}
+            ${!running && h && !report && s.capabilities.hardware_report_reason ? html`<p class="small muted">${s.capabilities.hardware_report_reason}</p>` : ''}
             ${!running && (h || report) ? html`<div class="row between">
                 ${h ? nxDeploy.readings(h) : ''}
                 ${report ? html`<button id="obs-preview-hardware" class="b sm ghost">${h ? '贡献标定' : '上次标定报告'}</button>` : ''}

@@ -49,7 +49,7 @@ Call parse(Api api, std::string_view body, const Options& options,
            std::shared_ptr<draft::ProjectDraft> project = {},
            const ResponseStore* records = nullptr, std::string_view principal = {});
 void configure_tools(Call& call, const Json& body);
-qwen::ToolCall previous_call(const Json& function, const Json& id);
+qwen::ToolCall previous_call(const Json& function, const Json& id, const Json* definitions, Api api);
 // Incremental Qwen argument parser. Only a validated </tool_call> closes
 // the JSON object, so truncation cannot publish an executable call.
 class ToolDecoder {
@@ -58,7 +58,8 @@ public:
     void push(std::string_view bytes, const Json& schemas);
 private:
     enum Stage { function, parameter, value, done } stage = function;
-    const Json *schema = nullptr, *property = nullptr;
+    const Json* schema = nullptr;
+    unsigned parameter_types = 0;
     std::unordered_set<std::string> keys;
     std::string pending;
     std::size_t scanned = 0;

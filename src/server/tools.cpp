@@ -27,26 +27,108 @@ std::string selected_function(const Json& choice, bool chat) {
     throw Error{502, "invalid_tool_call", "The model returned an incomplete or invalid tool call."};
 }
 
-// SDK-generated optional fields frequently use anyOf: [T, null]. Preserve
-// literal strings (including numeric IDs) whenever the type is ambiguous.
-bool accepts(const Json& schema, const char* name) {
-    if (auto type = schema.find("type"); type != schema.end())
-        return *type == name || (type->is_array() && std::find(type->begin(), type->end(), name) != type->end());
-    for (auto key : {"anyOf", "oneOf"})
-        if (auto options = schema.find(key); options != schema.end() && options->is_array())
-            return std::any_of(options->begin(), options->end(), [&](const Json& s) { return accepts(s, name); });
-    return name == "string";
+// Resolve the type of an XML parameter using the same local references as
+// the strict compiler. Non-strict tools can also use type arrays and unions;
+// they retain literal text for string alternatives rather than guessing JSON.
+enum ParameterType : unsigned {
+    text_type = 1u << 0, integer_type = 1u << 1, number_type = 1u << 2,
+    boolean_type = 1u << 3, array_type = 1u << 4, object_type = 1u << 5, null_type = 1u << 6,
+    unspecified_type = 1u << 7
+};
+
+unsigned type_bit(const Json& type) {
+    if (type == "string") return text_type;
+    if (type == "integer") return integer_type;
+    if (type == "number") return number_type;
+    if (type == "boolean") return boolean_type;
+    if (type == "array") return array_type;
+    if (type == "object") return object_type;
+    if (type == "null") return null_type;
+    return 0;
 }
 
-Json argument(const Json& schema, std::string_view raw) {
+unsigned parameter_types(const Json& root, const Json& spec, unsigned depth, unsigned& remaining) {
+    if (depth > JsonSchema::max_depth || !remaining) malformed();
+    --remaining;
+    if (auto ref = spec.find("$ref"); ref != spec.end())
+        return parameter_types(root, local_schema_reference(root, *ref), depth + 1, remaining);
+    if (auto type = spec.find("type"); type != spec.end()) {
+        if (!type->is_array()) return type_bit(*type);
+        unsigned result = 0;
+        for (const auto& item : *type) result |= type_bit(item);
+        return result;
+    }
+    for (auto key : {"anyOf", "oneOf"})
+        if (auto options = spec.find(key); options != spec.end() && options->is_array()) {
+            unsigned result = 0;
+            for (const auto& branch : *options) result |= parameter_types(root, branch, depth + 1, remaining);
+            return result;
+        }
+    return unspecified_type;
+}
+
+unsigned resolve_parameter_types(const Json& root, const Json* property) {
+    if (!property) return text_type;
+    unsigned remaining = 512;
+    try {
+        return parameter_types(root, *property, 1, remaining);
+    } catch (const Json::exception&) {
+        malformed();
+    } catch (const std::invalid_argument&) {
+        malformed();
+    }
+}
+
+bool raw_text(unsigned types) {
+    // Preserve the legacy string interpretation of truly permissive
+    // branches; resolved references are never mistaken for untyped schemas.
+    return types & (text_type | unspecified_type);
+}
+
+bool nullable_text(unsigned types) {
+    return (types & (text_type | null_type)) == (text_type | null_type);
+}
+
+const Json* declared_property(const Json& schema, const std::string& key) {
+    if (auto props = schema.find("properties"); props != schema.end() && props->contains(key))
+        return &props->at(key);
+    if (auto extra = schema.find("additionalProperties"); extra != schema.end() && extra->is_object())
+        return &*extra;
+    return nullptr;
+}
+
+bool nullable_history(const Json* definitions, Api api, const std::string& name, const std::string& key) {
+    if (!definitions || !definitions->is_array()) return false;
+    for (const auto& tool : *definitions) {
+        const auto& definition = api == Api::chat ? tool.at("function") : tool;
+        if (definition.at("name") != name.c_str()) continue;
+        const auto schema = definition.find("parameters");
+        if (schema == definition.end() || !schema->is_object()) return false;
+        const auto* property = declared_property(*schema, key);
+        // Tool definitions belong to the current request. Missing or changed
+        // history definitions cannot reliably identify the historical type.
+        try { return property && nullable_text(resolve_parameter_types(*schema, property)); }
+        catch (const Error&) { return false; }
+    }
+    return false;
+}
+
+Json argument(unsigned types, std::string_view raw) {
+    // A nullable string reserves exactly two spellings. All other text is
+    // literal, preserving numeric IDs, whitespace and ordinary quotes.
+    if (raw_text(types)) {
+        if (nullable_text(types) && raw == "null") return nullptr;
+        if (nullable_text(types) && raw == "\"null\"") return "null";
+        return std::string(raw);
+    }
     // XML parameter values may use Python boolean literals. Normalize only
     // explicitly typed booleans, never arbitrary text or embedded JSON.
-    if (accepts(schema, "boolean") && (raw == "True" || raw == "False")) return raw == "True";
+    if ((types & boolean_type) && (raw == "True" || raw == "False")) return raw == "True";
     try {
         auto value = read_json(raw);
-        if ((value.is_number_integer() && accepts(schema, "integer")) || (value.is_number() && accepts(schema, "number")) ||
-            (value.is_boolean() && accepts(schema, "boolean")) || (value.is_array() && accepts(schema, "array")) ||
-            (value.is_object() && accepts(schema, "object")) || (value.is_null() && accepts(schema, "null")))
+        if ((value.is_number_integer() && (types & integer_type)) || (value.is_number() && (types & number_type)) ||
+            (value.is_boolean() && (types & boolean_type)) || (value.is_array() && (types & array_type)) ||
+            (value.is_object() && (types & object_type)) || (value.is_null() && (types & null_type)))
             return value;
     } catch (const Json::exception&) {
     } catch (const Error&) {}
@@ -133,7 +215,7 @@ void configure_tools(Call& call, const Json& body) {
     }
 }
 
-qwen::ToolCall previous_call(const Json& function, const Json& id) {
+qwen::ToolCall previous_call(const Json& function, const Json& id, const Json* definitions, Api api) {
     fields(function, {"name", "arguments", "parsed_arguments"});
     if (function.contains("parsed_arguments") && !function.at("parsed_arguments").is_null())
         invalid("Expected function arguments without parsed data.");
@@ -149,7 +231,9 @@ qwen::ToolCall previous_call(const Json& function, const Json& id) {
     for (const auto& key : order) {
         if (!valid_name(key)) invalid("Invalid parameter name.");
         const auto& value = args.at(key);
-        call.arguments.emplace_back(key, value.is_string() ? value.get<std::string>() : encode(value));
+        if (value == "null" && nullable_history(definitions, api, call.name, key))
+            call.arguments.emplace_back(key, R"("null")");
+        else call.arguments.emplace_back(key, value.is_string() ? value.get<std::string>() : encode(value));
     }
     return call;
 }
@@ -180,7 +264,10 @@ bool ToolDecoder::consume_value(std::string_view& rest) {
             if (literal) {
                 append_string(arguments, raw);
                 arguments += '"';
-            } else arguments += argument(*property, raw).dump();
+            } else {
+                try { arguments += argument(parameter_types, raw).dump(); }
+                catch (const Json::exception&) { malformed(); }
+            }
             rest = tail;
             scanned = 0;
             return true;
@@ -192,6 +279,12 @@ bool ToolDecoder::consume_value(std::string_view& rest) {
         scanned = off + close.size();
     }
     // Long text parameters are the common case for an agent writing code.
+    // Once a nullable string is long enough, neither reserved spelling can
+    // match; resume the same incremental string path as an ordinary string.
+    if (!literal && raw_text(parameter_types) && scanned >= 128) {
+        literal = true;
+        arguments += '"';
+    }
     // Stream small batches, retaining UTF-8 and any possible delimiter prefix.
     if (literal && scanned >= 128) {
         auto n = scanned - 2;
@@ -238,23 +331,11 @@ void ToolDecoder::push(std::string_view bytes, const Json& schemas) {
         } else {
             auto key = take_name(rest, "<parameter=");
             if (!keys.insert(key).second) malformed();
-            property = nullptr;
-            if (schema->contains("properties") && schema->at("properties").contains(key))
-                property = &schema->at("properties").at(key);
-            else if (auto extra = schema->find("additionalProperties"); extra != schema->end()) {
-                if (*extra == false) malformed();
-                if (extra->is_object()) property = &*extra;
-            }
-            if (property && property->contains("$ref") && schema->contains("$defs")) {
-                const auto& ref = property->at("$ref");
-                if (ref.is_string()) {
-                    const auto& path = ref.get_ref<const std::string&>();
-                    auto& defs = schema->at("$defs");
-                    if (path.starts_with("#/$defs/") && defs.contains(path.substr(8)))
-                        property = &defs.at(path.substr(8));
-                }
-            }
-            literal = !property || accepts(*property, "string");
+            const auto* property = declared_property(*schema, key);
+            if (!property && schema->contains("additionalProperties") && schema->at("additionalProperties") == false)
+                malformed();
+            parameter_types = resolve_parameter_types(*schema, property);
+            literal = raw_text(parameter_types) && !nullable_text(parameter_types);
             if (keys.size() > 1) arguments += ',';
             arguments += Json(key).dump() + ":";
             if (literal) arguments += '"';

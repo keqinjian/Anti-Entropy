@@ -8,11 +8,12 @@ import subprocess
 import time
 
 if __package__:
-    from . import bunny, local_service, studio_runtime as native
+    from . import bunny, local_service, studio_report_origin, studio_runtime as native
     from .studio_bunny import stamp
 else:
     import bunny
     import local_service
+    import studio_report_origin
     import studio_runtime as native
     from studio_bunny import stamp
 
@@ -58,11 +59,13 @@ def device_size(cards, grants, reserve):
 def invoke(command, env, observer):
     observer.check()
     try:
-        if any((p / ".local/PAUSE-CUDA").exists() for p in command[0].parents[:3]):
+        if any(local_service.block_reason(p) for p in command[0].parents[:3]):
             raise RuntimeError
         local_service.check_benchmark_host()
     except (OSError, RuntimeError) as exc:
-        raise Error("cuda_host", "已暂停 CUDA 标定。请检查 PAUSE-CUDA 标记及进程 CPU 亲和性。") from exc
+        raise Error("cuda_host", "已暂停 CUDA 标定。请检查 PAUSE-CUDA、UPDATE-SOURCE 关联及进程 CPU 亲和性。"
+                                  "若升级来源无法核实，仅在手工确认主机正常及旧安装确实已不存在或已核实来源后，"
+                                  "才可手动移走 UPDATE-SOURCE；不要自动清除 PAUSE-CUDA。") from exc
     try:
         with observer.spawn(command, env=env, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
@@ -160,6 +163,8 @@ class Calibration:
                     return None
                 self.cache[key] = dict(source="local", gpus=doc["gpus"], rows=rows, cores=used, device_mib=size,
                                        pinned_mib=locked, elapsed_ms=doc["elapsed_ms"], measured_unix=doc["measured_unix"])
+                if isinstance(doc.get("report_binaries"), str):
+                    self.cache[key]["report_binaries"] = doc["report_binaries"]
             profile = self.cache[key]
             if not profile:
                 return None
@@ -184,6 +189,7 @@ class Calibration:
         key = self.scope(host, cards, mask)
         device_size(cards, config["gpus"], reserve)
         env = native.environment(CUDA_VISIBLE_DEVICES=mask, OMP_NUM_THREADS=str(cores))
+        report_binaries = studio_report_origin.packaged_fingerprint(self.ae, self.probe)
         started = time.perf_counter()
         # ae_calibrate reports SM only. Bind each remapped ordinal to its PCI identity first.
         command = [self.ae, "devices"]
@@ -215,6 +221,8 @@ class Calibration:
         profile = dict(source="local", gpus=[d["gpu"] for d in cards], rows=rows, cores=cores,
                        device_mib=size, pinned_mib=pin, measured_unix=int(time.time()),
                        elapsed_ms=(time.perf_counter() - started) * 1000)
+        if report_binaries is not None and report_binaries == studio_report_origin.packaged_fingerprint(self.ae, self.probe):
+            profile["report_binaries"] = report_binaries
         observer.check()
         self.folder.mkdir(parents=True, exist_ok=True)
         bunny.write(self.folder / f"{key}.json", dict(scope=key, **profile))

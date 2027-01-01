@@ -162,7 +162,7 @@ std::string content(const Json& parts, Api api, bool assistant = false,
     return result;
 }
 
-qwen::Message message(const Json& m, Call& call) {
+qwen::Message message(const Json& m, Call& call, const Json* definitions) {
     const auto api = call.api;
     qwen::Message result;
     result.role = m.at("role").get<std::string>();
@@ -202,7 +202,7 @@ qwen::Message message(const Json& m, Call& call) {
                 // The Python SDK retains the stream index in its assembled message.
                 if (provided(item, "index") && integer(item.at("index"), "index") != result.tool_calls.size())
                     invalid("Tool call index does not match its position.");
-                result.tool_calls.push_back(previous_call(item.at("function"), item.at("id")));
+                result.tool_calls.push_back(previous_call(item.at("function"), item.at("id"), definitions, api));
             }
         }
         if (!result.tool_calls.empty() && (!m.contains("content") || m.at("content").is_null())) return result;
@@ -219,7 +219,7 @@ qwen::Message message(const Json& m, Call& call) {
     return result;
 }
 
-void responses_history(Call& call, const Json& items) {
+void responses_history(Call& call, const Json& items, const Json* definitions) {
     auto& history = call.input.messages;
     std::string reasoning;
     for (auto& item : items) {
@@ -245,13 +245,13 @@ void responses_history(Call& call, const Json& items) {
                 invalid("Only completed function calls can be replayed.");
             if (history.empty() || history.back().role != "assistant") history.push_back({"assistant"});
             Json fn{{"name", item.at("name")}, {"arguments", item.at("arguments")}};
-            history.back().tool_calls.push_back(previous_call(fn, item.at("call_id")));
+            history.back().tool_calls.push_back(previous_call(fn, item.at("call_id"), definitions, call.api));
         } else if (type == "function_call_output") {
             fields(item, {"type", "id", "call_id", "status", "output"});
             history.push_back({"tool", content(item.at("output"), Api::responses), {}, {},
                                item.at("call_id").get<std::string>()});
         } else if (type == "message") {
-            auto m = message(item, call);
+            auto m = message(item, call, definitions);
             // Responses can emit text between calls or after the last call.
             // Keep it in the same assistant turn until the results arrive.
             if (m.role == "assistant" && !history.empty() && !history.back().tool_calls.empty())
@@ -345,6 +345,8 @@ Call parse(Api api, std::string_view body, const Options& options,
     if (!options.features.graded_reasoning && input.effort != qwen::Effort::off &&
         input.effort != qwen::Effort::high) invalid("This model supports reasoning off or high.");
     configure_tools(call, j);
+    // History may refer to tools filtered from the next model turn.
+    const Json* definitions = j.contains("tools") ? &j.at("tools") : nullptr;
     if (!options.features.tools && !input.tools.empty()) invalid("This model does not support tools.");
     if (provided(j, "instructions"))
         input.messages.push_back({"system", j.at("instructions").get<std::string>(), {}});
@@ -368,8 +370,8 @@ Call parse(Api api, std::string_view body, const Options& options,
     if (!chat && items.is_string()) input.messages.push_back({"user", items.get<std::string>(), {}});
     else {
         if (!items.is_array() || items.empty()) invalid("Expected a nonempty message array.");
-        if (chat) for (auto& m : items) input.messages.push_back(message(m, call));
-        else responses_history(call, items);
+        if (chat) for (auto& m : items) input.messages.push_back(message(m, call, definitions));
+        else responses_history(call, items, definitions);
     }
     s.format = output_format(call, j);
     if (call.choices && (!call.images.empty() || project))

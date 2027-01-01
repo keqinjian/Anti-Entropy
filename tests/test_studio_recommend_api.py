@@ -80,7 +80,12 @@ class RecommendApiTest(unittest.TestCase):
 
     def test_public_projection_excludes_private_identity_and_draft(self):
         cfg = dict(self.app.config, weights="", cores=4)
+        # This synthetic app has no real packaged engine; inject a matching
+        # local measurement identity to exercise the public privacy boundary.
+        source = studio_server.studio_report_origin.Origin(studio_server.studio_update.ENGINE, "fixture-binaries")
+        self.app.observatory.origin = source
         profile = dict(source="local", gpus=[1], cores=4, measured_unix=12345,
+                       report_binaries=source.binaries,
                        rows=[dict(gpu=0, sm=89, device_gbps=440, fp32_tflops=21.557, pci="private")])
         with patch.object(self.app.calibration, "measure", return_value=profile):
             self.assertEqual(self.submit("calibrate", config=cfg)["status"], "done")

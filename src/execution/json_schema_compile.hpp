@@ -9,6 +9,15 @@
 
 namespace ae {
 
+// Share the exact local reference convention with the tool argument decoder.
+inline const nlohmann::json& local_schema_reference(const nlohmann::json& root,
+                                                   const nlohmann::json& ref) {
+    const auto& path = ref.get_ref<const std::string&>();
+    if (!path.starts_with("#/$defs/") || path.size() <= 8 || path.find('/', 8) != path.npos)
+        throw std::invalid_argument("Only local #/$defs/name references are supported.");
+    return root.at("$defs").at(path.substr(8));
+}
+
 inline JsonSchema compile_json_schema(const nlohmann::json& root) {
     using Json = nlohmann::json;
     using S = JsonSchema;
@@ -38,12 +47,8 @@ inline JsonSchema compile_json_schema(const nlohmann::json& root) {
             for (const auto& [key, _] : spec.items())
                 require(key == (ref ? "$ref" : "anyOf") || key == "title" || key == "description" ||
                         key == "default", "Unexpected constraint beside $ref or anyOf.");
-            if (ref) {
-                const auto& path = spec.at("$ref").get_ref<const std::string&>();
-                require(path.starts_with("#/$defs/") && path.size() > 8 && path.find('/',8) == path.npos,
-                        "Only local #/$defs/name references are supported.");
-                return self(self, root.at("$defs").at(path.substr(8)), depth + 1);
-            }
+            if (ref)
+                return self(self, local_schema_reference(root, spec.at("$ref")), depth + 1);
             const auto& branches = spec.at("anyOf");
             require(branches.is_array() && branches.size() == 2, "Expected anyOf(T, null).");
             const Json null_type{{"type","null"}};

@@ -4,7 +4,7 @@ T4、RTX 20 系列和 GTX 16 系列可能同为 SM75，但 GTX 16 系列没有 T
 
 ## 构建
 
-CUDA 12.x 默认包含 SM70、SM75、SM89；CUDA 13.x 不再支持 Volta 离线编译，默认包含 SM75、SM89。显式 `CMAKE_CUDA_ARCHITECTURES`（含已有缓存）优先；`CUDAARCHS` 仅在未指定目标列表时初始化。换用另一套编译器或 CUDA 工具链时，请使用新的构建目录。混用 V100 与 Turing/Ada 时保留 CUDA 12.x。
+CUDA 12.x 默认包含 SM70、SM75、SM80、SM86、SM89；CUDA 13.x 不再支持 Volta 离线编译，默认包含 SM75、SM80、SM86、SM89。SM80/86 显式目标确保 A100、RTX 30 系列等 Ampere 设备能使用按 Ampere 编译的内核，而不只是从较旧的 PTX 即时编译回退路径。显式 `CMAKE_CUDA_ARCHITECTURES`（含已有缓存）优先；`CUDAARCHS` 仅在未指定目标列表时初始化。换用另一套编译器或 CUDA 工具链时，请使用新的构建目录。混用 V100 与 Turing/Ada 时保留 CUDA 12.x。
 
 Linux 单卡 CLI 示例（需要支持的 CUDA 工具链、C++20 编译器及 ICU）：
 
@@ -45,9 +45,9 @@ AE_TURING_MMA=1 AE_TEST_EXPECT_TURING=1 out/turing/ae_dense_test
 | 两者同时 | 201.1 | 33.4 |
 | 两者同时（复测） | 201.5 | 32.8 |
 
-输出 256 个 token ID 全部一致。1002 输入/128 输出复测，原 Boost 241.3 / 30.1，两者同时 251.7 / 32.2，输出 ID 一致。强制 SM75 路径的五种 IQ/Q4 编码、7/16/33/65 token 路由形状及 Q5 1/2/3 行数值测试通过，当时的完整 CLI 构建 CTest 16/16 通过。上述结果来自复审前候选；复审补充的两位 Down、IQ3_S/P Down 和独立参考哨兵也已在 T4 上通过 GPU 数值回归。复审后完整构建与 CTest 17/17 通过（新增独立 CPU window planner 回归），Python 测试运行 462 项、跳过 3 项。CUDA 13.0 默认双架构配置下，routed_tensor 与 dense 两个 CUDA 对象交叉编译成功，cuobjdump 确认各自包含 SM75 和 SM89 cubin；这不是 SM89 真机运行或完整发布包验证。尚未验证 RTX 20、GTX 16、Windows、混卡或服务端真实硬件。
+输出 256 个 token ID 全部一致。1002 输入/128 输出复测，原 Boost 241.3 / 30.1，两者同时 251.7 / 32.2，输出 ID 一致。强制 SM75 路径的五种 IQ/Q4 编码、7/16/33/65 token 路由形状及 Q5 1/2/3 行数值测试通过，当时的完整 CLI 构建 CTest 16/16 通过。上述结果来自复审前候选；复审补充的两位 Down、IQ3_S/P Down 和独立参考哨兵也已在 T4 上通过 GPU 数值回归。复审后完整构建与 CTest 17/17 通过（新增独立 CPU window planner 回归），Python 测试运行 462 项、跳过 3 项。此前 CUDA 13.0 的默认双架构配置下，routed_tensor 与 dense 两个 CUDA 对象交叉编译成功，cuobjdump 确认各自包含 SM75 和 SM89 cubin；这不是 SM89 真机运行或完整发布包验证；新增 SM80/86 目标也尚未完成 GPU 构建与真机验收。尚未验证 RTX 20、GTX 16、Windows、混卡或服务端真实硬件。
 
-发布 Windows ZIP 时，应在 CUDA 12.8/12.9 构建中检查实际 SM70/75/89 目标，并用 `cuobjdump --list-elf` 核对最终解压包内的引擎二进制，不能把源码配置或 Linux 编译结果视作 ZIP 的实测证据。
+发布 Windows ZIP 时，应在 CUDA 12.8/12.9 构建中检查默认的实际 SM70/75/80/86/89 目标，并用 `cuobjdump --list-elf` 核对最终解压包内的引擎二进制，不能把源码配置或 Linux 编译结果视作 ZIP 的实测证据。
 
 已有 mapped codec 也值得在具备足够锁页内存的设备上实测：同一 T4 workload，显式 `--codec-policy mapped --pinned-mib 3072` 得到 233.2 / 33.8 tok/s，缓存 370 slots，对比上述 pageable 313 slots。追加等预算对照（两种 codec 都允许 pinned 3072 MiB）得到 baseline 199.6 / 32.0 tok/s、mapped 233.2 / 33.8 tok/s，256 个输出 ID 相同；实际锁页峰值分别约 103 MiB 与 2989 MiB，H2D 7.54 GB 与 5.60 GB。仍是单次观测，不要自动扩大用户的锁页内存限制。参见 [Bunny 调优](../tools/README-bunny.md)。
 

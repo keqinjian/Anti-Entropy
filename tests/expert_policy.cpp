@@ -1,0 +1,47 @@
+#include "codec/matrix_path.cuh"
+#include <iostream>
+
+using namespace ae::cuda;
+
+constexpr bool mixed_panel_policy() {
+    // Native mixed-file formats plus the losslessly lifted IQ3 representation.
+    constexpr Encoding formats[]{Encoding::IQ3_S,Encoding::IQ3_XXS,Encoding::IQ4_XS,Encoding::Q4_K,Encoding::IQ3_P};
+    constexpr ExpertPolicy ampere{86,true};
+    constexpr ExpertPolicy turing{75,false,false,0,0,true};
+    constexpr ExpertPolicy fallback{75,false};
+    for (auto gate:formats) for (auto up:formats) for (auto down:formats) {
+        // Do not infer Down eligibility from Gate; IQ3_XXS is supported
+        // by the Gate/Up kernels but not by the mixed Down digit kernels.
+        const bool eligible=gate==up &&
+            (gate==Encoding::IQ3_S || gate==Encoding::IQ3_XXS || gate==Encoding::IQ3_P) &&
+            down!=Encoding::IQ3_XXS;
+        if (mixed_iq_panel(gate,up,down)!=eligible) return false;
+        for (auto device:{ampere,turing,fallback}) for (int n:{1,255,256,511,512,1024,2048,4096,4097}) {
+            for (auto requested:{RoutedMath::fp32,RoutedMath::i8x2,RoutedMath::i8x3}) {
+                const auto selected=device.select(requested,gate,n);
+                const auto effective=effective_expert_math(selected,true,gate,up,down);
+                if (effective!=(eligible?selected:RoutedMath::fp32)) return false;
+                if (effective_expert_math(selected,false,gate,up,down)!=selected) return false;
+                if (requested==RoutedMath::fp32 && effective!=RoutedMath::fp32) return false;
+            }
+        }
+    }
+    // Positive controls: the incompatible triples really were eligible
+    // for digit arithmetic on Gate alone before the whole-bank check.
+    const auto selected=turing.select(RoutedMath::i8x2,Encoding::IQ3_S,2048);
+    return selected==RoutedMath::i8x2 &&
+        effective_expert_math(selected,true,Encoding::IQ3_S,Encoding::IQ3_XXS,Encoding::IQ4_XS)==RoutedMath::fp32 &&
+        effective_expert_math(selected,true,Encoding::IQ3_S,Encoding::IQ3_S,Encoding::IQ3_XXS)==RoutedMath::fp32 &&
+        effective_expert_math(selected,true,Encoding::IQ3_S,Encoding::IQ3_S,Encoding::Q4_K)==selected &&
+        effective_expert_math(RoutedMath::i8x3,false,Encoding::Q6_K,Encoding::Q6_K,Encoding::Q6_K)==RoutedMath::i8x3;
+}
+
+static_assert(mixed_iq_panel(Encoding::IQ3_P,Encoding::IQ3_P,Encoding::IQ4_XS));
+static_assert(!mixed_iq_panel(Encoding::IQ3_S,Encoding::IQ3_XXS,Encoding::IQ4_XS));
+
+int main() {
+    if (!mixed_panel_policy()) {
+        std::cerr<<"mixed expert arithmetic selection mismatch\n";
+        return 1;
+    }
+}

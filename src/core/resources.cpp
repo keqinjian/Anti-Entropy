@@ -1,4 +1,7 @@
 #include "core/resources.hpp"
+#ifdef __linux__
+#include "core/cgroup_memory.hpp"
+#endif
 #include <algorithm>
 #include <bit>
 #include <set>
@@ -135,6 +138,9 @@ Host probe_host(const std::vector<int>& gpus, bool inventory, unsigned core_budg
         if (key=="MemTotal:") host.total_ram = value*1024;
         if (key=="MemAvailable:") { host.free_ram = value*1024; break; }
     }
+#ifdef __linux__
+    detail::clamp_cgroup_memory(host.total_ram,host.free_ram);
+#endif
 #endif
     // Keep the original capacity for planning. On Linux, CUDA may create
     // helper threads during its first call; those threads inherit the current
