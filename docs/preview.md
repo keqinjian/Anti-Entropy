@@ -1,6 +1,6 @@
 # 逆熵 v0.1 技术预览 · 安装与排错
 
-适用于 Windows x64 和 NVIDIA 显卡。先装好支持 CUDA 12.8 的驱动，将压缩包完整解压到可写目录，双击 **`Install.cmd`**。浏览器会打开 Studio，使用期间请保留终端窗口。安装器按需准备运行环境，模型另行下载。
+适用于 Windows x64 和 NVIDIA 显卡。先装好支持 CUDA 12.8 的驱动。预编译包解压和运行前请参考[发布签名与校验指南](release-security.md#verify-release)；没有签名清单的旧版本尚不能通过此协议认证。确认来源后将压缩包完整解压到可写目录，双击 **`Install.cmd`**。浏览器会打开 Studio，使用期间请保留终端窗口。安装器按需准备运行环境，模型另行下载。
 
 - **Windows 预编译包**包含 `bin\ae.exe`。安装器优先使用已有的 Python 3.10+，缺少时下载项目专用版本。缺少 cuBLAS 12 时，会询问是否下载约 538 MiB 的 NVIDIA 组件。
 - **源码包**会在本机编译。需要 Visual Studio 2022 的 C++ 桌面开发工具、Windows SDK、CUDA Toolkit、CMake 和 Ninja。安装器可按提示补齐工具，安装系统组件可能需要管理员权限。也可[自行构建](server.md#自行构建)。
@@ -17,6 +17,8 @@
 
 - **首次下载**　建议在 SSD 上预留 50 GiB。在「部署」页点「一键下载 Qwen4」，选择下载源和目录。两片通过 SHA-256 校验后，点「配置部署」填入路径。也可以从 [Hugging Face 固定版本](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c/UD-Q6_K_XL) 下载 `00001-of-00002` 和 `00002-of-00002` 两片。也可以用 [ModelScope](https://modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF) 的 `0cf55b45d14d0748b18b60b317acef3f8acf6091` 版本。上游同名文件有过更新，请勿混用不同版本的分片。
 - **已有权重**　在「部署」页选择整套分片所在的目录。目录里有多套权重时，选其中一片带编号的 GGUF。也可以把文件或目录直接拖到 `Install.cmd` 上。要核对文件完整性，可用 PowerShell 的 `Get-FileHash` 对照[两片的 SHA-256](../tools/studio_weights.py)。
+
+**模型文件检查。** 为限制解析阶段的序列化元数据读取与物化规模，每个分片的 GGUF 描述头（包括张量目录，但不含对齐填充或权重数据）上限为 256 MiB，超限会报告 `GGUF metadata exceeds 256 MiB header limit` 或 `GGUF header counts exceed 256 MiB header limit`。单次按需解码 GGUF 元数据数组的估算上限同为 256 MiB（包括字符串向量及文本；超限报告 `GGUF array exceeds 256 MiB materialization limit`）。Safetensors JSON 头、索引文本以及单个元数据字符串仍保留 100,000,000 字节的上限。每个 GGUF 或 Safetensors 头以及每个 Safetensors 索引的元数据与张量描述条目合计最多 1,000,000 项（`exceeds descriptor count limit`），GGUF 词表等数组内部元素不计入此条目数。以上是解析器的保护性限制，不限制模型权重大小，也不是进程内存总量或多分片累计内存的硬上限；如遇合法但比此更大的模型元数据，应单独评估适配，不能把检查失败当成权重损坏的证明。文件检查不代替下载源和哈希核对，运行时也请不要修改正在使用的模型文件。
 
 <a id="iq3"></a>
 
