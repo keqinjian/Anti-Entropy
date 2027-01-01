@@ -33,6 +33,7 @@ std::vector<int> encode(const Tokenizer& tok,const Request& r) {
 }
 
 Request prepare_runtime(Request r) {
+    if (r.cpu_int8) throw std::invalid_argument("CPU INT8 requires Flash Next");
     // SDK callers can supply a cached Host. Pipeline allocates pinned memory
     // before it selects the first stage's device.
     require_cuda_host();
@@ -944,6 +945,7 @@ size_t Runtime::input_tokens(const Request& r) const {
 }
 
 Completion Runtime::run(const Request& r,const Callbacks& cb) {
+    if (r.cpu_int8) throw std::invalid_argument("CPU INT8 requires Flash Next");
     return impl_->run(r,cb);
 }
 

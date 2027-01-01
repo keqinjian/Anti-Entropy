@@ -884,6 +884,9 @@ int main(int argc, char** argv) try {
     };
     Json chat = {{"model", model}, {"reasoning_effort", "high"},
                  {"messages", {{{"role", "user"}, {"content", "test"}}}}};
+    auto precision_override = chat;
+    precision_override["cpu_int8"] = true;
+    post(precision_override, 400); // Precision is selected by the service owner, not the client.
     auto response = Json::parse(post(chat));
     check(response["choices"][0]["message"]["content"] == "逆熵" &&
           response["choices"][0]["message"]["reasoning_content"] == "scratch", "reasoning boundary");

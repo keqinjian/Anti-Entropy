@@ -68,6 +68,8 @@ std::array<qwen::Completion,2> Runtime::run_duet(const std::array<qwen::Request,
 std::array<qwen::Completion,2> Runtime::pair(std::array<const qwen::Request*,2> requests,
                                            std::array<const qwen::Callbacks*,2> callbacks,
                                            DuetUsage* usage,Lead* lead) {
+    if (requests[0]->cpu_int8 || requests[1]->cpu_int8)
+        throw std::invalid_argument("CPU INT8 cannot run in a Flash duet");
     auto& state=*impl_;
     const auto& layout=state.layout;
     auto& source=lead ? lead->backbone : state.backbone;

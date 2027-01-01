@@ -345,7 +345,10 @@ Runtime::Runtime(const Model& m, const Host& h, const Limits& l, const Request& 
     : impl_(std::make_unique<Impl>(m, h, l, r, cb)) {}
 Runtime::~Runtime() = default;
 size_t Runtime::input_tokens(const Request& r) const { return encode(impl_->tokenizer, r).size(); }
-Completion Runtime::run(const Request& r, const Callbacks& cb) { return impl_->run(r, cb); }
+Completion Runtime::run(const Request& r, const Callbacks& cb) {
+    if (r.cpu_int8) throw std::invalid_argument("CPU INT8 requires Flash Next");
+    return impl_->run(r, cb);
+}
 
 Completion generate(const Model& model, const Host& host, const Limits& limits,
                     const Request& r, const Callbacks& cb) try {

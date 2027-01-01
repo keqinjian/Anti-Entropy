@@ -72,6 +72,8 @@ public:
     Runtime(const Model&,const Host&,const Limits&,const Profile* prior = nullptr);
     // The common Engine fixes placement at construction and loads eagerly.
     // A prior cold prefill can guide a new placement on the same devices.
+    // cpu_int8 is a load-time opt-in here; a later request cannot enable it.
+    // Lazy runtimes can change cpu_int8 between requests, discarding old state.
     Runtime(const Model&,const Host&,const Limits&,const qwen::Request&,const qwen::Callbacks&,
             const Profile* prior = nullptr);
     ~Runtime();
