@@ -1,5 +1,7 @@
 # Anti-Entropy · 逆熵
 
+**简体中文** · [English](README.en.md)
+
 C++20 / CUDA 本地推理引擎。可以混用不同型号的显卡，分别设置显存、内存和 CPU 核心上限。Studio 支持对话、部署和本机调优。外部客户端可接入 OpenAI Chat Completions 和 Responses 的[常用接口](docs/server.md#发送与取消)。
 
 **v0.1 技术预览** · Windows x64 · NVIDIA GPU
@@ -20,7 +22,9 @@ C++20 / CUDA 本地推理引擎。可以混用不同型号的显卡，分别设�
 
 ## 安装
 
-下载 [Windows 预编译包](https://github.com/keqinjian/Anti-Entropy/releases/download/v0.1.0-preview.6/Anti-Entropy-v0.1.0-preview.6-windows-x64.zip)，完整解压，双击 **`Install.cmd`**。源码包会在本机编译。首次使用可能需要联网，安装系统组件前会询问。
+下载 [Windows 预编译包（Preview 6）](https://github.com/keqinjian/Anti-Entropy/releases/download/v0.1.0-preview.6/Anti-Entropy-v0.1.0-preview.6-windows-x64.zip)，[核对发布文件](docs/release-security.md#verify-release)后完整解压，双击 **`Install.cmd`**。源码包会在本机编译。首次使用可能需要联网，安装系统组件前会询问。
+
+带有 **`Update.cmd`** 的版本可以双击它更新，也可以在 Studio 按 **Ctrl+K** 搜索「检查更新」。新版校验后安装在同级目录，旧版、权重和配置都会保留。
 
 首发模型为 **Qwen4 35B A3B**。首次打开 Studio，跟随「新手引导」一键下载或选择本地权重。默认使用 UD-Q6_K_XL。显存有限也可以试用 [UD-IQ3_XXS](docs/preview.md#iq3)，共 26.84 GiB，支持单卡单路和原生 MTP。顶部的「?」可以重新打开引导。
 

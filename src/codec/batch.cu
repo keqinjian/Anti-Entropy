@@ -1,4 +1,6 @@
 #include "batch.cuh"
+#include "quant_k.detail.cuh"
+#include "q5_dot.cuh"
 #include "gated.cuh"
 #include "q6x4.detail.cuh"
 #include "backends/warp.cuh"
@@ -7,6 +9,15 @@
 #include "matvec.detail.cuh"
 
 namespace ae::cuda {
+
+void volta_q5_qkvz(const void* w, const float* x, float* y, int n, float* scratch, cudaStream_t stream) {
+    using namespace detail::q5_dot;
+    auto* packed = reinterpret_cast<Input*>(scratch);
+    encode<<<dim3(8, n), 32, 0, stream>>>(reinterpret_cast<const float4*>(x), packed);
+    auto kernel = n == 2 ? project<2> : n == 3 ? project<3> : project<1>;
+    kernel<<<12288 / 8, dim3(32, 4), 0, stream>>>(static_cast<const detail::Q5*>(w), packed, y);
+}
+
 namespace {
 using namespace detail;
 
@@ -528,7 +539,8 @@ void multiply(Encoding type, const void* weights, const float* x, float* y,
             }
         }
         if (!offsets && n <= 4 && rows % 2 == 0 && cols % 32 == 0 &&
-            (!q6 || (cols == 2048 && rows >= 65536))) {
+            (!q6 || (cols == 2048 && rows >= 65536) ||
+             (cols == 4096 && rows == 2048 && (n == 2 || n == 3)))) {
             if (n == 2) return launch_small<2>(w, x, y, cols, rows, stream);
             if (n == 3) return launch_small<3>(w, x, y, cols, rows, stream);
             return launch_small<4>(w, x, y, cols, rows, stream);
@@ -539,10 +551,101 @@ void multiply(Encoding type, const void* weights, const float* x, float* y,
             launch<1>(w, x, y, cols, rows, n, offsets, order, slots, divisor, stream);
     });
 }
+struct alignas(32) Q5Panel {
+    unsigned lo[32];
+    unsigned char hi[32];
+    float2 factors[8];
+};
+
+static_assert(sizeof(Q5Panel)==q5_panel_bytes);
+
+__global__ void k_panel(const Q5* w,Q5Panel* panel) {
+    const int lane=threadIdx.x;
+    const int i=blockIdx.x*blockDim.y+threadIdx.y;
+    const auto& b=w[i];
+    auto& t=panel[i];
+    unsigned lo=0;
+    #pragma unroll
+    for (int p=0;p<4;++p) lo|=unsigned(b.qs[(p+1)*32+lane])<<(8*p);
+    t.lo[lane]=lo;
+    t.hi[lane]=b.qs[lane];
+    if (lane<8) {
+        const auto* s=b.scales;
+        const int g=lane;
+        int gain=g<4 ? s[g]&63 : (s[g+4]&15)+16*(s[g-4]>>6);
+        int bias=g<4 ? s[g+4]&63 : (s[g+4]>>4)+16*(s[g]>>6);
+        t.factors[g]={__half2float(b.d)*gain,-__half2float(b.m)*bias};
+    }
+}
+
+// Keep the original affine codes, K order and FP32 accumulation. A binary16
+// scale times a six-bit gain and a five-bit code fits the FP32 significand.
+template<int N>
+__global__ void k_verify(const Q5Panel* __restrict__ w,const float* __restrict__ x,
+                         float* __restrict__ y,int rows) {
+    const int lane=threadIdx.x,row=blockIdx.x*blockDim.y+threadIdx.y;
+    float sums[N]={};
+    #pragma unroll 2
+    for (int b=0;b<8;++b) {
+        const auto& block=w[row*8+b];
+        const unsigned lo=block.lo[lane],hi=block.hi[lane];
+        #pragma unroll
+        for (int p=0;p<8;++p) {
+            const float2 f=block.factors[p];
+            const unsigned code=((lo>>(p*4))&15)+16*((hi>>p)&1);
+            const float weight=fmaf(float(code),f.x,f.y);
+            #pragma unroll
+            for (int i=0;i<N;++i) sums[i]=fmaf(x[i*2048+b*256+32*p+lane],weight,sums[i]);
+        }
+    }
+    #pragma unroll
+    for (int i=0;i<N;++i) {
+        const float value=warp_sum(sums[i]);
+        if (!lane) y[i*rows+row]=value;
+    }
+}
 } // namespace
+
+void cache_q5(const void* w,void* dst,int rows,cudaStream_t stream) {
+    k_panel<<<rows,dim3(32,8),0,stream>>>(static_cast<const Q5*>(w),static_cast<Q5Panel*>(dst));
+}
+
+void verify_q5(const void* panel,const float* x,float* y,int rows,int n,cudaStream_t stream) {
+    auto kernel=n==3 ? k_verify<3> : n==2 ? k_verify<2> : k_verify<1>;
+    kernel<<<rows/4,dim3(32,4),0,stream>>>(static_cast<const Q5Panel*>(panel),x,y,rows);
+}
 
 void pack_q8_tiles(void* weights, int count, cudaStream_t stream) {
     pack_tile<<<count, dim3(32, 16), 0, stream>>>(static_cast<Q8*>(weights));
+}
+
+// Every warp converts one block. The odd magnitudes and the original
+// per-group scales are unchanged. No dequantization or fitting is needed.
+static __global__ void lift_iq3s(const IQ3S* src,IQ3P* dst) {
+    const int i=blockIdx.x*blockDim.y+threadIdx.y,lane=threadIdx.x;
+    const auto& b=src[i];
+    auto& t=dst[i];
+    if (lane==0) t.d=b.d;
+    if (lane<4) t.scales[lane]=b.scales[lane];
+    #pragma unroll
+    for (int h=0;h<2;++h) {
+        const int p=h*32+lane;
+        float gain;
+        unsigned signs;
+        const unsigned word=iq3_word(b,p/8,p%8,gain,signs);
+        unsigned packed=0;
+        #pragma unroll
+        for (int j=0;j<4;++j) {
+            const int mag=(word>>(8*j))&255;
+            const int v=(signs>>j)&1 ? -mag : mag;
+            packed|=((v+15)/2)<<(4*j);
+        }
+        reinterpret_cast<std::uint16_t*>(t.qs)[p]=packed;
+    }
+}
+
+void pack_iq3s_tiles(const void* src,void* dst,int blocks,cudaStream_t stream) {
+    lift_iq3s<<<blocks/8,dim3(32,8),0,stream>>>(static_cast<const IQ3S*>(src),static_cast<IQ3P*>(dst));
 }
 
 void pack_q6_tiles(void* weights, int count, int cols, cudaStream_t stream) {

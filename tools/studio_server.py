@@ -11,6 +11,7 @@ import platform
 import re
 import secrets
 import subprocess
+import sys
 import threading
 import time
 import webbrowser
@@ -18,7 +19,7 @@ import webbrowser
 if __package__:
     from . import studio_runtime as native, studio_bunny as tuning, studio_presets as library
     from . import doctor, studio_weights, studio_recommend, studio_calibration, studio_partition, studio_layout_trial
-    from . import studio_benchmark, studio_observatory, studio_optimization
+    from . import studio_benchmark, studio_observatory, studio_optimization, studio_update
 else:
     import studio_runtime as native
     import studio_bunny as tuning
@@ -31,16 +32,18 @@ else:
     import studio_benchmark
     import studio_observatory
     import studio_optimization
+    import studio_update
     import doctor
 
 
 API = "/api/studio/v1"
 MAX_REQUEST_BYTES = 2 << 20
+WINDOWS_UPDATE = sys.platform == "win32"
 PRESETS = {"save_config", "load_config", "delete_config", "import_config"}
 CHAT_OPTIONS = {"history", "incarnation", "reasoning_effort", "response_format", "temperature", "top_k", "top_p", "seed"}
 ACTIONS = PRESETS | {"refresh", "pick_weights", "check_weights", "calibrate", "recommend", "plan", "start", "drain", "resume", "unload", "load",
                      "stop", "shutdown", "chat", "cancel", "learning", "trial_plan", "trial", "layout_trial", "activate", "rollback",
-                     "benchmark", "community", "autonomy", "kernels"}
+                     "benchmark", "community", "autonomy", "kernels", "check_update", "install_update"}
 EMPTY_BUNNY = dict(revision=0, profile="default", can_rollback=False, trials=[])
 NO_MEASUREMENT = dict(source="none", gpus=[], rows=[])
 STOPPED = dict(status="stopped", port=None, model=None, active=0, queued=0, config=None, plan=None, incarnation=None)
@@ -99,6 +102,8 @@ class Studio:
         self.calibration = studio_calibration.Calibration(state, ae)
         self.observatory = studio_observatory.Observatory(state)
         self.optimizer = studio_optimization.Optimization(ae)
+        self.update_info = None
+        self.updater = None
         self.hints = []
         self.refresh(weights)
 
@@ -243,10 +248,11 @@ class Studio:
         with self.lock:
             svc, adviser = self.service, self.adviser
             task = {**self.task, "events": list(self.task["events"])} if self.task else None
-            caps = dict(self.caps, observatory=True, benchmark=studio_benchmark.eligible(self.config, self.plan))
+            caps = dict(self.caps, observatory=True, benchmark=studio_benchmark.eligible(self.config, self.plan),
+                        update=WINDOWS_UPDATE, update_running=self.update_running(), current_version=studio_update.ENGINE)
             state = dict(version=1, csrf=self.csrf, capabilities=caps, host=self.host, hardware=self.hardware,
                          community=self.observatory.status, optimization=self.optimizer.state(self),
-                         download=self.download.snapshot(),
+                         download=self.download.snapshot(), update=self.update_info,
                          devices=self.devices, config=self.config, plan=self.plan, trial_plan=self.trial_plan,
                          codec_baseline=self.codec_baseline, command=self.command if self.plan else None,
                          service=STOPPED, requests=[], recent=[], at_ms=None, token_sequence=None,
@@ -312,7 +318,8 @@ class Studio:
     def cancel(self, target):
         with self.lock:
             task = self.task
-            if task and task["id"] == target and task["action"] in ("trial", "layout_trial", "benchmark", "kernels") and task["status"] == "running":
+            if (task and task["id"] == target and task["status"] == "running"
+                    and task["action"] in ("calibrate", "trial", "layout_trial", "benchmark", "kernels")):
                 self.observer.cancel()
                 task["message"] = "正在结束本次校准"
                 return target
@@ -525,9 +532,48 @@ class Studio:
             if action == "chat" and self.task["result"] and self.task["result"].get("thinking"):
                 self.task["result"] = dict(self.task["result"], thinking=False)
 
+    def update_running(self):
+        return self.updater is not None and self.updater.poll() is None
+
+    def manage_update(self, action, data):
+        if not WINDOWS_UPDATE:
+            raise Error("update_unavailable", "一键更新仅支持 Windows。")
+        if self.update_running():
+            raise Error("update_running", "更新窗口已打开，请在该窗口查看进度。")
+        fields = {"action"} if action == "check_update" else {"action", "version"}
+        if data.keys() - fields:
+            raise Error("update_options", "更新仅支持官方发布版本。")
+        if action == "check_update":
+            with self.lock:
+                self.update_info = None
+            self.emit("正在检查 GitHub 官方发布版本")
+            release = studio_update.check()
+            info = {key: release[key] for key in ("current", "latest", "available", "size_bytes", "installed", "message")}
+            with self.lock:
+                self.update_info = info
+            return info
+
+        # Only launch the release shown in this session. The updater verifies it again.
+        info = self.update_info
+        if not info or not info["available"] or data.get("version") != info["latest"]:
+            raise Error("update_required", "请先检查更新，确认有可用的新版本。")
+        command = [sys.executable, "-B", "-E", "-S", "-X", "utf8", studio_update.__file__,
+                   "--install", info["latest"], "--pause"]
+        try:
+            updater = subprocess.Popen(command, cwd=native.ROOT, env=native.environment(),
+                                       creationflags=subprocess.CREATE_NEW_CONSOLE)
+        except OSError:
+            raise Error("update_launch", "无法打开更新窗口，请在安装目录双击 Update.cmd。") from None
+        with self.lock:
+            self.updater = updater
+            self.update_info = None
+        return dict(launched=True, version=info["latest"])
+
     def perform(self, action, data):
         if action in PRESETS:
             return self.preset(action, data)
+        if action in ("check_update", "install_update"):
+            return self.manage_update(action, data)
         if action == "pick_weights":
             self.emit("请在本机选择权重文件或分片目录")
             return dict(weights=native.pick_weights(data.get("kind"), self.observer))
@@ -580,7 +626,7 @@ class Studio:
         if action == "calibrate":
             cfg = native.configuration(data.get("config"), self.host, self.devices, require_weights=False)
             self.emit("正在测量显存、计算与主存传输速度")
-            profile = self.calibration.measure(self.host, self.devices, cfg)
+            profile = self.calibration.measure(self.host, self.devices, cfg, self.observer)
             with self.lock:
                 self.set_hardware(cfg, profile)
                 self.trial_plan = None
@@ -614,7 +660,7 @@ class Studio:
             profile = self.measurements(cfg)
             if not profile["rows"] or profile["cores"] != cfg["cores"]:
                 self.emit("正在标定本次跑分使用的显卡")
-                profile = self.calibration.measure(self.host, self.devices, cfg)
+                profile = self.calibration.measure(self.host, self.devices, cfg, self.observer)
             with self.lock:
                 self.set_hardware(cfg, profile)
             result = studio_benchmark.run(self, cfg, changed_layout)

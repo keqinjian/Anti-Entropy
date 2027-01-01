@@ -174,7 +174,7 @@ void report_plan(const qwen::Plan& p,const qwen::Request& r,const Selection& sel
 #ifdef AE_SERVER
               << ",\"project_draft\":" << (selection.project_draft?"true":"false")
 #endif
-              << ",\"matmul\":" << quote(matmul_name(p.matmul))
+              << ",\"matmul\":" << quote(p.cpu_int8 ? "cpu-int8" : matmul_name(p.matmul))
               << ",\"boost_matmul\":" << (boost ? quote(matmul_name(*boost)) : "null")
               << ",\"codec_policy\":" << quote(codec_policy_name(p.codec_policy))
               << ",\"handoff\":" << quote(codec::transfer_name(p.handoff))
@@ -257,7 +257,8 @@ void report_plan(const qwen::Plan& p,const qwen::Request& r,const Selection& sel
     if (std::ranges::any_of(p.stages,[](auto& stage){return stage.cold_bytes!=0;}))
         out<<",\"expert_probe\":\""<<(flash::matches(model) || p.mixed ? "iq3" : "q6")<<"\"";
     if (bonsai::is_27b(model)) out<<",\"has_nextn\":"<<(bonsai::has_nextn(model)?"true":"false");
-    if (flash::matches(model)) out<<",\"flash_parallel_decode\":"<<(p.flash_parallel_decode?"true":"false");
+    if (flash::matches(model)) out<<",\"flash_parallel_decode\":"<<(p.flash_parallel_decode?"true":"false")
+                                <<",\"cpu_int8\":"<<(p.cpu_int8?"true":"false");
 #ifdef AE_SERVER
     if (selection.flash_duet)
         out<<",\"flash_duet\":"<<(duet.host_bytes ? "true" : "false")
@@ -466,6 +467,7 @@ int serve_model(std::chrono::steady_clock::time_point load_start,
     options.image_tokens=image_tokens;
     options.effort=settings.effort;
     options.matmul=settings.matmul;
+    options.cpu_int8=settings.cpu_int8;
     options.sampling=settings.sampling;
     if (!reader.empty() && limits.cores<2) throw std::invalid_argument("the vision reader requires two CPU cores");
     options.on_ready=[](int p) { std::cerr << "{\"listening\":\"127.0.0.1\",\"port\":" << p << "}\n"; };
@@ -667,7 +669,7 @@ int run(const std::vector<std::string>& args) {
 #ifdef AE_SERVER
                      "ae control status|requests|stats|totals|cancel ID|drain|resume|unload|load|reload [--port 8080] [--wait 30]\n"
                      "ae control try-unload [--port 8080] (only after 90 seconds idle)\n"
-                     "ae serve DIR (--gpu ID [--gpu ID ...] | --cpu) [--stage-cut N ... | --prefill-helper [--prefill-cut N ...] | --flash-profile FILE] [--plan] [--port 8080] [--parallel 1..8] [--kv-pool-tokens N] [--batch-decode|--no-batch-decode] [--batch-verify] [--prefill-slice 64] [--model ALIAS] [--no-prefix-cache|--no-prefix-share] (requires AE_API_KEY)\n"
+                     "ae serve DIR (--gpu ID [--gpu ID ...] | --cpu [--cpu-int8]) [--stage-cut N ... | --prefill-helper [--prefill-cut N ...] | --flash-profile FILE] [--plan] [--port 8080] [--parallel 1..8] [--kv-pool-tokens N] [--batch-decode|--no-batch-decode] [--batch-verify] [--prefill-slice 64] [--model ALIAS] [--no-prefix-cache|--no-prefix-share] (requires AE_API_KEY)\n"
                      "  [--bunny-state DIR | --bunny-trial default|compact|wide|wide-cache|no-draft|primary|primary-cache|prefill-helper|codec-residency|codec-representation|codec-joint] (1-2 GPUs, Qwen4, strict)\n"
                      "  [--bunny-trial v2[:key=value,...]] (bunny-service-v2: --plan lists actions; Qwen4 strict/boost, Flash Next strict or SM89 + SM89/SM70 RT boost, Bonsai strict)\n"
                      "  In Bunny v2, --kv-format fit|fit-i8|prefix8|adaptive permits the matching kv action. Omit kv for the f32 control.\n"
@@ -693,7 +695,7 @@ int run(const std::vector<std::string>& args) {
                      "  [--handoff serial|piped|packed|adaptive] (GPU state transfer via the existing host bridge)\n"
                      "  [--effort off|low|high|xhigh] [--max-tokens 64] [--context 2048] [--window 256] [--residency auto|prefix|lru] [--cpu-experts 0..8] [--mtp auto|0..4] [--lookup 0.." << qwen::lookup_limit << " (Qwen4 replay 0..8, Bonsai 27B 0..31)] [--replay-reject]\n"
                      "  [--ple compact|expanded] [--ple-source auto|file|map] [--graph|--eager] [--trace | --trace-input] [--trace-output] [--cpu-sampling] [--temperature 0] [--top-k N] [--top-p P] [--seed N]\n"
-                     "ae run DIR (--cpu | --gpu ID [--gpu ID ...] [--split N]) [--cores 4] [--ram-mib N] [--context N] [--window N] [--plan | --prompt TEXT | --prompt-file FILE | --tokens 123,456] [--plain] (Flash Next Q8G)\n"
+                     "ae run DIR (--cpu | --gpu ID [--gpu ID ...] [--split N]) [--cores 4] [--ram-mib N] [--context N] [--window N] [--plan | --prompt TEXT | --prompt-file FILE | --tokens 123,456] [--plain] [--cpu-int8] (experimental CPU FFN/output) (Flash Next Q8G)\n"
                      "  [--flash-profile FILE] (Flash Next multi-GPU calibration, no --split)\n"
                      "ae bench flash DIR [--layer 0..47] [--rows 1..16] [--cores 4]\n"
                      "ae bench ple DIR [--prompt TEXT] [--gpu ID]\n"
@@ -777,6 +779,7 @@ int run(const std::vector<std::string>& args) {
         }
 #endif
         if (key=="--cpu" && execute) cpu=true;
+        else if (key=="--cpu-int8" && execute) request.cpu_int8=true;
         else if (key=="--flash-turn-cache" && execute) request.flash_turn_cache=true;
         else if (key=="--flash-checkpoint-mib" && execute) {
             request.flash_checkpoint_bytes=mib();
@@ -873,6 +876,8 @@ int run(const std::vector<std::string>& args) {
         else if (key.starts_with("-")) throw std::runtime_error("unknown option: "+key);
         else paths.emplace_back(std::filesystem::u8path(key));
     }
+    if (request.cpu_int8 && (!cpu || !limits.gpus.empty()))
+        throw std::invalid_argument("--cpu-int8 requires --cpu and no GPUs");
     if (cpu && (!limits.gpus.empty() || !selection.goal.empty()))
         throw std::invalid_argument("Flash CPU inference cannot use --gpu or --goal");
     if (execute && !cpu && limits.gpus.empty())
@@ -898,8 +903,7 @@ int run(const std::vector<std::string>& args) {
         load_progress::prepare();
     }
 #endif
-    auto host=probe(limits.gpus);
-    if (limits.cores<=host.cores) limit_cores(limits.cores,!limits.gpus.empty());
+    auto host=probe_limited(limits.gpus,limits.cores);
     if (flash_bench) {
         if (limits.cores>host.cores || std::min(limits.ram,host.free_ram)<128*MiB)
             throw std::invalid_argument("check CPU budget and allow 128 MiB RAM for Flash FFN");
@@ -977,6 +981,9 @@ int wmain(int argc,wchar_t** argv) try {
 int main(int argc,char** argv) try {
     return run({argv+1,argv+argc});
 #endif
+} catch (const ae::qwen::LoadCancelled& e) {
+    std::cerr << "ae: " << e.what() << '\n';
+    return 130;
 } catch (const std::exception& e) {
     std::cerr << "ae: " << e.what() << '\n';
     return 2;

@@ -1,11 +1,15 @@
 #include "flash/layers.hpp"
 #include "flash/matrix.hpp"
+#include "flash/matrix_int8.hpp"
+#include "flash/runtime_state.hpp"
 #include "flash/panel_plan.hpp"
 #include "flash/slots.hpp"
 #include "codec/expert_admission.hpp"
 #include "planner/expert_quote.hpp"
 #include "planner/stage_cost.hpp"
 
+#include <chrono>
+#include <fstream>
 #include <iostream>
 #include <map>
 
@@ -281,7 +285,130 @@ static bool check_host_split() {
     return slots.lookup(13)<0 && slots.lookup(4)<0;
 }
 
+static bool check_cpu_int8_policy() {
+    using namespace ae;
+    using namespace ae::flash;
+    using namespace ae::flash::detail;
+    if (qwen::Request{}.cpu_int8 || qwen::Plan{}.cpu_int8) return false;
+    qwen::Plan strict{};
+    strict.window=16;
+    strict.context=128;
+    strict.prefix_cache=true;
+    auto packed=strict;
+    packed.cpu_int8=true;
+    if (!reusable_layout(strict,strict,16) || !reusable_layout(packed,packed,16) ||
+        reusable_layout(strict,packed,16) || reusable_layout(packed,strict,16)) return false;
+    packed.window=8;
+    auto wide=packed;
+    wide.window=16;
+    if (!reusable_layout(wide,packed,16)) return false;
+    // Use the public lazy SDK before opening model files. Conflicting
+    // devices must be rejected even if the model catalog is not available.
+    Host host{};
+    host.cores=4;
+    Limits limits;
+    limits.gpus={0};
+    Model model{};
+    qwen::Request request;
+    request.cpu_int8=true;
+    request.plan_only=true;
+    auto rejects=[&](const Limits& budget,const char* reason) {
+        try { Runtime(model,host,budget).run(request); }
+        catch (const std::invalid_argument& e) {
+            return std::string_view(e.what()).find(reason)!=std::string_view::npos;
+        }
+        return false;
+    };
+    if (!rejects(limits,"CPU-only")) return false;
+    limits.gpus.clear();
+    return int8_supported() || rejects(limits,"AVX2");
+}
+
+static bool check_cpu_int8_ffn() {
+    using namespace ae;
+    using namespace ae::flash;
+    using namespace ae::flash::detail;
+    if (!int8_supported()) return true; // Portable baseline still uses FP32.
+    // A compact synthetic file exercises the real grouped reader, mixed
+    // codecs, gate/up/down and shared/routed jobs. Zero router scores select
+    // IDs 0..9 deterministically; no other expert is needed by this fixture.
+    // The in-memory catalog describes full bank geometry, but physically
+    // stores just these slices. It is not a loadable whole model.
+    const auto path=std::filesystem::temp_directory_path()/
+        ("ae-flash-int8-ffn-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    struct Cleanup {
+        std::filesystem::path path;
+        ~Cleanup(){std::error_code ec;std::filesystem::remove(path,ec);}
+    } cleanup{path};
+    Model model{};
+    auto& part=model.parts.emplace_back();
+    part.path=path;
+    part.meta={{"general.architecture","qwen4exp"},{"qwen4exp.expert_used_count","10"}};
+    const std::uint64_t router_bytes=2ull*width*experts, gain_bytes=2ull*width;
+    const std::uint64_t slice_bytes=std::uint64_t(width)*hidden/32*34;
+    const std::uint64_t bank_offset=router_bytes+gain_bytes;
+    const std::uint64_t shared_bf16=bank_offset+active*slice_bytes;
+    {
+        std::ofstream out(path,std::ios::binary);
+        std::vector<Byte> zeros(bank_offset);
+        out.write(reinterpret_cast<const char*>(zeros.data()),zeros.size());
+        std::vector<Byte> data(slice_bytes);
+        for (std::size_t i=0;i<data.size();i+=34) {
+            data[i]=0;
+            data[i+1]=0x24; // fp16 0.015625
+            for (unsigned j=0;j<32;++j) data[i+2+j]=Byte(int(j%15)-7);
+        }
+        for (unsigned i=0;i<active;++i)
+            out.write(reinterpret_cast<const char*>(data.data()),data.size());
+        // One shared expert projection falls back to its BF16 path.
+        std::vector<std::uint16_t> bf(std::uint64_t(width)*hidden,0x3d80);
+        out.write(reinterpret_cast<const char*>(bf.data()),bf.size()*sizeof(bf[0]));
+        if (!out) return false;
+    }
+    const std::string p="blk.0.ffn_";
+    part.tensors={
+        {p+"gate_inp.weight",{width,experts},"BF16",0,router_bytes},
+        {p+"gate_inp_shexp.weight",{width},"BF16",router_bytes,gain_bytes},
+        {p+"gate_exps.weight",{width,hidden,experts},"Q8_0",bank_offset,slice_bytes*experts},
+        {p+"up_exps.weight",{width,hidden,experts},"Q8_0",bank_offset,slice_bytes*experts},
+        {p+"down_exps.weight",{hidden,width,experts},"Q8_0",bank_offset,slice_bytes*experts},
+        {p+"gate_shexp.weight",{width,hidden},"Q8_0",bank_offset,slice_bytes},
+        {p+"up_shexp.weight",{width,hidden},"BF16",shared_bf16,2ull*width*hidden},
+        {p+"down_shexp.weight",{hidden,width},"Q8_0",bank_offset,slice_bytes}
+    };
+    Floats input(3*width);
+    for (unsigned i=0;i<input.size();++i)
+        input[i]=.01f*(int(i%29)-14)+.02f*std::sin(float(i));
+    Workers one(1),three(3);
+    const auto strict=ExpertGroup(model,one).run(0,input);
+    const auto packed=ExpertGroup(model,one,true).run(0,input);
+    const auto parallel=ExpertGroup(model,three,true).run(0,input);
+    if (strict.picks.size()!=packed.picks.size() || strict.output.size()!=packed.output.size() ||
+        packed.output!=parallel.output || strict.output==packed.output ||
+        packed.unique_experts!=active || packed.router_bytes!=strict.router_bytes) return false;
+    for (unsigned i=0;i<strict.picks.size();++i)
+        if (strict.picks[i].expert!=packed.picks[i].expert ||
+            strict.picks[i].weight!=packed.picks[i].weight ||
+            packed.picks[i].expert!=parallel.picks[i].expert ||
+            packed.picks[i].weight!=parallel.picks[i].weight) return false;
+    double error=0,norm=0;
+    for (unsigned i=0;i<strict.output.size();++i) {
+        const double v=strict.output[i],d=double(packed.output[i])-v;
+        error+=d*d;
+        norm+=v*v;
+    }
+    if (!(norm>0 && error<.01*norm)) {
+        std::cerr<<"Synthetic FFN relative L2 "<<std::sqrt(error/norm)<<"\n";
+        return false;
+    }
+    return true;
+}
+
 int main() {
+    if (!check_cpu_int8_policy() || !check_cpu_int8_ffn()) {
+        std::cerr<<"Flash CPU INT8 integration mismatch\n";
+        return 1;
+    }
     if (!check_iq_policy()) {
         std::cerr<<"Flash IQ precision policy mismatch\n";
         return 1;

@@ -11,6 +11,7 @@ class BinaryFile {
     friend class ReadView;
     std::FILE* fp_{};
     uint64_t pos_=0;
+    bool positioned_=true;
 public:
     explicit BinaryFile(const std::filesystem::path& path) {
 #ifdef _WIN32
@@ -25,16 +26,26 @@ public:
     ~BinaryFile() { std::fclose(fp_); }
 
     void read(uint64_t offset,void* dst,size_t bytes) {
-        if (pos_!=offset) {
+        if (!positioned_ || pos_!=offset) {
+            if (!positioned_) std::clearerr(fp_);
 #ifdef _WIN32
             int status=_fseeki64(fp_,offset,SEEK_SET);
 #else
             int status=fseeko(fp_,offset,SEEK_SET);
 #endif
-            if (status) throw std::runtime_error("weight seek failed");
+            if (status) {
+                positioned_=false;
+                throw std::runtime_error("weight seek failed");
+            }
         }
-        if (std::fread(dst,1,bytes,fp_)!=bytes) throw std::runtime_error("short weight read");
+        if (std::fread(dst,1,bytes,fp_)!=bytes) {
+            // A partial read advances the underlying cursor and can set EOF.
+            // The next request must clear the error and seek even at pos_.
+            positioned_=false;
+            throw std::runtime_error("short weight read");
+        }
         pos_=offset+bytes;
+        positioned_=true;
     }
 };
 }

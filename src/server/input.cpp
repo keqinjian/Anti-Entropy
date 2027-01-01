@@ -172,7 +172,7 @@ qwen::Message message(const Json& m, Call& call) {
             invalid("Text annotations are unavailable.");
         for (auto key : {"reasoning_content", "reasoning", "reasoning_text"}) {
             if (!provided(m, key) || m.at(key) == "") continue;
-            if (!result.reasoning.empty() && result.reasoning != m.at(key))
+            if (!result.reasoning.empty() && Json(result.reasoning) != m.at(key))
                 invalid("Conflicting assistant reasoning fields.");
             result.reasoning = m.at(key).get<std::string>();
         }

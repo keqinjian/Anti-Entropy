@@ -6,6 +6,13 @@ namespace {
 namespace iq {
 using namespace detail;
 
+// A packed IQ3_S nibble u represents the signed odd value 2*u-15.
+// Insert 2*u at 2^23 (ULP = 1) to convert it without an integer cast.
+__device__ __forceinline__ float packed_value(unsigned u, float gain) {
+    const unsigned bits = 0x4b000000u | ((u & 15u) << 1);
+    return (__uint_as_float(bits) - 8388623.f) * gain;
+}
+
 // Keep matvec's 32-lane dot order. Four IQ3 planes have 32 quartets:
 // look each one up once and move its four codes to their consuming lanes.
 template<class T>
@@ -26,6 +33,12 @@ __device__ __forceinline__ void expand(const T& block, float (&w)[8]) {
                 const float scale = __shfl_sync(~0u, gain, 8 * j);
                 w[first + j] = iq3_value(q & 127, scale, q >> 7, 0);
             }
+        }
+    } else if constexpr (std::is_same_v<T, IQ3P>) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const unsigned u = block.qs[16 * j + lane / 2] >> (4 * (lane & 1));
+            w[j] = packed_value(u, iq3_gain(block, j));
         }
     } else {
         #pragma unroll
@@ -85,6 +98,14 @@ __device__ __forceinline__ float4 quartet(const T& block, int half) {
         return (__uint_as_float(code) - 8388736.f) * gain;
     };
     return make_float4(value(0),value(1),value(2),value(3));
+}
+
+__device__ __forceinline__ float4 quartet(const IQ3P& block, int half) {
+    const int q = 32 * half + threadIdx.x;
+    const unsigned u = reinterpret_cast<const std::uint16_t*>(block.qs)[q];
+    const float gain = iq3_gain(block, q / 8);
+    return make_float4(packed_value(u, gain), packed_value(u >> 4, gain),
+                       packed_value(u >> 8, gain), packed_value(u >> 12, gain));
 }
 
 __device__ __forceinline__ float accumulate4(float dot, float4 c, float4 x) {
@@ -228,7 +249,8 @@ void direct_iq(Encoding type, const void* weights, const void* up, const float* 
         const int stride = slot_bytes ? slot_bytes : 4096 * int(sizeof(T));
         auto kernel = iq::verify<T,gate,false>;
         int channels = 4;
-        if constexpr (std::is_same_v<T,detail::IQ3S> || std::is_same_v<T,detail::IQ3XXS>) {
+        if constexpr (std::is_same_v<T,detail::IQ3S> || std::is_same_v<T,detail::IQ3XXS> ||
+                      std::is_same_v<T,detail::IQ3P>) {
             if (quartets) {
                 kernel = iq::verify<T,gate,true>;
                 channels = 8;
@@ -242,10 +264,12 @@ void direct_iq(Encoding type, const void* weights, const void* up, const float* 
     if (up) {
         if (type == Encoding::IQ3_XXS) return run(detail::IQ3XXS{}, std::true_type{});
         if (type == Encoding::IQ3_S) return run(detail::IQ3S{}, std::true_type{});
+        if (type == Encoding::IQ3_P) return run(detail::IQ3P{}, std::true_type{});
         throw std::invalid_argument("unexpected IQ gate/up encoding");
     }
     switch (type) {
         case Encoding::IQ3_S: return run(detail::IQ3S{}, std::false_type{});
+        case Encoding::IQ3_P: return run(detail::IQ3P{}, std::false_type{});
         case Encoding::IQ4_XS: return run(detail::IQ4XS{}, std::false_type{});
         case Encoding::Q4_K: return run(detail::Q4{}, std::false_type{});
         default: throw std::invalid_argument("unexpected short IQ expert format");
@@ -268,6 +292,7 @@ void grouped_iq(Encoding type, const void* weights, const float* x, float* y,
     switch (type) {
         case Encoding::IQ3_XXS: return launch(detail::IQ3XXS{});
         case Encoding::IQ3_S:   return launch(detail::IQ3S{});
+        case Encoding::IQ3_P:   return launch(detail::IQ3P{});
         case Encoding::IQ4_XS:  return launch(detail::IQ4XS{});
         case Encoding::Q4_K:    return launch(detail::Q4{});
         default: throw std::invalid_argument("unsupported mixed Qwen4 expert encoding");

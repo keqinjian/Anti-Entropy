@@ -32,8 +32,8 @@ def qwen4_readiness(host, devices, variant="q6_k_xl"):
         if budget >= 24 * 1024:
             return dict(status="ok", message="IQ3_XXS 推荐单卡 Boost，优先保留专家全驻留和 MTP。预览会核对实际可用显存。")
         if budget >= 16 * 1024:
-            return dict(status="ok", message="IQ3_XXS 建议先用单卡 Boost。16 GiB 显卡通常要把部分专家放在主存，预览时可查看用量。")
-        return dict(status="warning", message="IQ3_XXS 在小显存单卡上采用实验性分层。建议先用节省资源档，核对专家缓存和主存余量。")
+            return dict(status="ok", message="IQ3_XXS 建议先试单卡 Boost。部分专家留在主存时，可在推荐页比较 GPU 直读方案。")
+        return dict(status="warning", message="IQ3_XXS 在小显存单卡上采用实验性分层。先比较「速度优先」和「节省资源」，预览 GPU 直读时请核对锁页上限。")
     if largest < 8 * 2**30 - 64 * 2**20:
         return dict(status="warning", message="最大单卡不足 8 GiB，低于本次 7 GiB 预算另留桌面余量的测试范围。请先确认多卡或主存方案。")
     if largest < 30 * 2**30:
@@ -167,6 +167,11 @@ def _memory(mib):
     return f"{mib // 1024} GiB" if mib % 1024 == 0 else f"{mib:,} MiB"
 
 
+def _pin_room(host):
+    # Keep the same desktop headroom as native.defaults before suggesting large pins.
+    return ((host.get("available_bytes") or 0) >> 20) - 6144
+
+
 def _fast(base, sm, host, sample, plan):
     # CUDA may report a nominal 8/16/24 GiB card a few MiB short. Only round
     # for recipe selection. The allocator always receives the actual grant.
@@ -202,9 +207,8 @@ def _fast(base, sm, host, sample, plan):
             return (dict(base, cores=min(8, cores), ram_mib=total, pinned_mib=locked,
                          codec_policy="mapped", inference=opts),
                     f"{cost}GPU 直读专家。{assist}{_memory(total)} RAM 已含 {_memory(locked)} 锁页额度。", None)
-        # Keep the same desktop headroom as native.defaults before suggesting large pins.
         pin_offer = None
-        available = ((host.get("available_bytes") or 0) >> 20) - 6144
+        available = _pin_room(host)
         if not direct:
             note = "本机分批上传更合适，可减少锁页内存占用。"
         elif available < total:
@@ -305,15 +309,22 @@ def preview_iq3(offer, balanced, mode, preview, *, pin_limit=0):
     plan = chosen.plan
     # Price only this GGUF's actual cold tail. An explicit pin grant can cover
     # the input table and these experts, without borrowing the Q6 thresholds.
-    cold = plan.get("host_weights", 0)
-    if mode and pin_limit >= 512 and cold and plan.get("matmul") == mode and not bunny_placement.resident(plan):
-        budget = min(pin_limit, cfg["ram_mib"], ceil(cold / (1 << 20)) + 512)
-        if budget >= ceil(cold / (1 << 20)):
+    cold = ceil(plan.get("host_weights", 0) / (1 << 20))
+    if mode and pin_limit and cold and plan.get("matmul") == mode and not bunny_placement.resident(plan):
+        target = cold + 512
+        budget = min(pin_limit, cfg["ram_mib"], target)
+        if budget >= max(512, cold):
             direct = _optional(dict(cfg, pinned_mib=budget, codec_policy="mapped",
                                     inference=dict(options, mtp="auto", lookup=0)), preview)
             if (direct and direct.plan.get("graph") and not _regression(plan, direct.plan)
                     and direct.plan.get("expert_cache_bytes", 0) >= plan.get("expert_cache_bytes", 0)):
                 chosen, plan = direct, direct.plan
+        # Only an explicit second preview may use a higher pin limit. Retain
+        # the RAM grant including the loader's 256 MiB host reserve.
+        if chosen.config["codec_policy"] != "mapped" and pin_limit < target:
+            room = min(cfg["ram_mib"], _pin_room(getattr(chosen, "host", {})))
+            if target + 256 <= room:
+                offer = dict(offer, pin_offer=dict(ram_mib=cfg["ram_mib"], pinned_mib=target))
     note = f"IQ3_XXS · 单卡 GPU {chosen.config['gpus'][0]['gpu']}。" + _summary(plan)
     if plan.get("mapped_expert_bytes"):
         note += f'GPU 直读 {plan["mapped_expert_bytes"] / GIB:.2f} GiB 压缩专家，关闭原文查找。'

@@ -125,11 +125,20 @@ struct Dot16 {
     // the exact integer dot instead of scaling the two K16 fragments.
     __device__ __forceinline__ void add32(int4 a,Group16 u,Group16 v) {
 #if __CUDA_ARCH__ >= 800
-        int4 p;
-        asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
-            "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%10,%10,%10};"
-            : "=r"(p.x),"=r"(p.y),"=r"(p.z),"=r"(p.w)
-            : "r"(a.x),"r"(a.y),"r"(a.z),"r"(a.w),"r"(u.bits),"r"(v.bits),"r"(0));
+        int4 p{};
+        if constexpr (eight) {
+            asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 "
+                "{%0,%1},{%2},{%3},{%4,%4};"
+                : "=r"(p.x),"=r"(p.y) : "r"(a.x),"r"(u.bits),"r"(0));
+            asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 "
+                "{%0,%1},{%2},{%3},{%0,%1};"
+                : "+r"(p.x),"+r"(p.y) : "r"(a.z),"r"(v.bits));
+        } else {
+            asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%10,%10,%10};"
+                : "=r"(p.x),"=r"(p.y),"=r"(p.z),"=r"(p.w)
+                : "r"(a.x),"r"(a.y),"r"(a.z),"r"(a.w),"r"(u.bits),"r"(v.bits),"r"(0));
+        }
         sum[0]+=p.x*u.even;
         sum[1]+=p.y*u.odd;
         sum[2]+=p.z*u.even;
@@ -196,7 +205,9 @@ struct Q6Words {
 // Keep both in registers. A full 256-column dot stays below 2^28, including
 // the negative codes and signed gains of IQ4_XS.
 template<class T>
-inline constexpr bool indexed_bank=std::is_same_v<T,IQ3XXS> || std::is_same_v<T,IQ3S> ||
+inline constexpr bool iq3_scaled=std::is_same_v<T,IQ3S> || std::is_same_v<T,IQ3P>;
+template<class T>
+inline constexpr bool indexed_bank=std::is_same_v<T,IQ3XXS> || iq3_scaled<T> ||
                                    std::is_same_v<T,IQ4XS> || std::is_same_v<T,Q4>;
 
 template<class T>
@@ -226,28 +237,50 @@ __device__ __forceinline__ float affine_sum(const Q4& b,const float* sums) {
 template<class T>
 __device__ __forceinline__ int iq_scale(const T& b,int g) {
     if constexpr (std::is_same_v<T,IQ3XXS>) return 1+2*(b.tags[2*g+1]>>12);
-    else if constexpr (std::is_same_v<T,IQ3S>) return 1+2*((b.scales[g/2]>>(4*(g&1)))&15);
+    else if constexpr (iq3_scaled<T>) return 1+2*((b.scales[g/2]>>(4*(g&1)))&15);
     else return ((b.low[g/2]>>(4*(g&1)))&15)+16*((b.high>>(2*g))&3)-32;
+}
+
+// Four immediate words hold the full IQ4 alphabet. Two byte permutes
+// select four codes in parallel, and index bit 3 selects the upper table.
+template<int base>
+inline constexpr unsigned iq4_table=(flash::grid::iq4[base]&255u) |
+    ((flash::grid::iq4[base+1]&255u)<<8) | ((flash::grid::iq4[base+2]&255u)<<16) |
+    ((flash::grid::iq4[base+3]&255u)<<24);
+
+__device__ __forceinline__ unsigned iq4_quartet(const IQ4XS& b,int g,int q) {
+    const auto packed=reinterpret_cast<const unsigned*>(b.qs+16*g)[q&3];
+    const unsigned keys=(packed>>(q&4))&0x0f0f0f0fu;
+    const unsigned idx=__byte_perm(keys|(keys>>4),0,0x4420);
+    const unsigned lo=__byte_perm(iq4_table<0>,iq4_table<4>,idx&0x7777);
+    const unsigned hi=__byte_perm(iq4_table<8>,iq4_table<12>,idx&0x7777);
+    const unsigned mask=__byte_perm(0,~0u,(idx>>1)&0x4444);
+    return (lo&~mask)|(hi&mask);
+}
+
+__device__ __forceinline__ unsigned iq3_signed(unsigned bits,unsigned signs) {
+    // IQ3 magnitudes fit in seven bits. Bias each signed byte by
+    // 128 so the four independent negations cannot borrow.
+    const unsigned high=((signs&15)*0x10204080u)&0x80808080u;
+    const unsigned mask=high-(high>>7);
+    return ((bits^mask)-mask+0x80808080u)^0x80808080u;
 }
 
 template<class T>
 __device__ __forceinline__ unsigned iq_codes(const T& b,int g,int q) {
-    if constexpr (std::is_same_v<T,Q4>) {
+    if constexpr (std::is_same_v<T,IQ3P>) {
+        return iq3_bytes(b,g,q)^0x80808080u;
+    } else if constexpr (std::is_same_v<T,Q4>) {
         const auto bits=reinterpret_cast<const unsigned*>(b.qs)[8*(g/2)+q];
         const auto lo=(bits>>(4*(g&1)))&0x0f0f0f0fu;
         return (lo+0x78787878u)^0x80808080u;
     } else if constexpr (std::is_same_v<T,IQ4XS>) {
-        unsigned bits=0;
-        #pragma unroll
-        for (int i=0;i<4;++i)
-            bits|=(unsigned(iq4_code(b.qs+16*g,4*q+i))&255)<<(8*i);
-        return bits;
+        return iq4_quartet(b,g,q);
     } else {
         float unused;
         unsigned signs;
         const unsigned bits=iq3_word(b,g,q,unused,signs);
-        const unsigned flip=((((signs&15)*0x10204080u)&0x80808080u)>>7)*255u;
-        return __vsub4(bits^flip,flip);
+        return iq3_signed(bits,signs);
     }
 }
 
@@ -375,7 +408,7 @@ __device__ __forceinline__ void joint_product(
                         const int p=(8*h+j+(lane/height)%2)^(lane%8);
                         auto& dot=dots[d][i];
                         const auto a4=fragments<eight>(&codes[d][a][p]);
-                        if constexpr (indexed_bank<Bank> && !eight) dot.add32(a4,u,v);
+                        if constexpr (indexed_bank<Bank>) dot.add32(a4,u,v);
                         else dot.add(a4,u,v);
                     }
                 }
@@ -511,6 +544,7 @@ __global__ __launch_bounds__(32*W,2) void grouped_int8(
 #endif
 }
 
+#include "codec/routed_iq_gate.cuh"
 #include "codec/routed_reduce.cuh"
 
 // A single projection or a gate/up pair shares the same input pack.
@@ -590,10 +624,24 @@ void ExpertPath::iq_projection(Encoding type,int p,const void* w,const float* x,
     if (p==2) {
         if (type==Encoding::Q4_K) return run(std::integral_constant<int,512>{},Q4{});
         if (type==Encoding::IQ4_XS) return run(std::integral_constant<int,512>{},IQ4XS{});
+        if (type==Encoding::IQ3_P) return run(std::integral_constant<int,512>{},IQ3P{});
         return run(std::integral_constant<int,512>{},IQ3S{});
     }
     if (type==Encoding::IQ3_XXS) return run(std::integral_constant<int,2048>{},IQ3XXS{});
+    if (type==Encoding::IQ3_P) return run(std::integral_constant<int,2048>{},IQ3P{});
     run(std::integral_constant<int,2048>{},IQ3S{});
+}
+
+void ExpertPath::iq_gate_up(Encoding type,const void* gate,const void* up,const float* x,float* y,int n,
+                            const int* offsets,const int* order,cudaStream_t s) const {
+    auto run=[&](auto format) {
+        using Bank=decltype(format);
+        auto launch=math==RoutedMath::i8x2 ? iq_gate::launch<Bank,2> : iq_gate::launch<Bank,3>;
+        launch(gate,up,x,y,scratch,n,offsets,order,s);
+    };
+    if (type==Encoding::IQ3_XXS) return run(IQ3XXS{});
+    if (type==Encoding::IQ3_P) return run(IQ3P{});
+    run(IQ3S{});
 }
 
 void ExpertPath::slot_projection(int p,const void* w,const float* x,float* y,int n,const Routes* top,

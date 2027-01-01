@@ -89,9 +89,10 @@ class ExpertGroup {
     struct Lane;
     const Container& part_;
     Workers& workers_;
+    const bool cpu_int8_;
     std::vector<std::unique_ptr<Lane>> lanes_;
 public:
-    ExpertGroup(const Model&, Workers&);
+    ExpertGroup(const Model&, Workers&, bool cpu_int8=false);
     ~ExpertGroup();
     Result run(unsigned layer, std::span<const float> input);
 };

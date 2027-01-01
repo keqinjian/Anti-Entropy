@@ -738,6 +738,13 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
                 if (mem.resident!=mem.segment.end) continue;
                 const auto room=spare[i]-(interleave?parked:0);
                 mem.retain_projections(m,std::min(room,req.projection_cache),req,devices[device_index(i)]->sm);
+                if (mem.mixed && stream_boost(req.matmul)) {
+                    auto extra=mem.lift_experts(m,std::min(room,req.projection_cache)-mem.projection_bytes);
+                    p.stages[i].bytes+=extra;
+                    p.device_bytes+=extra;
+                    p.expert_cache_bytes+=extra;
+                    p.expert_full_bytes+=extra;
+                }
                 p.hc_verify_bytes+=mem.verify_mixers.size()*cuda::hc_verify_bytes;
                 if (mem.screen) p.winner_bytes+=mem.screen_bytes;
                 p.stages[i].bytes+=mem.projection_bytes;

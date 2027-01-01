@@ -1,17 +1,21 @@
 #pragma once
 
-// SM70 has FP16 MMA but no signed-byte MMA. Both the Q6 codes and the
-// activation digits are exact halves. One 16-column dot is an integer
-// bounded by 16*32*128, so FP32 accumulation loses no bits. Apply each
-// Q6 group scale in INT32, then use the same block fold as SM80.
+// SM70 has FP16 MMA but no signed-byte MMA. Codes and activation digits
+// are exact halves. Small scales fit into the weights directly. For wider
+// codes, retain an exact biased FP32 group dot and apply its scale in INT32.
 namespace volta {
 
-template<unsigned bias>
-__device__ __forceinline__ uint2 halves(unsigned bytes) {
+template<unsigned bias,bool weighted=false>
+__device__ __forceinline__ uint2 halves(unsigned bytes,unsigned scale=1) {
     // In binary16, 0x6400 + b encodes 1024 + b for every unsigned byte.
-    auto convert=[](unsigned v) {
+    auto convert=[&](unsigned v) {
+        constexpr unsigned offset=(0x6400u+bias)*0x10001u;
+        constexpr unsigned origin=weighted ? 0x66006600u : offset;
+        // 1536 + code*scale stays in [1024,2048) for IQ3_S and Q4_K.
+        // One integer multiply-add forms both exact half encodings.
+        if constexpr (weighted) v=origin+(v-offset)*scale;
         unsigned out;
-        asm("sub.f16x2 %0,%1,%2;" : "=r"(out) : "r"(v),"r"((0x6400u+bias)*0x10001u));
+        asm("sub.f16x2 %0,%1,%2;" : "=r"(out) : "r"(v),"r"(origin));
         return out;
     };
     return make_uint2(convert(__byte_perm(bytes,0x64646464u,0x4140)),
@@ -33,17 +37,56 @@ struct Fragment {
     }
 };
 
+// A half-warp stages one row in groups of eight. XOR with the reader's
+// low three lane bits so the MMA fragments use distinct shared banks.
+template<int limbs>
+__device__ __forceinline__ void stage(uint4 (*panel)[32][16],const Codes<limbs>& input,int r,int h) {
+    const int lane=threadIdx.x&15,bank=(r&3)+4*((r>>3)&1);
+    #pragma unroll
+    for (int d=0;d<limbs;++d) {
+        const auto v=reinterpret_cast<const uint2*>(input.x[d])[16*h+lane];
+        const auto a=halves<128>(v.x^0x80808080u),b=halves<128>(v.y^0x80808080u);
+        panel[d][r][lane^bank]=make_uint4(a.x,a.y,b.x,b.y);
+    }
+}
+
 // Lane bits 0,1,4 select one of eight channels. Swapping bits 0 and 1
 // gives every lane an adjacent output pair in the accumulator.
 __device__ __forceinline__ int pair() {
     return 4*(threadIdx.x>>4)+2*(threadIdx.x&1);
 }
 
+// Adjacent IQ3 quartets share a sign byte (seven bits and parity for XXS).
+template<class Bank>
+__device__ __forceinline__ uint2 iq3_octet(const Bank& b,int g,int q) {
+    constexpr bool s=std::is_same_v<Bank,IQ3S>;
+    const unsigned keys=reinterpret_cast<const std::uint16_t*>(b.qs)[4*g+q];
+    unsigned high=0,signs;
+    if constexpr (s) {
+        high=b.qh[g]>>(2*q);
+        signs=b.signs[4*g+q];
+    } else {
+        const unsigned tag=b.tags[2*g]|(unsigned(b.tags[2*g+1])<<16);
+        const unsigned bits=(tag>>(7*q))&127;
+        signs=bits|((__popc(bits)&1u)<<7);
+    }
+    auto decode=[&](int i) {
+        const unsigned key=((keys>>(8*i))&255)|(((high>>i)&1)<<8);
+        return iq3_signed(__ldg((s?iq_grid.iq3s:iq_grid.iq3xxs)+key),signs>>(4*i));
+    };
+    return make_uint2(decode(0),decode(1));
+}
+
 // A full warp covers 8 channels by 32 tokens. On short tails two
 // octets share each channel, doubling the output width instead.
 template<int active,class Bank>
 struct Stripe {
+    // IQ3_S: 15*31, Q4_K: 8*63. Even 256*128*504 is below 2^24.
+    static constexpr bool weighted=iq3_scaled<Bank> || std::is_same_v<Bank,Q4>;
+    static constexpr bool octets=std::is_same_v<Bank,IQ3S> || std::is_same_v<Bank,IQ3XXS>;
+    using Sum=std::conditional_t<weighted,float,unsigned>;
     static constexpr int copies=32/active;
+    static constexpr int halves_per_group=indexed_bank<Bank> ? 2 : 1;
     unsigned low[2][2][copies],high[2][copies],even[2],odd[2];
     unsigned iq[8][copies];
 
@@ -58,20 +101,25 @@ struct Stripe {
         if constexpr (indexed_bank<Bank>) {
             const auto* start=w+channel*pitch+sb;
             #pragma unroll
-            for (int j=0;j<8;++j)
-                for (int k=0;k<copies;++k)
-                    iq[j][k]=iq_codes(start[row*pitch],4*h+j/2,4*(j%2)+q+k);
-            // Each 32-code IQ group feeds two consecutive 16-wide dots.
-            #pragma unroll
-            for (int j=0;j<2;++j) {
-                auto scale=[&](int r) {
-                    const auto& b=start[r*pitch];
-                    const auto g=4*h+2*j;
-                    return (unsigned(iq_scale(b,g))&255)*0x101u |
-                           (unsigned(iq_scale(b,g+1))&255)*0x1010000u;
-                };
-                even[j]=scale(pair());
-                odd[j]=scale(pair()+1);
+            for (int j=0;j<8;j+=(octets?2:1))
+                for (int k=0;k<copies;++k) {
+                    if constexpr (octets) {
+                        const auto v=iq3_octet(start[row*pitch],4*h+j/2,q+k);
+                        iq[j][k]=v.x;
+                        iq[j+1][k]=v.y;
+                    } else iq[j][k]=iq_codes(start[row*pitch],4*h+j/2,4*(j%2)+q+k);
+                }
+            auto scale=[&](int r) {
+                unsigned word=0;
+                #pragma unroll
+                for (int i=0;i<4;++i)
+                    word|=(unsigned(iq_scale(start[r*pitch],4*h+i))&255u)<<(8*i);
+                return word;
+            };
+            if constexpr (weighted) even[0]=scale(row);
+            else {
+                even[0]=scale(pair());
+                odd[0]=scale(pair()+1);
             }
         } else if constexpr (std::is_same_v<Bank,Q6>) {
             const auto* start=w+channel*pitch+sb;
@@ -113,45 +161,81 @@ struct Stripe {
 
     template<int limbs>
     __device__ __forceinline__ void apply(const uint4 (&x)[limbs][32][16],
-                                            unsigned (&dots)[limbs][8],int2& scales) const {
+                                            Sum (&dots)[limbs][8],int2& scales) const {
         const int lane=threadIdx.x;
         const int token=first_token()+(lane&3)+4*(lane>>4);
         // Each scale contributes the same bias to all four tokens and
         // every digit. Sum it once for the pair of channels.
-        #pragma unroll
-        for (int j=0;j<2;++j) {
-            scales.x=__dp4a(int(even[j]),0x01010101,scales.x);
-            scales.y=__dp4a(int(odd[j]),0x01010101,scales.y);
-        }
-        #pragma unroll
-        for (int j=0;j<8;++j) {
-            uint2 w[copies];
+        if constexpr (!weighted) {
             #pragma unroll
-            for (int k=0;k<copies;++k) {
-                if constexpr (indexed_bank<Bank>) w[k]=halves<128>(iq[j][k]^0x80808080u);
-                else w[k]=halves<32>(q6x4::codes(low[(j/2)%2][j%2][k],high[j%2][k],j/2));
+            for (int j=0;j<2/halves_per_group;++j) {
+                scales.x=__dp4a(int(even[j]),0x01010101,scales.x);
+                scales.y=__dp4a(int(odd[j]),0x01010101,scales.y);
             }
-            const int a=i8(even[j/4]>>(8*(j%4))),b=i8(odd[j/4]>>(8*(j%4)));
-            uint2 weights[4];
+        }
+        constexpr int pieces=weighted && !octets ? 1 : halves_per_group, steps=4*pieces;
+        #pragma unroll
+        for (int j=0;j<8/pieces;++j) {
+            uint2 weights[steps];
             #pragma unroll
-            for (int k=0;k<4;++k) {
-                const int src=active==32 ? (lane&19)+4*k : (lane&27)+4*(k/2);
-                const auto v=w[k%copies];
-                weights[k]=make_uint2(__shfl_sync(~0u,v.x,src),__shfl_sync(~0u,v.y,src));
+            for (int part=0;part<pieces;++part) {
+                const int g=j*pieces+part;
+                uint2 w[copies];
+                #pragma unroll
+                for (int k=0;k<copies;++k) {
+                    if constexpr (weighted)
+                        w[k]=halves<128,true>(iq[g][k]^0x80808080u,(even[0]>>(8*(g/2)))&255);
+                    else if constexpr (indexed_bank<Bank>) w[k]=halves<128>(iq[g][k]^0x80808080u);
+                    else w[k]=halves<32>(q6x4::codes(low[(g/2)%2][g%2][k],high[g%2][k],g/2));
+                }
+                #pragma unroll
+                for (int k=0;k<4;++k) {
+                    const int src=active==32 ? (lane&19)+4*k : (lane&27)+4*(k/2);
+                    const auto v=w[k%copies];
+                    // Restore consecutive K quartets before MMA.
+                    weights[octets ? 2*k+part : 4*part+k]=make_uint2(
+                        __shfl_sync(~0u,v.x,src),__shfl_sync(~0u,v.y,src));
+                }
             }
             #pragma unroll
             for (int d=0;d<limbs;++d) {
                 Fragment part;
+                if constexpr (weighted) {
+                    #pragma unroll
+                    for (int i=0;i<8;++i) part.v[i]=dots[d][i];
+                }
                 #pragma unroll
-                for (int k=0;k<4;k+=2) {
-                    const uint4 v=x[d][token][(2*j+k/2)^(lane&7)];
+                for (int k=0;k<steps;k+=2) {
+                    const uint4 v=x[d][token][((steps*j+k)/2)^(lane&7)];
                     part.add(weights[k],make_uint2(v.x,v.y));
                     part.add(weights[k+1],make_uint2(v.z,v.w));
                 }
-                #pragma unroll
-                for (int i=0;i<8;++i) dots[d][i]+=__float_as_uint(part.v[i])*((i&2)?b:a);
+                if constexpr (weighted) {
+                    #pragma unroll
+                    for (int i=0;i<8;++i) dots[d][i]=part.v[i];
+                } else {
+                    const int a=i8(even[j/4]>>(8*(j%4))),b=i8(odd[j/4]>>(8*(j%4)));
+                    #pragma unroll
+                    for (int i=0;i<8;++i) dots[d][i]+=__float_as_uint(part.v[i])*((i&2)?b:a);
+                }
             }
         }
+    }
+
+    template<int limbs,int digits>
+    __device__ static __forceinline__ float fold(const Sum (&dots)[digits][8],int2 scales,int i,int base=0) {
+        auto digit=[&](int d) {
+            if constexpr (weighted) return dots[base+d][i];
+            else {
+                // Bias removal wraps modulo 2^32. The result fits INT32.
+                const unsigned bias=__float_as_uint(Fragment::bias)*((i&2)?scales.y:scales.x);
+                return float(int(dots[base+d][i]-bias));
+            }
+        };
+        float v=digit(limbs-1);
+        #pragma unroll
+        for (int d=limbs-2;d>=0;--d) v=fmaf(v,inverse_radix,digit(d));
+        return v;
     }
 };
 
@@ -218,7 +302,7 @@ __device__ __forceinline__ void grouped(
         [[maybe_unused]] auto* packed=reinterpret_cast<float4*>(sum);
         #pragma unroll 1
         for (int sb=0;sb<pitch;++sb) {
-            unsigned dots[limbs][8]={};
+            typename Strip::Sum dots[limbs][8]={};
             int2 total{};
             const float2 factor=factors<pitch>(weights,channel,sb);
             #pragma unroll 1
@@ -229,16 +313,7 @@ __device__ __forceinline__ void grouped(
                 for (int j=0;j<copies;++j) {
                     const int r=start+j*2*W,index=base[j]+sb;
                     if (!(lane&15) && !h) gain[sb%2][r]=scales[scale_pitch<Bank>*index];
-                    // Each half-warp stages one row in eight-value groups.
-                    // XOR the group with the reader's low three lane bits.
-                    const int bank=(r&3)+4*((r>>3)&1);
-                    #pragma unroll
-                    for (int d=0;d<limbs;++d) {
-                        const auto* p=reinterpret_cast<const uint2*>(x[index].x[d]);
-                        const uint2 v=p[16*h+lane%16];
-                        const uint2 a=halves<128>(v.x^0x80808080u), b=halves<128>(v.y^0x80808080u);
-                        panel[h%stages][d][r][(lane&15)^bank]=make_uint4(a.x,a.y,b.x,b.y);
-                    }
+                    stage(panel[h%stages],x[index],r,h);
                 }
                 __syncthreads();
                 stripe.apply(panel[h%stages],dots,total);
@@ -250,12 +325,7 @@ __device__ __forceinline__ void grouped(
             }
             #pragma unroll
             for (int i=0;i<8;++i) {
-                // Unsigned accumulation and bias removal both wrap modulo
-                // 2^32. The unbiased 256-column result fits signed INT32.
-                const unsigned bias=__float_as_uint(Fragment::bias)*((i&2)?total.y:total.x);
-                float v=float(int(dots[limbs-1][i]-bias));
-                #pragma unroll
-                for (int d=limbs-2;d>=0;--d) v=fmaf(v,inverse_radix,float(int(dots[d][i]-bias)));
+                const float v=Strip::template fold<limbs>(dots,total,i);
                 const int token=Strip::first_token()+(lane&2)+(i&5);
                 if constexpr (std::is_same_v<Bank,Q4>) {
                     const auto& b=weights[(channel+pair()+((i&2)>>1))*pitch+sb];

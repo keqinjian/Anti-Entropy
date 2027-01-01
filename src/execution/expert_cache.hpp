@@ -391,7 +391,9 @@ public:
     void enter(int layer) { directory_.enter(layer); }
     void leave(int layer) { directory_.leave(layer); }
 
-    // Keep half the evictable slots for recent experts. Concurrent lanes
+    // Mixed IQ keeps a resident prefix. Its single reader can borrow every
+    // transient slot above one layer, then return them before decode.
+    // Other layouts keep half for recent experts. Concurrent lanes
     // park disjoint residuals in the three projection tails, even when
     // their arithmetic tiles differ. No allocations on a context switch.
     unsigned plan_sweep(unsigned tile,int lanes,const Context& state) {
@@ -404,7 +406,8 @@ public:
             return tile;
         }
         if (slots_<=256) return 0;
-        size_t per_bank=(slots_-256)*slot_bytes_/2;
+        size_t per_bank=(slots_-256)*slot_bytes_;
+        if (!mixed_) per_bank/=2;
         if (lanes==1) return unsigned(1+3*(per_bank/(tile*residual_bytes)))*tile;
         // The two parked readers occupy distinct projections. The larger
         // request sets the common slot loan. Leave two layers live when the

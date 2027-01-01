@@ -21,6 +21,8 @@
 
 一个 PR 解决一个问题。说清改动前后的差别，写下复现或验证方法，没测到的设备和场景直接注明。
 
+未经审阅的 PR 不在有私有数据、凭据或 GPU 工作负载的维护者机器上执行，PR 构建产物不能直接用于发布。维护者请遵循[贡献与发布的信任边界](docs/release-security.md)。
+
 - **界面或脚本**　用一次具体操作说明变化。改了 Python 逻辑可在仓库根目录运行对应测试，例如 `python -m unittest discover -s tests -p "test_studio*.py"`。修改调优提案格式时运行 `python -m unittest discover -s tests`。
 - **引擎或性能**　参考[构建步骤](docs/server.md#自行构建)和[实测方法](docs/performance.md#replay)。对比时固定权重、硬件、预算、精度和输入，分开记录首次与预热后结果。说明答案有无变化、是否截断，附上首字等待、解码速度和总耗时中受影响的指标。
 - **文件与来源**　请勿提交诊断报告。生成文件和本机数据放在 `out/` 或 `.local/`。引入第三方材料时注明出处、版本、许可和改动，更新[第三方声明](THIRD_PARTY_NOTICES.md)。

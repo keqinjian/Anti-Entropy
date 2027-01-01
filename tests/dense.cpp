@@ -275,6 +275,26 @@ void packed_pull(Stream& stream) {
 
 // Deliberately use one padded bank for native projections of different
 // widths. Every expert gets a full MMA tile and a partial final tile.
+void iq3_lift(Stream& stream) {
+    constexpr int count=128;
+    std::vector<uint16_t> src(55*count);
+    unsigned seed=141;
+    for (auto& x:src) x=uint16_t((seed=seed*1664525+1013904223)>>16);
+    for (int i=0;i<count;++i) src[55*i]=uint16_t(1+i*221);
+    Buffer bank(src.size()*2),packed(count*134),output(count*256*sizeof(float)),id(sizeof(int));
+    check(cudaMemcpyAsync(bank.data(),src.data(),src.size()*2,cudaMemcpyHostToDevice,stream));
+    check(cudaMemsetAsync(id.data(),0,sizeof(int),stream));
+    auto read=[&](Buffer& buf,Encoding format){
+        std::vector<float> values(count*256);
+        decode_rows(format,buf.data(),output.data<float>(),int(values.size()),id.data<int>(),1,int(values.size()),stream);
+        check(cudaMemcpyAsync(values.data(),output.data(),values.size()*sizeof(float),cudaMemcpyDeviceToHost,stream));
+        stream.wait();
+        return values;
+    };
+    const auto expected=read(bank,Encoding::IQ3_S);
+    pack_iq3s_tiles(bank.data(),packed.data(),count,stream);
+    if (read(packed,Encoding::IQ3_P)!=expected) throw std::runtime_error("IQ3_S nibble packing");
+}
 void iq_slots(Dense& dense,Stream& stream) {
     constexpr int n=41,experts=8,routes=n*experts,pitch=144*4096;
     struct Index { int offsets[257],order[routes],slots[256]; } m{};
@@ -321,16 +341,38 @@ void iq_slots(Dense& dense,Stream& stream) {
         }
         std::cout<<"IQ panel "<<int(type)<<" relative L2 "<<std::sqrt(err/norm)<<'\n';
         if (!(err<norm*1.e-10)) throw std::runtime_error("IQ digit projection mismatch");
+        if (down) continue;
+
+        // Remove slot padding and rotate Up by one expert to catch swapped operands.
+        const size_t bytes=words*2*4096;
+        Buffer resident((experts+1)*bytes);
+        auto* gate=resident.data<std::byte>();
+        auto* up=gate+bytes;
+        check(cudaMemcpy2DAsync(gate,bytes,bank.data(),pitch,bytes,experts,cudaMemcpyDeviceToDevice,stream));
+        check(cudaMemcpyAsync(gate+experts*bytes,gate,bytes,cudaMemcpyDeviceToDevice,stream));
+        for (auto math:{RoutedMath::i8x2,RoutedMath::i8x3}) {
+            const auto trial=dense.experts(type,2048,math);
+            trial.iq_projection(type,0,gate,input.data<float>(),ref.data<float>(),n,p->offsets,p->order,nullptr,0,stream);
+            trial.iq_projection(type,1,up,input.data<float>(),ref.data<float>(),n,p->offsets,p->order,nullptr,0,stream);
+            trial.iq_gate_up(type,gate,up,input.data<float>(),out.data<float>(),n,p->offsets,p->order,stream);
+            check(cudaMemcpyAsync(a.data(),ref.data(),a.size()*4,cudaMemcpyDeviceToHost,stream));
+            check(cudaMemcpyAsync(b.data(),out.data(),b.size()*4,cudaMemcpyDeviceToHost,stream));
+            stream.wait();
+            if (a!=b) throw std::runtime_error("IQ Gate/Up differs from separate projections");
+        }
     }
 }
 
 // Odd tile and nonzero offsets exercise both halves of every Q5_K nibble.
 void affine_input(Dense& prefix, Stream& stream) {
-    constexpr int k=2048,m=12288,n=259;
+    constexpr int k=2048,m=12288;
     constexpr auto type=Encoding::Q5_K;
-    if (prefix.path(type,k,m,n).layout!=Layout::q8_digits) return;
-    constexpr auto bytes=MatrixPolicy{ae::MatmulMode::strict,89,1024,true}.retained_bytes(type,k,m);
-    static_assert(bytes==(30u<<20));
+    static_assert(early.retained_bytes(type,k,m)==(30u<<20));
+    static_assert(volta.prepare(type,k,m)==Layout::pair && volta.retained_bytes(type,k,m)==(96u<<20));
+    const bool paired=prefix.path(type,k,m,1025).layout==Layout::pair;
+    const int n=paired ? 1025 : 259;
+    if (!paired && prefix.path(type,k,m,n).layout!=Layout::q8_digits) return;
+    const auto bytes=(paired ? volta : early).retained_bytes(type,k,m);
     std::vector<uint16_t> w(row_bytes(type,k)*m/2);
     unsigned seed=911;
     for (auto& code:w) code=uint16_t((seed=1664525*seed+1013904223)>>16);
@@ -345,22 +387,34 @@ void affine_input(Dense& prefix, Stream& stream) {
     check(cudaMemcpyAsync(b.data(),x.data(),k*n*4,cudaMemcpyHostToDevice,stream));
     matmul(type,a.data(),b.data<float>(),c.data<float>(),k,m,n,stream);
     check(cudaMemcpyAsync(ref.data(),c.data(),m*n*4,cudaMemcpyDeviceToHost,stream));
+    auto compare=[&](int rows) {
+        check(cudaMemcpyAsync(out.data(),c.data(),m*rows*4,cudaMemcpyDeviceToHost,stream));
+        stream.wait();
+        double norm=0,err=0;
+        for (int j=0;j<m*rows;++j) {
+            const double d=ref[j]-out[j];
+            norm+=double(ref[j])*ref[j];
+            err+=d*d;
+        }
+        std::cout<<"Q5 rows="<<rows<<" relative L2 "<<std::sqrt(err/norm)<<'\n';
+        if (!(err<norm*1.e-10)) throw std::runtime_error("affine Q5 projection mismatch");
+    };
     for (bool keep:{false,true}) {
         if (keep) prefix.retain(type,a.data(),cache.data(),k,m,stream);
         check(cudaMemsetAsync(c.data(),0xff,m*n*4,stream));
         if (!prefix.multiply(type,a.data(),b.data<float>(),c.data<float>(),k,m,n,m,keep?cache.data():nullptr))
             throw std::runtime_error("missing Q5 projection");
-        check(cudaMemcpyAsync(out.data(),c.data(),m*n*4,cudaMemcpyDeviceToHost,stream));
-        stream.wait();
-        double norm=0,err=0;
-        for (size_t j=0;j<ref.size();++j) {
-            const double d=ref[j]-out[j];
-            norm+=double(ref[j])*ref[j];
-            err+=d*d;
-        }
-        std::cout<<"Q5 panel retained="<<keep<<" relative L2 "<<std::sqrt(err/norm)<<'\n';
-        if (!(err<norm*1.e-10)) throw std::runtime_error("affine Q5 projection mismatch");
+        compare(n);
     }
+
+    // Reuse the panel buffer for the three-token verification path.
+    constexpr int rows=3;
+    if (paired) volta_q5_qkvz(a.data(),b.data<float>(),c.data<float>(),rows,cache.data<float>(),stream);
+    else {
+        cache_q5(a.data(),cache.data(),m,stream);
+        verify_q5(cache.data(),b.data<float>(),c.data<float>(),m,rows,stream);
+    }
+    compare(rows);
 }
 
 // Compare the two physical layouts on identical codes and activations.
@@ -541,6 +595,7 @@ int main() try {
             iq_slots(routed,stream);
     }
     Dense prefix(dense,guarded.at(0));
+    iq3_lift(stream);
     affine_input(prefix,stream);
     if (routed_tensor_supported() && prefix.path(packed_type,2048,8192,1024).layout!=Layout::q8_digits)
         throw std::runtime_error("Q8x4 known-answer test failed");

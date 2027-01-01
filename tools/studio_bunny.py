@@ -6,6 +6,7 @@ import math
 import os
 from pathlib import Path
 import re
+import subprocess
 import tempfile
 import threading
 
@@ -183,7 +184,7 @@ def check_codec(plan, mode):
 
 
 class Observer:
-    """One trial owns at most one temporary service. Never cancel by PID or port."""
+    """One task owns at most one active child. Never cancel by PID or port."""
 
     def __init__(self, emit):
         self.emit = emit
@@ -210,6 +211,13 @@ class Observer:
         with self.lock:
             self.check()
             self.child = child
+
+    def spawn(self, command, **kwargs):
+        # Starting and registering a short-lived probe must be atomic with cancellation.
+        with self.lock:
+            self.check()
+            self.child = subprocess.Popen(command, **kwargs)
+            return self.child
 
     def cancel(self):
         with self.lock:

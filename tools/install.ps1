@@ -262,15 +262,34 @@ function Test-StudioCuBLAS {
 function New-StudioShortcut {
     try {
         $desktop = [Environment]::GetFolderPath('DesktopDirectory')
-        $link = Join-Path $desktop '逆熵 Studio.lnk'
-        $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
-        if ([IO.File]::Exists($link) -and $shortcut.WorkingDirectory -ne $root) {
-            Write-Warning "已保留其他目录的快捷方式。$link"
+        $links = @((Join-Path $desktop '逆熵 Studio.lnk'))
+        if ((Split-Path -Leaf $root) -match '^Anti-Entropy-(v\d+\.\d+\.\d+(?:-preview(?:\.\d+)?)?)$') {
+            $links += Join-Path $desktop "逆熵 Studio $($Matches[1]).lnk"
+        }
+        $shell = New-Object -ComObject WScript.Shell
+        $arguments = '-Interactive -Offline -NoShortcut -Exe "{0}" -Python "{1}"' -f $Exe, $Python
+        $link = $null
+        # 先找已有入口，避免用户删掉旧版快捷方式后重复创建新版。
+        foreach ($candidate in $links) {
+            if (-not (Test-Path -LiteralPath $candidate)) {
+                if (-not $link) { $link = $candidate }
+                continue
+            }
+            $existing = $shell.CreateShortcut($candidate)
+            if ($existing.TargetPath -eq "$root\Install.cmd" -and $existing.WorkingDirectory -eq $root -and
+                $existing.Arguments -eq $arguments) {
+                Write-Host "桌面快捷方式已就绪。$candidate"
+                return
+            }
+        }
+        if (-not $link) {
+            Write-Warning '已保留同名的桌面快捷方式。请从当前目录双击 Install.cmd 启动。'
             return
         }
+        $shortcut = $shell.CreateShortcut($link)
         $shortcut.TargetPath = "$root\Install.cmd"
         $shortcut.WorkingDirectory = $root
-        $shortcut.Arguments = '-Interactive -Offline -NoShortcut -Exe "{0}" -Python "{1}"' -f $Exe, $Python
+        $shortcut.Arguments = $arguments
         $shortcut.Save()
         Write-Host "桌面快捷方式已就绪。$link"
     } catch {

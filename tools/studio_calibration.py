@@ -55,7 +55,8 @@ def device_size(cards, grants, reserve):
     return min(128, room - 8)
 
 
-def invoke(command, env):
+def invoke(command, env, observer):
+    observer.check()
     try:
         if any((p / ".local/PAUSE-CUDA").exists() for p in command[0].parents[:3]):
             raise RuntimeError
@@ -63,11 +64,34 @@ def invoke(command, env):
     except (OSError, RuntimeError) as exc:
         raise Error("cuda_host", "已暂停 CUDA 标定。请检查 PAUSE-CUDA 标记及进程 CPU 亲和性。") from exc
     try:
-        return json.loads(subprocess.run(command, env=env, check=True, timeout=30, stdin=subprocess.DEVNULL,
-                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout)
+        with observer.spawn(command, env=env, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
+            try:
+                deadline = time.monotonic() + 30
+                while True:
+                    observer.check()
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(command, 30)
+                    try:
+                        output, _ = child.communicate(timeout=min(remaining, 0.25))
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+                observer.check()
+                if child.returncode:
+                    raise subprocess.CalledProcessError(child.returncode, command)
+                return json.loads(output)
+            finally:
+                # Kill once if still running; the context manager then reaps the child.
+                # This cannot guarantee recovery from a wedged GPU driver.
+                if child.poll() is None:
+                    child.kill()
     except subprocess.TimeoutExpired as exc:
+        observer.check()
         raise Error("timeout", "硬件标定超时，已停止本次探测。") from exc
     except (OSError, subprocess.CalledProcessError, ValueError) as exc:
+        observer.check()
         raise Error("calibration_failed", "无法完成硬件标定，请检查设备可用性和配套的 ae_calibrate。") from exc
 
 
@@ -152,7 +176,8 @@ class Calibration:
         except (Error, OSError, ValueError, KeyError, TypeError, AttributeError):
             return None
 
-    def measure(self, host, devices, config):
+    def measure(self, host, devices, config, observer):
+        observer.check()
         if not self.available:
             raise Error("missing_calibration", "未找到与 ae 配套的 ae_calibrate，请检查安装目录。")
         cards, mask, cores, ram, pin, reserve = selection(host, devices, config)
@@ -164,7 +189,7 @@ class Calibration:
         command = [self.ae, "devices"]
         for i in range(len(cards)):
             command.extend(["--gpu", str(i)])
-        live = invoke(command, env)
+        live = invoke(command, env, observer)
         observed = live.get("devices") if isinstance(live, dict) else None
         if (not isinstance(observed, list) or len(observed) != len(cards)
                 or live.get("physical_cores") != host["physical_cores"]
@@ -184,12 +209,13 @@ class Calibration:
         if cpu:
             # CPU allocations are released before CUDA allocates the pinned transfer buffer.
             command.extend(["q6", str(cores)])
-        rows = check_rows(invoke(command, env), cards, size, pin, cpu)
+        rows = check_rows(invoke(command, env, observer), cards, size, pin, cpu)
         if key != self.scope(host, cards, mask):
             raise Error("device_changed", CHANGED)
         profile = dict(source="local", gpus=[d["gpu"] for d in cards], rows=rows, cores=cores,
                        device_mib=size, pinned_mib=pin, measured_unix=int(time.time()),
                        elapsed_ms=(time.perf_counter() - started) * 1000)
+        observer.check()
         self.folder.mkdir(parents=True, exist_ok=True)
         bunny.write(self.folder / f"{key}.json", dict(scope=key, **profile))
         self.cache[key] = profile

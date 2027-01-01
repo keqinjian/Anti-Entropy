@@ -263,11 +263,6 @@ def _default_gpu(devices, reserve):
     candidates = []
     for card in devices:
         budget = gpu_budget_mib(card, reserve)
-        # Desktop caps of 10/14/22 GiB for nominal 12/16/24 GiB boards.
-        # The live free-memory reserve and this cap are independent ceilings.
-        size = (card["vram_bytes"] + (512 << 20)) >> 30
-        if size >= 12:
-            budget = min(budget, (size - 2) * 1024)
         if budget:
             candidates.append((budget, card))
     if not candidates:
@@ -283,7 +278,7 @@ def _default_gpu(devices, reserve):
 
 
 def defaults(host, devices, weights=""):
-    reserve = 1024
+    reserve = 256
     available = host.get("available_bytes")
     if available is None:
         ram = min(16 * 1024, host.get("ram_bytes", 32 << 30) >> 21)

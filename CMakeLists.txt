@@ -36,6 +36,8 @@ add_library(ae_core STATIC
   src/flash/experts.cpp
   src/flash/draft_pack.cpp
   src/flash/matrix_avx2.cpp
+  src/flash/matrix_int8.cpp
+  src/flash/matrix_int8_avx2.cpp
   src/flash/layers.cpp
   src/flash/runtime.cpp
   src/model/container.cpp
@@ -44,11 +46,12 @@ add_library(ae_core STATIC
   src/planner/inspect.cpp)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|amd64|x86_64|i.86")
   if(MSVC)
-    set_source_files_properties(src/backends/cpu_experts_avx2.cpp src/flash/matrix_avx2.cpp
+    set_source_files_properties(src/backends/cpu_experts_avx2.cpp src/flash/matrix_avx2.cpp src/flash/matrix_int8_avx2.cpp
                                 PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
   else()
     set_source_files_properties(src/backends/cpu_experts_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
     set_source_files_properties(src/flash/matrix_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-ffp-contract=off")
+    set_source_files_properties(src/flash/matrix_int8_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
   endif()
 endif()
 find_package(Threads REQUIRED)
@@ -179,6 +182,11 @@ if(AE_SERVER)
   endif()
 endif()
 if(BUILD_TESTING)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(ae_resources_test tests/resources.cpp)
+    target_link_libraries(ae_resources_test PRIVATE ae_core Threads::Threads)
+    add_test(NAME resources COMMAND ae_resources_test)
+  endif()
   add_executable(ae_json_constraint_test tests/json_constraint.cpp)
   target_link_libraries(ae_json_constraint_test PRIVATE ae_core)
   add_test(NAME json_constraint COMMAND ae_json_constraint_test)
@@ -189,6 +197,12 @@ if(BUILD_TESTING)
   add_executable(ae_flash_test tests/flash.cpp)
   target_link_libraries(ae_flash_test PRIVATE ae_core)
   add_test(NAME flash_formats COMMAND ae_flash_test)
+  add_executable(ae_flash_int8_test tests/flash_int8.cpp)
+  target_link_libraries(ae_flash_int8_test PRIVATE ae_core)
+  add_test(NAME flash_int8 COMMAND ae_flash_int8_test)
+  add_executable(ae_flash_runtime_test tests/flash_runtime.cpp)
+  target_link_libraries(ae_flash_runtime_test PRIVATE ae_core)
+  add_test(NAME flash_runtime COMMAND ae_flash_runtime_test)
   add_executable(ae_flash_eval EXCLUDE_FROM_ALL tests/flash_eval.cpp)
   target_link_libraries(ae_flash_eval PRIVATE ae_core)
   if(AE_CUDA)
@@ -275,6 +289,9 @@ if(BUILD_TESTING)
   add_executable(ae_container_test tests/container.cpp)
   target_link_libraries(ae_container_test PRIVATE ae_core)
   add_test(NAME container COMMAND ae_container_test)
+  add_executable(ae_weight_reads_test tests/weight_reads.cpp)
+  target_link_libraries(ae_weight_reads_test PRIVATE ae_core)
+  add_test(NAME weight_reads COMMAND ae_weight_reads_test)
   if(AE_QWEN4_GGUF)
     add_executable(ae_cpu_experts_test tests/cpu_experts.cpp)
     target_link_libraries(ae_cpu_experts_test PRIVATE ae_core)

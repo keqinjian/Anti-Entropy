@@ -41,6 +41,25 @@ inline unsigned turn_tail(const qwen::Plan& p,unsigned fresh,unsigned step) {
     return p.flash_turn_cache && fresh>=1032 && tail>=panel+32 ? (tail-32)/panel*panel : 0u;
 }
 
+// A smaller tile can reuse the resident allocation, but changing the
+// host expert dispatch changes the live worker pool and its capacity.
+inline bool reusable_layout(const qwen::Plan& layout,const qwen::Plan& next,unsigned reserved_window) {
+    return layout.mtp==next.mtp && layout.context==next.context &&
+        layout.sgemm==next.sgemm && layout.matmul==next.matmul && layout.prefix_cache==next.prefix_cache &&
+        layout.flash_prefill_split==next.flash_prefill_split && layout.goal==next.goal &&
+        layout.ple_cache_bytes==next.ple_cache_bytes &&
+        layout.kv_half_layers==next.kv_half_layers && layout.kv_i8_layers==next.kv_i8_layers &&
+        layout.kv_prefix8==next.kv_prefix8 && layout.kv_prefix16==next.kv_prefix16 &&
+        layout.graph==next.graph && layout.cpu_int8==next.cpu_int8 &&
+        layout.codec_policy==next.codec_policy && layout.handoff==next.handoff &&
+        layout.flash_parallel_decode==next.flash_parallel_decode &&
+        layout.flash_turn_cache==next.flash_turn_cache && layout.flash_ahead==next.flash_ahead &&
+        layout.cpu_gate_slots==next.cpu_gate_slots && layout.cpu_gate_workers==next.cpu_gate_workers &&
+        (reserved_window==next.window || (layout.prefix_cache && next.window<reserved_window)) &&
+        bool(layout.prefill_buffer_bytes)==bool(next.prefill_buffer_bytes) &&
+        std::ranges::equal(layout.stages,next.stages,{},&qwen::StageInfo::end,&qwen::StageInfo::end);
+}
+
 struct Runtime::Impl {
     const Model& model;
     Host host;

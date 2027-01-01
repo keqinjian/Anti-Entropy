@@ -9,8 +9,8 @@ struct Routes;
 void direct_iq(Encoding type, const void* weights, const void* up, const float* x, float* y,
                int n, const Routes* top, const int* slots, cudaStream_t stream, int slot_bytes = 0,
                bool quartets = false);
-// Unpacked Qwen4 IQ3 / IQ4 / Q4_K banks. A cache may pad all expert
-// slots to the largest format. A zero stride selects the native GGUF size.
+// Qwen4 banks use native IQ3 / IQ4 / Q4_K or lossless IQ3_P.
+// A cache can pad each slot. A zero stride uses the selected format's size.
 void grouped_iq(Encoding type, const void* weights, const float* x, float* y,
                 int cols, int rows, int routes, const int* offsets, const int* order,
                 const int* slots, int divisor, cudaStream_t stream, int slot_bytes = 0);

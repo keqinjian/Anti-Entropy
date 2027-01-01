@@ -10,15 +10,16 @@ const nxOpt = (() => {
     const layerRange = (b, e) => b + (e === b + 1 ? '' : '–' + (e - 1)) + ' 层';
     const toMiB = b => Math.ceil(b / 2**20);
     const modelOf = s => s.plan?.model_id || s.capabilities.model_id;
-    const weightLabel = plan => ({iq3_xxs:'IQ3_XXS · 实验', q6_k_xl:'Q6_K_XL'})[plan?.variant] || '';
+    const qwenWeights = {iq3_xxs:'IQ3_XXS · 实验', q6_k_xl:'Q6_K_XL'};
+    const weightLabel = plan => qwenWeights[plan?.variant] || '';
     const mtpLabel = p => p.mtp_max ? (p.adaptive_mtp ? '自动 · 最多 ' : '固定 ') + num(p.mtp_max) + ' 步' : '关闭';
     // Trust the native plan, validated headers or a verified download, never the file name.
-    function isIQ3XXS(s, c = s.config) {
-        if (!c.weights) return false;
-        const variant = (c.weights === s.config.weights && (s.plan?.variant || s.capabilities.variant)) ||
+    function weightVariant(s,c) {
+        if (!c.weights) return;
+        return (c.weights === s.config.weights && (s.plan?.variant || s.capabilities.variant)) ||
             nxGuide.checkedVariant(c) || s.download?.variants?.find(v => v.status === 'ready' && v.folder === c.weights)?.variant;
-        return variant === 'iq3_xxs';
     }
+    const isIQ3XXS = (s, c = s.config) => weightVariant(s,c) === 'iq3_xxs';
     const rtLimit = s => s.capabilities.flash_rt_context_max || 16384;
     const experimental = id => !!id && id !== QWEN;
     const name = id => (modelName(id) || '本机模型') + (experimental(id) ? ' · 实验性' : '');
@@ -287,6 +288,13 @@ const nxOpt = (() => {
         if (v.mtp === 'engine' && v.lookup == null && !mixed(c)) c.inference = {};
         else delete v.wide_cache;
     }
+    function pinIssue(s,c) {
+        if (c.pinned_mib > c.ram_mib) return '锁页内存已超出总内存上限，请调低锁页内存。';
+        if (c.pinned_mib === 0 && (Object.hasOwn(qwenWeights,weightVariant(s,c)) || nxGuide.checkedModel(c) === QWEN ||
+            (c.weights && c.weights === s.config.weights && modelOf(s) === QWEN)))
+            return 'Qwen4 传输词嵌入需要锁页内存。请在内存上限内设置非零额度，可先用 128 MiB。';
+        return '';
+    }
     // The helper split must parse before a quote; the engine owns every other bound.
     function problem(s, c) {
         const caps = s.capabilities, id = c.weights === s.config.weights ? modelOf(s) : null;
@@ -294,6 +302,8 @@ const nxOpt = (() => {
         if (!caps.server) return '当前引擎未启用本地服务，无法预览或启动。';
         if (!c.weights?.trim()) return caps.pick_weights ? '请选择本机 GGUF 文件或分片目录。' : '请粘贴模型完整路径，或用 --weights 指定权重。';
         if (!c.gpus.length) return '至少选择一张显卡，最多可选四张。';
+        const pin = pinIssue(s,c);
+        if (pin) return pin;
         if (isIQ3XXS(s,c)) {
             if (c.gpus.length > 1) return 'IQ3 实验档请只选一张显卡，或比较推荐方案后填入单卡配置。';
             if (c.parallel !== 1) return 'IQ3 实验档需要单路运行，请将并发路数改为 1，或选择「日常 8K」。';
@@ -330,7 +340,6 @@ const nxOpt = (() => {
         const cap = c.inference?.replica_lanes || id === FLASH || isBonsai(id) ? 262144 : Infinity;
         if (c.context > cap) return '此模型每路上下文最多为 262,144 token。';
         if (c.max_tokens >= c.context) return '输出上限须小于每路上下文，请调整「输出上限」。';
-        if (c.pinned_mib > c.ram_mib) return '锁页内存已超出总内存上限，请调低锁页内存。';
         const {kv_pool_tokens:pool, context, parallel} = c;
         if (pool && (parallel < 2 || context <= 2048)) return '共享 KV 池要求多路且每路上下文大于 2,048。填 0 可关闭。';
         const max = Math.ceil(context / 64) * 64 * parallel;
@@ -378,27 +387,29 @@ const nxOpt = (() => {
         return result;
     }
     // Mapped weights are already included in pinned_bytes, but excluded from host_weights.
-    const hostWeights = p => p.host_weights + (p.mapped_expert_bytes || 0) + (p.mapped_embedding_bytes || 0);
+    const hostWeights = p => (p.host_weights || 0) + (p.mapped_expert_bytes || 0) + (p.mapped_embedding_bytes || 0);
 
     // ---------- dialogs ----------
     function draftDialog(s, quote) {
-        const id = modelOf(s), active = get(s.config), max = limit(s), head = s.capabilities.has_nextn;
-        const options = head === false ? ['engine','0'] : DEPTHS;
+        const id = modelOf(s), active = get(s.config), head = s.capabilities.has_nextn;
+        const iq3 = isIQ3XXS(s), direct = iq3 && s.config.codec_policy === 'mapped';
+        const max = direct ? Math.min(2,limit(s)) : limit(s);
+        const options = direct ? ['auto','0','1','2'] : head === false ? ['engine','0'] : DEPTHS;
         const quick = head !== false && max >= (id === QWEN ? 15 : 31), rewrite = Math.min(30, max);
-        const single = id === QWEN && s.config.gpus.length === 1 && !helperOn(s.config) && !isIQ3XXS(s);
+        const single = id === QWEN && s.config.gpus.length === 1 && !helperOn(s.config) && !iq3;
         const issue = single && wideIssue(s.config);
         const verifyOption = single && s.capabilities.batch_verify_option;
         nx.modal({title:name(id) + (single ? ' · 推理设置' : ' · 草稿与查找'), sec:'DRAFT', body:html`
             <p class="note" style="margin-top:0">MTP 预测后续 token，原文查找复用前文片段。两者都由主模型核验。</p>
             <div class="fields">
                 <label class="f"><span>MTP 深度</span><select id="op-depth">${options.map(k => html`<option value="${k}">${depthNames[k] || k}</option>`)}</select></label>
-                <label class="f"><span>原文查找 · 0–${max}</span><input type="number" min="0" max="${max}" id="op-lookup" placeholder="跟随目标" inputmode="numeric"></label>
+                <label class="f"><span>原文查找 · 0–${max}</span><input type="number" min="0" max="${max}" id="op-lookup" placeholder="${direct ? '关闭' : '跟随目标'}" inputmode="numeric"></label>
             </div>
             <div class="chips" style="margin-top:12px">
                 ${quick ? html`<button type="button" id="op-quick">${id === QWEN ? '代码改写 · 自动 + ' + rewrite : '单路生成 · 3 + 31'}</button>` : ''}
-                <button type="button" id="op-follow">${single ? '两项跟随目标' : '跟随目标'}</button><button type="button" id="op-off">关闭两项</button>
+                <button type="button" id="op-follow">${direct ? '自动 MTP · 关闭查找' : single ? '两项跟随目标' : '跟随目标'}</button><button type="button" id="op-off">关闭两项</button>
             </div>
-            <p class="note">查找填 0 关闭，留空跟随目标。${head === false ? '此权重没有可用草稿头，可单独使用原文查找。' :
+            <p class="note">${direct ? 'IQ3 直读时，MTP 与原文查找各最多 2 步，查找留空即关闭。' : '查找填 0 关闭，留空跟随目标。'}${head === false ? '此权重没有可用草稿头，可单独使用原文查找。' :
                 id === BONSAI && head == null ? '预览将核对权重中的草稿头。' : ''}${id === QWEN && max >= 30 ? '大段沿用原文可选 30。改动密集时建议 7–15，减少单次等待。' : ''}</p>
             ${single ? html`<div class="divider"></div>
                 <label class="check"><input id="op-wide" type="checkbox" ${attr('disabled', issue)}> 长文预填 · 4,096 行大窗口</label>
@@ -410,7 +421,7 @@ const nxOpt = (() => {
             actions:[{label:'取消'}, {label:'重新核算', cls:'pri', run:() => quote(draftSettings(s.config, read()))}]});
         const depth = $('op-depth'), lookup = $('op-lookup'), wide = $('op-wide'), verify = $('op-verify');
         function read() {
-            const mtp = depth.value, n = lookup.value === '' ? null : lookup.valueAsNumber;
+            const mtp = depth.value, n = lookup.value === '' ? (direct ? 0 : null) : lookup.valueAsNumber;
             if (!wide?.checked && mtp === 'engine' && n == null) return {};
             return {model_id:id, mtp, lookup:n, ...(wide?.checked ? {wide_cache:true} : {}), ...(verify?.checked ? {batch_verify:true} : {})};
         }
@@ -427,12 +438,12 @@ const nxOpt = (() => {
             write('op-hint', lookup.validity.valid ? '' : `查找长度须为 0–${max} 的整数。`);
         }
         function set(mtp, n) {
-            depth.value = options.includes(mtp) ? mtp : 'engine';
+            depth.value = options.includes(mtp) ? mtp : options[0];
             lookup.value = n ?? '';
             validate();
         }
         if (quick) $('op-quick').onclick = () => id === QWEN ? set('auto', rewrite) : set('3', 31);
-        $('op-follow').onclick = () => set('engine', null);
+        $('op-follow').onclick = () => direct ? set('auto', 0) : set('engine', null);
         $('op-off').onclick = () => set('0', 0);
         depth.onchange = lookup.oninput = validate;
         if (wide) { wide.checked = !!active.wide_cache; wide.onchange = validate; }
@@ -559,6 +570,7 @@ const nxOpt = (() => {
 
     function policyDialog(s, quote) {
         const current = s.config.codec_policy || 'baseline', id = modelOf(s), helper = s.plan?.prefill_helper;
+        const iq3 = isIQ3XXS(s);
         const cpu = s.config.inference?.cpu_experts || 0, cores = s.config.cores, single = s.config.parallel === 1;
         const pair = s.config.parallel === 2 && available(s).includes('elastic');
         const assistKey = pair ? 'elastic' : 'mapped';
@@ -580,7 +592,8 @@ const nxOpt = (() => {
             <div class="opt-policies" id="op-policies" role="group" aria-label="可用策略">
                 ${available(s).map(key => html`<button type="button" data-policy="${key}" aria-pressed="${key === current}">
                     <b>${helper && key === 'phase' ? '按长度分段' : title(key)}${key === current ? ' · 当前' : ''}</b>
-                    <small>${helper ? key === 'phase' ? '8,192 词元起可借卡。首轮按长度选择 1,024、2,048 或 4,096 行分段，跨卡交接自动比较原码与无损压缩。' :
+                    <small>${iq3 ? (key === 'mapped' ? 'GPU 直读主存中的 IQ3 专家。保留锁页上限，MTP 超过 2 步改为自动，原文查找超过 2 步则关闭。' :
+                        '由引擎分配单卡专家缓存，按需上传未驻留的专家。') : helper ? key === 'phase' ? '8,192 词元起可借卡。首轮按长度选择 1,024、2,048 或 4,096 行分段，跨卡交接自动比较原码与无损压缩。' :
                         '使用固定窗口的长文分段，按原始布局交接。' : pair && key === 'elastic' ?
                         '单卡双路共享冷专家，CPU 协助预填和合批解码。关闭 MTP、原文查找和前缀缓存。' : explanation(key, id)}${key === 'mapped' && assist ? ' 可选 CPU 协助。' : ''}</small></button>
                     ${key === assistKey ? assist : ''}`)}
@@ -589,7 +602,15 @@ const nxOpt = (() => {
             ${s.config.inference?.rt_chain && volta(s.config, s.devices) ? html`<p class="note">这组混合双卡离开分阶段驻留时，RT 将恢复单步。</p>` : ''}
             ${flashBoost(s.config) ? html`<p class="note">更换驻留策略后会回到日用档，预览通过后可重新选择 Flash Boost。</p>` : ''}
             <p class="note">以当前预算重新核算。预览通过后用于下一次启动，不影响运行中的服务。</p>`,
-            actions:[{label:'取消'}, {label:'重新核算', cls:'pri', run:() => quote(policySettings(s.config, s.devices, choice, count(), depthSelect?.value))}]});
+            actions:[{label:'取消'}, {label:'重新核算', cls:'pri', run:() => {
+                const next = policySettings(s.config, s.devices, choice, count(), depthSelect?.value);
+                if (iq3 && choice === 'mapped') {
+                    const v = get(s.config);
+                    next.inference = {...v, model_id:QWEN, mtp:['0','1','2'].includes(v.mtp) ? v.mtp : 'auto',
+                        lookup:v.lookup === 1 || v.lookup === 2 ? v.lookup : 0};
+                }
+                quote(next);
+            }}]});
         const group = $('op-policies'), select = $('op-cpu'), depthSelect = $('op-cpu-mtp');
         const count = () => choice === assistKey && select ? Number(select.value) : 0;
         function hint() {
@@ -962,6 +983,6 @@ const nxOpt = (() => {
     return {QWEN, FLASH, BONSAI, WINDOWS, REPLICAS, get, custom, priced, mixed, flashBoost, tier, summary, cpuSummary, settings, draftSettings, kvIssue,
         precision, performanceIssue, performanceHint, adapt, wideIssue, clearWide, clearStageCuts, problem, replicaParallel, replicaLabel, replicaIssue,
         helperOn, volta, needsPhase, constraint, cutIssue, pilot, bridge, helperOptions, cutLabel, cutsValid, sameCuts, cutDialog,
-        title, available, policySettings, name, experimental, modelOf, weightLabel, mtpLabel, isIQ3XXS, status, storage, comparison, cost, duetFacts, timing,
+        title, available, policySettings, name, experimental, modelOf, weightLabel, mtpLabel, isIQ3XXS, pinIssue, hostWeights, status, storage, comparison, cost, duetFacts, timing,
         draftDialog, flashDialog, policyDialog, modelsDialog};
 })();

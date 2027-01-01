@@ -33,6 +33,7 @@ template<class F>
 auto dispatch(Encoding type, F f) {
     switch (type) {
         case Encoding::IQ3_XXS: return f(static_cast<const IQ3XXS*>(nullptr));
+        case Encoding::IQ3_P: return f(static_cast<const IQ3P*>(nullptr));
         case Encoding::IQ3_S: return f(static_cast<const IQ3S*>(nullptr));
         case Encoding::IQ4_XS: return f(static_cast<const IQ4XS*>(nullptr));
         case Encoding::IQ4_NL: return f(static_cast<const IQ4NL*>(nullptr));
@@ -51,6 +52,7 @@ auto dispatch(Encoding type, F f) {
 
 template<class T> constexpr int width = 1;
 template<> constexpr int width<IQ3XXS> = 256;
+template<> constexpr int width<IQ3P> = 256;
 template<> constexpr int width<IQ3S> = 256;
 template<> constexpr int width<IQ4XS> = 256;
 template<> constexpr int width<IQ4NL> = 32;
@@ -105,6 +107,7 @@ __device__ __forceinline__ float plane_value(const T& b, int plane, int lane) {
     if constexpr (std::is_same_v<T, Q6>) return q6(b, plane, lane);
     else if constexpr (std::is_same_v<T, Q4> || std::is_same_v<T, Q5>) return k_affine(b, plane, lane);
     else if constexpr (std::is_same_v<T, IQ4XS>) return iq4_xs(b, plane, lane);
+    else if constexpr (std::is_same_v<T, IQ3P>) return value(&b,32*plane+lane);
     else return iq3(b, plane, lane);
 }
 

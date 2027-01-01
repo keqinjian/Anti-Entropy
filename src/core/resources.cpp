@@ -118,7 +118,8 @@ void limit_cores(unsigned count, bool use_cuda) {
         throw std::runtime_error("cannot apply CPU budget");
 }
 
-Host probe(const std::vector<int>& gpus, bool inventory) {
+namespace {
+Host probe_host(const std::vector<int>& gpus, bool inventory, unsigned core_budget) {
     Host host{};
     host.cores = static_cast<unsigned>(core_masks().size());
 #ifdef _WIN32
@@ -135,6 +136,10 @@ Host probe(const std::vector<int>& gpus, bool inventory) {
         if (key=="MemAvailable:") { host.free_ram = value*1024; break; }
     }
 #endif
+    // Keep the original capacity for planning. On Linux, CUDA may create
+    // helper threads during its first call; those threads inherit the current
+    // affinity, not a mask applied later to the calling thread.
+    if (core_budget && core_budget<=host.cores) limit_cores(core_budget,!gpus.empty());
     host.gpu_status = "disabled";
 #ifdef AE_CUDA
     if (!inventory && gpus.empty()) return host;
@@ -166,5 +171,14 @@ Host probe(const std::vector<int>& gpus, bool inventory) {
     host.gpu_status = "cpu_build";
 #endif
     return host;
+}
+}
+
+Host probe(const std::vector<int>& gpus, bool inventory) {
+    return probe_host(gpus,inventory,0);
+}
+
+Host probe_limited(const std::vector<int>& gpus, unsigned cores) {
+    return probe_host(gpus,false,cores);
 }
 }

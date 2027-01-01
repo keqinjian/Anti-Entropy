@@ -70,6 +70,7 @@ Engine::Lane::Lane(Shape shape, float* base, bool cache)
       snapshot(cache ? base + shape.state_floats() : nullptr) {}
 
 qwen::Plan plan(const Model& model, const Host& host, const Limits& limits, const qwen::Request& r) {
+    if (r.cpu_int8) throw std::invalid_argument("CPU INT8 requires Flash Next");
     if (!supports(model)) throw std::invalid_argument("expected one Prism Bonsai 2B or 27B GGUF");
     const auto shape = is_27b(model) ? large : compact;
     if (limits.gpus.size() != 1 || limits.caps.size() != 1)

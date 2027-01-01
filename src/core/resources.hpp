@@ -20,6 +20,10 @@ struct Host {
 
 // An empty device list means CPU only. Probe memory only on authorized devices.
 Host probe(const std::vector<int>& gpus, bool inventory = false);
+// Apply a feasible core budget before initializing CUDA. Retain the original
+// core capacity in Host so planners can report an excessive requested budget.
+// On Linux the mask affects only the calling thread and threads it creates.
+Host probe_limited(const std::vector<int>& gpus, unsigned cores);
 // Call before the first CUDA operation in entry points that bypass probe().
 void require_cuda_host();
 void require_budget(const char* resource, uint64_t needed, uint64_t available);

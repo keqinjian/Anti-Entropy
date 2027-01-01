@@ -75,7 +75,7 @@ PleTable::PleTable(const Model& m,size_t slots,size_t mapping,unsigned readers)
     if (mapping>=table_.bytes) view_=std::make_shared<ReadView>(file_,table_.offset,table_.bytes);
     else window_=mapping;
 #ifdef _WIN32
-    readers_=std::clamp(readers,1u,4u);
+    readers_=std::clamp(readers,1u,max_readers);
 #else
     (void)readers;
 #endif
@@ -85,27 +85,74 @@ PleTable::PleTable(const Model& m,const PleTable& source)
     : file_(m.owner(name).path),view_(source.view_),table_(source.table_),
       stride_(source.stride_),slots_(source.slots_.size()) {}
 
+void PleTable::read_row(int id,Packed& dst,Stats& count) {
+    if (id<0 || uint64_t(id)>=table_.dims[1]) throw std::out_of_range("PLE row");
+    ++count.rows;
+    if (slots_.get(id,dst.data())) {
+        ++count.hits;
+        return;
+    }
+    const auto offset=table_.offset+stride_*id;
+    if (view_) pack_row(view_->data()+stride_*id,stride_,dst);
+    else if (stride_==sizeof(Packed)) file_.read(offset,dst.data(),sizeof(Packed));
+    else {
+        std::array<std::byte,iq4_bytes> raw;
+        file_.read(offset,raw.data(),raw.size());
+        pack_row(raw.data(),raw.size(),dst);
+    }
+    count.page_spans+=1+(offset%4096+stride_>4096);
+    slots_.put(id,dst.data());
+}
+
 void PleTable::read(const RowIds& ids,Tile& dst) {
-    for (int j=0;j<16;++j) {
-        auto id=ids[j];
-        if (id<0 || uint64_t(id)>=table_.dims[1]) throw std::out_of_range("PLE row");
-        ++stats.rows;
-        if (slots_.get(id,dst[j].data())) {
-            ++stats.hits;
-            continue;
-        }
-        const auto offset=table_.offset+stride_*id;
-        if (view_) pack_row(view_->data()+stride_*id,stride_,dst[j]);
-        else if (stride_==sizeof(Packed)) file_.read(offset,dst[j].data(),sizeof(Packed));
-        else {
-            std::array<std::byte,iq4_bytes> raw;
-            file_.read(offset,raw.data(),raw.size());
-            pack_row(raw.data(),raw.size(),dst[j]);
-        }
-        stats.page_spans+=1+(offset%4096+stride_>4096);
-        slots_.put(id,dst[j].data());
+    for (int j=0;j<16;++j) read_row(ids[j],dst[j],stats);
+}
+
+#ifdef _WIN32
+void PleTable::gather_parallel(const qwen::PleIndex& index,std::span<const int> history,std::span<Tile> dst) {
+    // Give each cache slot one owner. Colliding rows keep their
+    // original order even when page faults finish out of order.
+    if (!crew_) crew_=std::make_unique<Workers>(readers_);
+    std::array<RowIds,256> ids;
+    std::array<Stats,max_readers> counts{};
+    const auto begin=history.size()-dst.size();
+    for (size_t lo=0;lo<dst.size();lo+=ids.size()) {
+        const auto n=std::min(ids.size(),dst.size()-lo);
+        for (size_t i=0;i<n;++i) ids[i]=index.ple_rows(history.first(begin+lo+i+1));
+        crew_->run([&](unsigned lane) {
+            const size_t first=slots_.size()*lane/readers_,end=slots_.size()*(lane+1)/readers_;
+            auto local=counts[lane];
+            std::array<Row,256> rows;
+            size_t count=0;
+            codec::RowHints hints;
+            auto flush=[&] {
+                hints.flush();
+                for (size_t i=0;i<count;++i) {
+                    const auto [id,at]=rows[i];
+                    read_row(id,dst[lo+at/16][at%16],local);
+                }
+                count=0;
+            };
+            for (int i=0;i<int(n);++i) for (int j=0;j<16;++j) {
+                const int id=ids[i][j];
+                const auto slot=slots_.slot(id);
+                if (slot<first || slot>=end) continue;
+                if (unsigned(id)<table_.dims[1] && !slots_.contains(id))
+                    hints.add(view_->data()+stride_*id,stride_);
+                rows[count++]={id,16*i+j};
+                if (count==rows.size()) flush();
+            }
+            if (count) flush();
+            counts[lane]=local;
+        });
+    }
+    for (const auto& c:counts) {
+        stats.rows+=c.rows;
+        stats.hits+=c.hits;
+        stats.page_spans+=c.page_spans;
     }
 }
+#endif
 
 void PleTable::gather(const qwen::PleIndex& index,std::span<const int> history,std::span<Tile> dst) {
     const auto begin=history.size()-dst.size();
@@ -159,6 +206,8 @@ void PleTable::gather(const qwen::PleIndex& index,std::span<const int> history,s
             for (;lo<end;++lo) read(ids_at(lo),dst[lo]);
             if (elapsed(start)>150) break;  // 512 rows, microseconds
         }
+        if (readers_>1 && slots_.size() && dst.size()-lo>=96)
+            return gather_parallel(index,history,dst.subspan(lo));
         // Compute each ID once. Keep cache collisions in token order.
         std::array<RowIds,16> block;
         for (;lo<dst.size();lo+=block.size()) {

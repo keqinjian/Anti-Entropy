@@ -1,11 +1,11 @@
 #include "model.hpp"
+#include "vector_cache.hpp"
 #include "text.hpp"
 #include "gemv.cuh"
 #include "core/binary_file.hpp"
 #include "backends/memory.hpp"
 
 #include <algorithm>
-#include <bit>
 #include <cmath>
 #include <stdexcept>
 
@@ -122,19 +122,9 @@ void Model::raw(std::string_view name, size_t offset, void* dst, size_t bytes, u
 std::span<const float> Model::values(std::string_view name, size_t count) {
     const auto& t = tensor(name);
     auto& values = impl->vectors[t.name];
-    if (values.empty()) {
-        if (t.type == "F32" && count * sizeof(float) == t.bytes) {
-            values.resize(count);
-            raw(name, 0, values.data(), t.bytes);
-        } else if (t.type == "BF16" && 2 * count == t.bytes) {
-            std::vector<std::uint16_t> bits(count);
-            raw(name, 0, bits.data(), t.bytes);
-            values.resize(bits.size());
-            std::ranges::transform(bits, values.begin(), [](auto b) { return std::bit_cast<float>(unsigned(b) << 16); });
-        } else throw std::runtime_error("invalid vector " + t.name);
-    }
-    if (values.size() != count) throw std::invalid_argument(t.name);
-    return values;
+    return cached_values(values, t, count, [&](void* dst, size_t bytes) {
+        raw(name, 0, dst, bytes);
+    });
 }
 
 // The 24 HC outputs can be accumulated in parallel, with each output
