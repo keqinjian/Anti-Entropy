@@ -98,7 +98,7 @@ if(AE_CUDA)
   set(op_key "${PROJECT_VERSION}|${CMAKE_CUDA_COMPILER_VERSION}|${CMAKE_CUDA_ARCHITECTURES}|${CMAKE_CUDA_FLAGS}|${CMAKE_BUILD_TYPE}|${AE_CUBLAS}")
   foreach(source IN ITEMS encoding.hpp matvec.cuh matvec.cu matvec.detail.cuh quant_k.detail.cuh ../flash/grids.hpp hc_packed.cuh verify_hc.cuh verify_output.cuh
                           dense.cu matrix_path.cuh q8_product.cuh winner.cu winner.cuh winner.detail.cuh winner_filter.cuh
-                          ../flash/head_screen.cuh ../flash/draft_ops.cu ../flash/kernels.cu ../flash/stripe.cuh
+                          ../flash/head_screen.cuh ../flash/paired_pick.cuh ../flash/draft_ops.cu ../flash/kernels.cu ../flash/stripe.cuh
                           bunny_ops.cpp bunny_ops.hpp verify_input.cu verify_input.cuh short_panels.cuh
                           batch.cu batch.cuh q5_dot.cuh q6_rows.cuh gated.cu routed_iq.cuh routed_iq_gate.cuh routed_iq_down.cuh routed_tensor.cu
                           ../../tools/opbench_iq.hpp

@@ -48,6 +48,15 @@ constexpr bool mixed_panel_policy() {
         effective_expert_math(RoutedMath::i8x3,false,Encoding::Q6_K,Encoding::Q6_K,Encoding::Q6_K)==RoutedMath::i8x3;
 }
 
+static_assert(ae::supports_matmul_mode(60,ae::MatmulMode::strict));
+static_assert(ae::supports_matmul_mode(61,ae::MatmulMode::strict));
+static_assert(!ae::supports_matmul_mode(60,ae::MatmulMode::fast));
+static_assert(!ae::supports_matmul_mode(61,ae::MatmulMode::staged));
+static_assert(ae::supports_matmul_mode(70,ae::MatmulMode::guarded));
+static_assert(ae::supports_matmul_mode(120,ae::MatmulMode::guarded));
+constexpr ExpertPolicy p100{60,false}, p40{61,false};
+static_assert(p100.select(RoutedMath::i8x2,Encoding::IQ3_S,2048)==RoutedMath::fp32);
+static_assert(p40.select(RoutedMath::i8x3,Encoding::Q6_K,2048)==RoutedMath::fp32);
 static_assert(mixed_iq_panel(Encoding::IQ3_P,Encoding::IQ3_P,Encoding::IQ4_XS));
 static_assert(!mixed_iq_panel(Encoding::IQ3_S,Encoding::IQ3_XXS,Encoding::IQ4_XS));
 

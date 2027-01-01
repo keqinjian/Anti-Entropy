@@ -65,8 +65,14 @@ struct Selection {
         if (matrix!="boost") return;
         if (!tune.sgemm && !r.sgemm)
             throw std::invalid_argument("--matmul boost conflicts with --no-sgemm");
-        if (!boost)
-            throw std::invalid_argument("boost requires cuBLAS and a compatible GPU plan (Flash Next needs at least one SM80+ GPU)");
+        if (!boost) {
+            for (int id:limits.gpus) {
+                const auto gpu=std::ranges::find(host.devices,id,&Device::ordinal);
+                if (gpu!=host.devices.end() && !supports_matmul_mode(gpu->sm,MatmulMode::staged))
+                    throw std::invalid_argument("Pascal (SM60/61) requires --matmul strict; Boost is unsupported");
+            }
+            throw std::invalid_argument("boost requires cuBLAS and a compatible GPU plan (Flash Next needs all GPUs SM70+ and at least one SM80+)");
+        }
         r.matmul=*boost;
         r.sgemm=true;
         r.auto_codec=!explicit_codec && *boost!=MatmulMode::flash_iq;

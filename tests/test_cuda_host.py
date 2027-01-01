@@ -274,10 +274,10 @@ New-StubExe (Join-Path $tools 'cmake.exe') 'Console.WriteLine("cmake version 3.3
 New-StubExe (Join-Path $tools 'ninja.exe') 'Console.WriteLine("1.12.0"); return 0;'
 New-StubExe $smi 'var log = Environment.GetEnvironmentVariable("AE_SMI_LOG"); if (!string.IsNullOrEmpty(log)) System.IO.File.AppendAllText(log, "hit\n"); Console.WriteLine("7.0"); return 0;'
 New-StubExe $nvcc11 'if (args.Length > 0 && args[0] == "--list-gpu-code") { Console.WriteLine("sm_70"); } else { Console.WriteLine("Cuda compilation tools, release 11.6, V11.6.55"); } return 0;'
-New-StubExe $nvcc12 'if (args.Length > 0 && args[0] == "--list-gpu-code") { Console.WriteLine("sm_70"); Console.WriteLine("sm_75"); } else { Console.WriteLine("Cuda compilation tools, release 12.8, V12.8.61"); } return 0;'
+New-StubExe $nvcc12 'if (args.Length > 0 && args[0] == "--list-gpu-code") { Console.WriteLine("sm_60"); Console.WriteLine("sm_61"); Console.WriteLine("sm_70"); Console.WriteLine("sm_75"); } else { Console.WriteLine("Cuda compilation tools, release 12.8, V12.8.61"); } return 0;'
 New-StubExe $nvcc13 'if (args.Length > 0 && args[0] == "--list-gpu-code") { Console.WriteLine("sm_75"); } else { Console.WriteLine("Cuda compilation tools, release 13.0, V13.0.88"); } return 0;'
 New-StubExe $nvcc127 'if (args.Length > 0 && args[0] == "--list-gpu-code") { Console.WriteLine("sm_70"); } else { Console.WriteLine("Cuda compilation tools, release 12.7, V12.7.1"); } return 0;'
-New-StubExe $nvcc129 'if (args.Length > 0 && args[0] == "--list-gpu-code") { Console.WriteLine("sm_70"); Console.WriteLine("sm_103"); Console.WriteLine("sm_121"); } else { Console.WriteLine("Cuda compilation tools, release 12.9, V12.9.86"); } return 0;'
+New-StubExe $nvcc129 'if (args.Length > 0 && args[0] == "--list-gpu-code") { Console.WriteLine("sm_60"); Console.WriteLine("sm_61"); Console.WriteLine("sm_70"); Console.WriteLine("sm_103"); Console.WriteLine("sm_121"); } else { Console.WriteLine("Cuda compilation tools, release 12.9, V12.9.86"); } return 0;'
 
 $emptyDeps = Join-Path $base 'empty-deps'
 $buildDir = Join-Path $base 'build'
@@ -358,6 +358,18 @@ Reset-SmiLog
 $e11 = $clean.Clone(); $e11.CUDA_PATH = Join-Path $base 'v12.8'
 $r11 = Invoke-Script $studio @('-BuildOnly', '-BuildDir', $buildDir, '-Deps', $emptyDeps, '-Architectures', '103;121') $e11
 Assert-True ($r11.Code -ne 0 -and $r11.Text -match 'Blackwell' -and $r11.Text -match '12\.9' -and (Get-SmiCalls) -eq 0) 'studio-missing-12.9' $r11.Text
+
+# 12. Explicit Pascal never selects CUDA 13 even on a mixed machine.
+Reset-SmiLog
+$e12 = $clean.Clone(); $e12.CUDACXX = $nvcc13; $e12.CUDA_PATH_V12_8 = Join-Path $base 'v12.8'
+$r12 = Invoke-Script $studio @('-BuildOnly', '-BuildDir', $buildDir, '-Deps', $emptyDeps, '-Architectures', '60-real;61-real') $e12
+Assert-True ($r12.Code -ne 0 -and $r12.Text -match 'Pascal' -and (Get-SmiCalls) -eq 0) 'studio-pascal-explicit-13' $r12.Text
+
+# 13. Choose a CUDA 12.x compiler with *both* requested targets, not just SM70.
+Reset-SmiLog
+$e13 = $clean.Clone(); $e13.CUDA_PATH = Join-Path $base 'v12.7'; $e13.CUDA_PATH_V12_8 = Join-Path $base 'v12.8'
+$r13 = Invoke-Script $studio @('-BuildOnly', '-BuildDir', $buildDir, '-Deps', $emptyDeps, '-Architectures', '60-real;61-real') $e13
+Assert-True ($r13.Text.Contains($nvcc12) -and $r13.Text -match 'Pascal' -and $r13.Text -match 'cpp-httplib' -and (Get-SmiCalls) -eq 0) 'studio-pascal-fallback-12.8' $r13.Text
 
 Write-Output 'OK'
 """

@@ -31,6 +31,9 @@ macro(ae_check_cuda_compiler)
           "12.0-12.7 untested, verified with CUDA 12.8). "
           "Use CUDA 12.8 or 12.9 for Volta (SM70) compatibility.")
       endif()
+      if(CMAKE_MATCH_1 VERSION_GREATER_EQUAL "13.0" AND CMAKE_CUDA_ARCHITECTURES MATCHES "(^|;)(60|61)(-real|-virtual)?(;|$)")
+        message(FATAL_ERROR "Pascal (SM60/61) requires CUDA Toolkit 12.x; CUDA 13 removed these offline targets. Use CUDA 12.8 or 12.9.")
+      endif()
     endif()
   endif()
   unset(_ae_cuda_probe)
@@ -60,6 +63,11 @@ macro(ae_finalize_cuda_architectures)
       "Anti-Entropy requires CUDA Toolkit 12.0 or newer (found ${CUDAToolkit_VERSION}; "
       "12.0-12.7 untested, verified with CUDA 12.8). "
       "Use CUDA 12.8 or 12.9 for Volta (SM70) compatibility.")
+  endif()
+  if(CMAKE_CUDA_ARCHITECTURES MATCHES "(^|;)(60|61)(-real|-virtual)?(;|$)" AND
+     (CUDAToolkit_VERSION VERSION_GREATER_EQUAL "13.0" OR
+      (CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA" AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "13.0")))
+    message(FATAL_ERROR "Pascal (SM60/61) requires a matching CUDA 12.x compiler and toolkit; CUDA 13 removed these offline targets. Use CUDA 12.8 or 12.9.")
   endif()
   if(ae_default_architectures)
     # Use the compiler that will actually emit the device code; the toolkit

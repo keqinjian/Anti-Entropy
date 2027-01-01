@@ -9,9 +9,20 @@ static_assert(experts==512 && active==10 && 3*active<=32);
 // on every pass. Key zero pads short warps. A zero probability has key 1.
 __device__ __forceinline__ void compact(uint2 item,uint2* dst) {
     const unsigned lane=threadIdx.x&31;
+#if __CUDA_ARCH__ >= 700
     unsigned rank=__popc(__match_any_sync(mask,item.x)&((1u<<lane)-1));
     #pragma unroll
     for (int i=0;i<32;++i) rank+=__shfl_sync(mask,item.x,i)>item.x;
+#else
+    // The whole warp participates. Fold the tie break into the existing
+    // shuffle ranking when MATCH.ANY is unavailable.
+    unsigned rank=0;
+    #pragma unroll
+    for (int i=0;i<32;++i) {
+        const auto key=__shfl_sync(mask,item.x,i);
+        rank+=key>item.x || (key==item.x && unsigned(i)<lane);
+    }
+#endif
     if (rank<active) dst[(threadIdx.x/32)*active+rank]=item;
 }
 
@@ -72,7 +83,16 @@ __global__ void merge(Route* out,int rows) {
     const bool valid=lane<rows*active;
     const unsigned id=valid ? out[lane].first : experts+lane;
     const float gain=valid ? out[lane].gain[0] : 0.f;
+#if __CUDA_ARCH__ >= 700
     unsigned peers=__match_any_sync(mask,id);
+#else
+    // All 32 lanes (including padding) have distinct or valid expert IDs.
+    // Match the same ID set as MATCH.ANY, preserving original row order.
+    unsigned peers=0;
+    #pragma unroll
+    for (int i=0;i<32;++i)
+        if (__shfl_sync(mask,id,i)==id) peers|=1u<<i;
+#endif
     const bool first=valid && int(lane)==__ffs(peers)-1;
     if (valid) {
         out[lane].first=out[lane].pick[0]=lane;

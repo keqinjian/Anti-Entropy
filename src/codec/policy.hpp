@@ -43,6 +43,12 @@ inline CodecPolicy parse_codec_policy(std::string_view name) {
 enum class MatmulMode { strict, compensated, fast, compensated4, tail3, staged, cascade, progressive, guarded, tiled,
                         flash_iq };
 
+// Pascal has no Tensor Cores. The compatibility path only admits the
+// existing strict recipe; layout and residency remain separate policies.
+constexpr bool supports_matmul_mode(int sm,MatmulMode mode) {
+    return (sm!=60 && sm!=61) || mode==MatmulMode::strict;
+}
+
 constexpr bool guarded_prefill(MatmulMode m) {
     return m==MatmulMode::guarded || m==MatmulMode::tiled;
 }

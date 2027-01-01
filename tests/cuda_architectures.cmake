@@ -89,6 +89,12 @@ ae_select_cuda_architectures()
 ae_finalize_cuda_architectures()
 check_architectures("native")
 
+set(CMAKE_CUDA_ARCHITECTURES "60-real;61-real;89-real")
+set(CUDAToolkit_VERSION "12.9")
+ae_select_cuda_architectures()
+ae_finalize_cuda_architectures()
+check_architectures("60-real;61-real;89-real")
+
 # Regression coverage for CUDA < 12 rejection without a GPU or real toolkit.
 set(ae_probe_dir "${CMAKE_CURRENT_BINARY_DIR}/ae_cuda_probe_test")
 file(REMOVE_RECURSE "${ae_probe_dir}")
@@ -106,17 +112,41 @@ if(ae_fin_rc EQUAL 0 OR NOT ae_fin_err MATCHES "11\\.6")
   message(FATAL_ERROR "finalize 11.6: expected rejection, got rc=${ae_fin_rc} err=${ae_fin_err}")
 endif()
 
+set(ae_pascal_script "${ae_probe_dir}/pascal.cmake")
+file(WRITE "${ae_pascal_script}"
+  "include(\"${CMAKE_CURRENT_LIST_DIR}/../cmake/CudaArchitectures.cmake\")\n"
+  "ae_select_cuda_architectures()\n"
+  "ae_finalize_cuda_architectures()")
+foreach(target IN ITEMS "60" "61-real" "60-virtual")
+  execute_process(COMMAND "${CMAKE_COMMAND}" "-DCMAKE_CUDA_ARCHITECTURES=${target}"
+    "-DCUDAToolkit_VERSION=13.0" -P "${ae_pascal_script}"
+    RESULT_VARIABLE ae_rc ERROR_VARIABLE ae_err)
+  if(ae_rc EQUAL 0 OR NOT ae_err MATCHES "Pascal")
+    message(FATAL_ERROR "Expected clear Pascal error: ${ae_rc} ${ae_err}")
+  endif()
+endforeach()
+
 if(NOT WIN32)
   set(ae_nvcc11 "${ae_probe_dir}/cuda11/bin/nvcc")
   set(ae_nvcc12 "${ae_probe_dir}/cuda12/bin/nvcc")
+  set(ae_nvcc13 "${ae_probe_dir}/cuda13/bin/nvcc")
+  file(MAKE_DIRECTORY "${ae_probe_dir}/cuda13/bin")
   file(WRITE "${ae_nvcc11}" "#!/bin/sh\necho 'Cuda compilation tools, release 11.6, V11.6.55'\n")
   file(WRITE "${ae_nvcc12}" "#!/bin/sh\necho 'Cuda compilation tools, release 12.8, V12.8.61'\n")
-  file(CHMOD "${ae_nvcc11}" "${ae_nvcc12}" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE)
+  file(WRITE "${ae_nvcc13}" "#!/bin/sh\necho 'Cuda compilation tools, release 13.0, V13.0.88'\n")
+  file(CHMOD "${ae_nvcc11}" "${ae_nvcc12}" "${ae_nvcc13}" PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE)
 
   set(ae_check_script "${ae_probe_dir}/check.cmake")
   file(WRITE "${ae_check_script}"
     "include(\"${CMAKE_CURRENT_LIST_DIR}/../cmake/CudaArchitectures.cmake\")\n"
     "ae_check_cuda_compiler()\n")
+
+  execute_process(COMMAND "${CMAKE_COMMAND}" "-DCMAKE_CUDA_COMPILER=${ae_nvcc13}"
+    "-DCMAKE_CUDA_ARCHITECTURES=60-real;61-real" -P "${ae_check_script}"
+    RESULT_VARIABLE ae_rc ERROR_VARIABLE ae_err)
+  if(ae_rc EQUAL 0 OR NOT ae_err MATCHES "Pascal")
+    message(FATAL_ERROR "Expected early CUDA13/Pascal rejection: ${ae_rc} ${ae_err}")
+  endif()
 
   set(ae_saved_path "$ENV{PATH}")
   set(ae_saved_cudacxx "$ENV{CUDACXX}")

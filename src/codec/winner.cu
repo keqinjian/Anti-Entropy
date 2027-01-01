@@ -96,10 +96,10 @@ __global__ void prepare(const float* __restrict__ x,Scratch* __restrict__ dst) {
 }
 
 __device__ __forceinline__ int dot(int4 a,int4 b,int s=0) {
-    s=__dp4a(a.x,b.x,s);
-    s=__dp4a(a.y,b.y,s);
-    s=__dp4a(a.z,b.z,s);
-    return __dp4a(a.w,b.w,s);
+    s=signed_byte_dot(a.x,b.x,s);
+    s=signed_byte_dot(a.y,b.y,s);
+    s=signed_byte_dot(a.z,b.z,s);
+    return signed_byte_dot(a.w,b.w,s);
 }
 template<int half>
 __device__ __forceinline__ int4 high(int4 q) {

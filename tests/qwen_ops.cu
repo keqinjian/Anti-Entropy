@@ -1,6 +1,8 @@
 #include "core/resources.hpp"
 #include "backends/memory.hpp"
 #include "backends/qwen_ops.cuh"
+#include "backends/warp.cuh"
+#include "flash/kernels.cuh"
 #include "codec/ple.cuh"
 #include <algorithm>
 #include <cstring>
@@ -37,6 +39,79 @@ std::vector<float> values(size_t n) {
     std::vector<float> v(n);
     for (auto& x : v) x=(int(rng()%1024)-512)/512.f;
     return v;
+}
+
+// The SM60 implementation is a signed-byte dot in a modular INT32
+// accumulator. GP10x and later run native DP4A over the same edge cases.
+__global__ void packed_dot(const int4* inputs,unsigned* outputs) {
+    const unsigned i=threadIdx.x;
+    const auto x=inputs[i];
+    outputs[i]=unsigned(signed_byte_dot(x.x,x.y,x.z));
+}
+void packed_dots() {
+    Array<int4> inputs(32);
+    Array<unsigned> outputs(32);
+    std::vector<int4> in(32);
+    std::vector<unsigned> expected(32);
+    const unsigned patterns[]={0,0x80808080u,0x7f7f7f7fu,0x0080ff7fu,0xff010203u,0x817f01feu};
+    for (unsigned i=0;i<in.size();++i) {
+        const auto a=patterns[i%6], b=patterns[(i/6+i)%6], seed=i%2 ? 0x7fffffffu : 0x80000000u;
+        in[i]=make_int4(int(a),int(b),int(seed),0);
+        std::int64_t sum=std::int64_t(seed);
+        for (unsigned j=0;j<32;j+=8) {
+            const int x=int((a>>j)&255), y=int((b>>j)&255);
+            sum+=(x<128 ? x : x-256)*(y<128 ? y : y-256);
+        }
+        expected[i]=unsigned(sum);
+    }
+    inputs.set(in);
+    packed_dot<<<1,32>>>(inputs.data,outputs.data);
+    check(cudaGetLastError());
+    if (outputs.read()!=expected) throw std::runtime_error("packed signed-byte dot");
+}
+
+void paired_flash_route() {
+    namespace flash=ae::flash;
+    namespace gpu=ae::flash::gpu;
+    Array<gpu::Byte> weight(flash::experts);
+    Array<const gpu::Byte*> directory(flash::experts);
+    std::vector<const gpu::Byte*> addresses(flash::experts);
+    for (unsigned id=0;id<flash::experts;++id) addresses[id]=weight.data+id;
+    directory.set(addresses);
+    for (int n:{2,3}) {
+        Array<float> logits(n*flash::experts);
+        Array<gpu::Route> serial(n*flash::active),paired(serial.size);
+        for (int fixture=0;fixture<3;++fixture) {
+            std::vector<float> in(logits.size);
+            for (int row=0;row<n;++row) for (unsigned id=0;id<flash::experts;++id) {
+                // All equal, repeated cross-row winners from several warps,
+                // and underflowed candidates with a single nonzero winner.
+                in[row*flash::experts+id]=fixture==0 ? 1.f : fixture==1 ?
+                    float((id*17+row*11)%43) : id==unsigned(row) ? 0.f : -1000.f;
+            }
+            logits.set(in);
+            gpu::route(nullptr,logits.data,serial.data,directory.data,n,false);
+            gpu::route(nullptr,logits.data,paired.data,directory.data,n,true);
+            check(cudaGetLastError());
+            auto reference=serial.read(), merged=paired.read();
+            for (unsigned i=0;i<reference.size();++i) {
+                const auto& got=merged[i];
+                unsigned first=0;
+                while (reference[first].slot!=reference[i].slot) ++first;
+                if (got.slot!=reference[i].slot || got.first!=int(i) || got.pick[0]!=int(i) ||
+                    got.gain[0]!=reference[i].gain[0])
+                    throw std::runtime_error("paired Flash row ranking");
+                int count=0;
+                if (first==i) for (unsigned j=i;j<reference.size();++j) {
+                    if (reference[j].slot!=reference[i].slot) continue;
+                    if (got.pick[count]!=int(j) || got.gain[count]!=reference[j].gain[0])
+                        throw std::runtime_error("paired Flash merge order");
+                    ++count;
+                }
+                if (got.count!=count) throw std::runtime_error("paired Flash peer count");
+            }
+        }
+    }
 }
 
 void groups() {
@@ -174,6 +249,8 @@ void batch() {
 
 int main() try {
     ae::require_cuda_host();
+    packed_dots();
+    paired_flash_route();
     groups();
     batch();
     mixed_projection();

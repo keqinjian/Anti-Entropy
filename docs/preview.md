@@ -23,6 +23,8 @@
 
 **使用 RTX 50 / RTX PRO Blackwell、B200/B300 或 GB10**　默认 CUDA 12.8 构建加入 SM100/120；12.9 及更新版还加入 SM103/121。带 V100 与 Blackwell 的混卡主机优先选择同时支持其设备架构的 CUDA 12.8/12.9；CUDA 13 不含 SM70 原生目标。旧版预编译包可能依赖 PTX 兼容，不能视为原生支持。请先用 `ae devices`、[Blackwell 编译与验收指南](blackwell.md)核对目标，并预览具体预算。Blackwell 实卡端到端性能、精度和 RT 等专用路径仍待验收。
 
+**使用 Tesla P100/P40/P4 或 GTX 10 系列 Pascal**　需要 CUDA 12.x 源码编译并显式加入 SM60/61；默认发行目标不包含 Pascal。仅支持严格矩阵配方，不能据此推断整模已验收。参见 [Pascal 编译与验收指南](pascal.md)。
+
 在「部署」中选中单张 V100 后，可按卡容量试算 Qwen4。16 GiB 档流式读取专家，32 GiB 档优先让全部专家留在显存。预算较紧的 32 GiB 卡同样可以走流式路径。先用常规锁页额度，主存宽裕时再确认是否启用 GPU 直读。[两档的上限和复测命令](field.md#v100)。
 
 <a id="practice"></a>

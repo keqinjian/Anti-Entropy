@@ -81,6 +81,9 @@ std::optional<MatmulMode> boost_matmul(const Model& model,const Host& host,const
         const auto d=std::ranges::find(host.devices,id,&Device::ordinal);
         return d==host.devices.end() ? 0 : d->sm;
     };
+    if (std::ranges::any_of(limits.gpus,[&](int id) {
+        return !supports_matmul_mode(capability(id),MatmulMode::staged);
+    })) return {};
     if (r.prefill_helper) {
         // The helper planner also admits a Volta device for the FP32 prefix.
         if (!r.cpu_experts && !mapped_policy(r.codec_policy) && capability(limits.gpus.front())>=80)

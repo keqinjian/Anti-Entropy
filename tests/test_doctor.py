@@ -176,6 +176,36 @@ class DoctorTest(unittest.TestCase):
         host["devices"] = host["devices"][:1]
         self.assertNotIn("hopper_build", doctor.inventory(json.dumps(host)))
 
+    def test_pascal_inventory_reports_opt_in_targets(self):
+        host = dict(physical_cores=8, ram_bytes=128 << 30, available_bytes=100 << 30,
+                    devices=[dict(gpu=i, sm=sm, vram_bytes=24 << 30)
+                             for i, sm in enumerate((60, 61, 89))])
+        for targets, expected in (
+            ("60-real,61,89", ["configured", "configured"]),
+            ("60-virtual,89", ["not_listed", "not_listed"]),
+            ("60-real,89", ["configured", "not_listed"]),
+            ("native", ["unknown", "unknown"]),
+            (PRIVATE, ["unknown", "unknown"]),
+        ):
+            report = doctor.inventory(json.dumps(dict(host, cuda_targets=targets)))
+            self.assertEqual(report["status"], "warning")
+            self.assertIn("Pascal", report["message"])
+            self.assertEqual([card["native_target"] for card in report["devices"][:2]], expected)
+            self.assertNotIn("native_target", report["devices"][2])
+            self.assertNotIn(PRIVATE, json.dumps(report))
+
+    def test_mixed_architecture_inventory_advice(self):
+        host = dict(physical_cores=8, ram_bytes=128 << 30, available_bytes=100 << 30,
+                    devices=[dict(gpu=i, sm=sm, vram_bytes=24 << 30)
+                             for i, sm in enumerate((60, 61, 90, 120, 89))],
+                    cuda_targets="60-real,61-virtual,90,120-real,89")
+        report = doctor.inventory(json.dumps(host))
+        self.assertEqual(report["status"], "warning")
+        for name in ("pascal_build", "hopper_build", "blackwell_build"):
+            self.assertEqual(report[name]["status"], "warning")
+        self.assertEqual([card.get("native_target") for card in report["devices"]],
+                         ["configured", "not_listed", "configured", "configured", None])
+
     def test_missing_gpu_and_invalid_inventory_are_blocked_without_driver_output(self):
         host = dict(physical_cores=4, ram_bytes=32 << 30, available_bytes=16 << 30, cuda=PRIVATE, devices=[])
         for raw in (json.dumps(host).encode(), PRIVATE.encode()):

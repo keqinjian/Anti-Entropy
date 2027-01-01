@@ -437,6 +437,8 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
         auto it=std::find_if(host.devices.begin(),host.devices.end(),
                              [&](auto& d){return d.ordinal==limits.gpus[j];});
         if (it==host.devices.end()) throw std::runtime_error("requested GPU not available");
+        if (!supports_matmul_mode(it->sm,req.matmul))
+            throw std::invalid_argument("Pascal (SM60/61) requires --matmul strict; Tensor Core/Boost recipes are unsupported");
         devices[j]=&*it;
     }
 
