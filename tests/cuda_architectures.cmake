@@ -99,35 +99,49 @@ if(NOT WIN32)
     endif()
   endmacro()
 
-  # 1. Explicit absolute CMAKE_CUDA_COMPILER
+  # 1. Explicit absolute CMAKE_CUDA_COMPILER rejects 11.6
   reset_cuda_env()
   check_cuda_probe_case("explicit-abs-11.6" TRUE "-DCMAKE_CUDA_COMPILER=${ae_nvcc11}")
 
-  # 2. Explicit bare CMAKE_CUDA_COMPILER resolved from PATH
+  # 2. Explicit bare CMAKE_CUDA_COMPILER resolved from PATH rejects 11.6
   reset_cuda_env()
   set(ENV{PATH} "${ae_probe_dir}/cuda11/bin:/usr/bin:/bin")
   check_cuda_probe_case("explicit-bare-11.6" TRUE "-DCMAKE_CUDA_COMPILER=nvcc")
 
-  # 3. Bare CUDACXX resolved from PATH
+  # 3. Explicit absolute CUDACXX rejects 11.6
+  reset_cuda_env()
+  set(ENV{CUDACXX} "${ae_nvcc11}")
+  check_cuda_probe_case("cudacxx-abs-11.6" TRUE)
+
+  # 4. Bare CUDACXX resolved from PATH rejects 11.6
   reset_cuda_env()
   set(ENV{PATH} "${ae_probe_dir}/cuda11/bin:/usr/bin:/bin")
   set(ENV{CUDACXX} "nvcc")
   check_cuda_probe_case("cudacxx-bare-11.6" TRUE)
 
-  # 4. PATH auto-discovery
+  # 5. Explicit CMAKE_CUDA_COMPILER overrides ENV{CUDACXX} and ignores CUDA_PATH
+  reset_cuda_env()
+  set(ENV{CUDACXX} "${ae_nvcc11}")
+  set(ENV{CUDA_PATH} "${ae_probe_dir}/cuda11")
+  check_cuda_probe_case("explicit-overrides-env-12.8" FALSE "-DCMAKE_CUDA_COMPILER=${ae_nvcc12}")
+
+  # 6. Explicit CUDACXX=12.8 ignores CUDA_PATH=11.6
+  reset_cuda_env()
+  set(ENV{CUDACXX} "${ae_nvcc12}")
+  set(ENV{CUDA_PATH} "${ae_probe_dir}/cuda11")
+  check_cuda_probe_case("cudacxx-12.8-ignores-cuda-path-11.6" FALSE)
+
+  # 7. Auto-discovery defers to CMake + ae_finalize_cuda_architectures()
+  #    regardless of PATH vs CUDA_PATH mismatch.
+  reset_cuda_env()
+  set(ENV{PATH} "${ae_probe_dir}/cuda12/bin:/usr/bin:/bin")
+  set(ENV{CUDA_PATH} "${ae_probe_dir}/cuda11")
+  check_cuda_probe_case("auto-path12-cudapath11-defers" FALSE)
+
   reset_cuda_env()
   set(ENV{PATH} "${ae_probe_dir}/cuda11/bin:/usr/bin:/bin")
-  check_cuda_probe_case("path-auto-11.6" TRUE)
-
-  # 5. CUDA_PATH hint directory (not on PATH)
-  reset_cuda_env()
-  set(ENV{CUDA_PATH} "${ae_probe_dir}/cuda11")
-  check_cuda_probe_case("cuda-path-hint-11.6" TRUE)
-
-  # 6. CUDA 12.8 hint directory passes
-  reset_cuda_env()
   set(ENV{CUDA_PATH} "${ae_probe_dir}/cuda12")
-  check_cuda_probe_case("cuda-path-hint-12.8" FALSE)
+  check_cuda_probe_case("auto-path11-cudapath12-defers" FALSE)
 
   set(ENV{PATH} "${ae_saved_path}")
   set(ENV{CUDACXX} "${ae_saved_cudacxx}")

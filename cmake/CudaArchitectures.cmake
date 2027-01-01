@@ -1,5 +1,7 @@
-# Check the compiler version before enable_language(CUDA) so legacy toolkits
-# fail clearly instead of dying inside compiler initialization.
+# Pre-check only an explicitly specified compiler (CMAKE_CUDA_COMPILER or
+# ENV{CUDACXX}) before enable_language(CUDA), avoiding any approximate
+# discovery that could disagree with CMake itself. Automatic discovery is
+# enforced after find_package(CUDAToolkit) in ae_finalize_cuda_architectures().
 # Minimum supported floor is CUDA 12.0 (12.0-12.7 not individually tested);
 # verified with CUDA 12.8 (SM70-SM89) and Linux T4 CUDA 13.0 (see docs/turing.md).
 macro(ae_check_cuda_compiler)
@@ -18,19 +20,6 @@ macro(ae_check_cuda_compiler)
     else()
       find_program(_ae_cuda_probe NAMES "$ENV{CUDACXX}" NO_CACHE)
     endif()
-  else()
-    set(_ae_cuda_hints "")
-    foreach(_ae_var IN ITEMS CUDA_PATH CUDA_PATH_V12_9 CUDA_PATH_V12_8)
-      if(NOT "$ENV{${_ae_var}}" STREQUAL "")
-        list(APPEND _ae_cuda_hints "$ENV{${_ae_var}}/bin")
-      endif()
-    endforeach()
-    if(_ae_cuda_hints)
-      find_program(_ae_cuda_probe NAMES nvcc HINTS ${_ae_cuda_hints} NO_CACHE)
-    else()
-      find_program(_ae_cuda_probe NAMES nvcc NO_CACHE)
-    endif()
-    unset(_ae_cuda_hints)
   endif()
   if(_ae_cuda_probe AND EXISTS "${_ae_cuda_probe}" AND NOT IS_DIRECTORY "${_ae_cuda_probe}")
     execute_process(COMMAND "${_ae_cuda_probe}" --version
