@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -67,7 +68,41 @@ class ReportOriginTest(unittest.TestCase):
         self.ae.write_bytes(b"custom")
         os.utime(self.ae, ns=(st.st_atime_ns, st.st_mtime_ns))
         self.assertEqual(self.ae.stat().st_size, st.st_size)
-        self.assertNotEqual(origin.packaged_fingerprint(self.ae, self.probe), source.binaries)
+        changed = origin.packaged_fingerprint(self.ae, self.probe)
+        self.assertIsNotNone(changed)
+        self.assertNotEqual(changed, source.binaries)
+
+    def test_path_stat_and_handle_stat_may_have_different_ctime(self):
+        expected = origin.fingerprint(self.ae, self.probe)
+        self.assertIsNotNone(expected)
+        path_stat = Path.stat
+
+        def different_ctime(path, *args, **kwargs):
+            st = path_stat(path, *args, **kwargs)
+            return SimpleNamespace(st_mode=st.st_mode, st_dev=st.st_dev, st_ino=st.st_ino,
+                                   st_size=st.st_size, st_mtime_ns=st.st_mtime_ns,
+                                   st_ctime_ns=st.st_ctime_ns - 1_000_000_000)
+
+        # Emulate CPython's Windows stat(path) vs fstat(fd) ctime mismatch.
+        with patch.object(Path, "stat", different_ctime):
+            self.assertEqual(origin.fingerprint(self.ae, self.probe), expected)
+
+    def test_reopened_name_must_still_select_the_hashed_file(self):
+        path_open = Path.open
+        opened = 0
+
+        def redirected(path, *args, **kwargs):
+            nonlocal opened
+            if path == self.ae:
+                opened += 1
+                if opened == 2:
+                    path = self.override
+            return path_open(path, *args, **kwargs)
+
+        # The name has been redirected to a different file of identical content
+        # while the first descriptor still points at the original.
+        with patch.object(Path, "open", redirected):
+            self.assertIsNone(origin.fingerprint(self.ae, self.probe))
 
     def test_symlink_to_external_engine_is_not_a_paired_install(self):
         self.ae.unlink()

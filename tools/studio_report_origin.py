@@ -42,8 +42,14 @@ def fingerprint(ae, probe):
                     remaining -= len(block)
                 if stream.read(1):
                     return None
-                if stamp(os.fstat(stream.fileno())) != stamp(before) or stamp(path.stat()) != stamp(before):
-                    return None
+                # Windows Python can report birth time for stat(path) but
+                # metadata change time for fstat(fd) (CPython #157671).
+                # Compare like with like and reopen the pathname to verify it
+                # still selects the same file, rather than dropping ctime.
+                with path.open("rb") as current:
+                    if (stamp(os.fstat(stream.fileno())) != stamp(before)
+                            or stamp(os.fstat(current.fileno())) != stamp(before)):
+                        return None
             combined.update(digest.digest())
         return combined.hexdigest()
     except (OSError, RuntimeError):
