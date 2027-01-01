@@ -1,4 +1,7 @@
 #include "execution/engine.hpp"
+#include "execution/window_choice.hpp"
+#include <cstdlib>
+#include <string_view>
 #include "planner/vram.hpp"
 #include "bonsai/runtime.hpp"
 #include "flash/runtime.hpp"
@@ -169,6 +172,11 @@ Request recommend(const Model& model, const Host& host, const Limits& limits, Re
     // plan with drafts must not evict experts just to enable speculation.
     const bool plan_only=r.plan_only;
     std::optional<Request> streamed, without_draft;
+    const auto* fit=std::getenv("AE_QWEN_PROMPT_WINDOW");
+    const bool short_input=fit && std::string_view(fit)=="1" && q4 &&
+                           qwen::prompt_window_eligible(r,tune.window,limits.gpus.size());
+    std::optional<qwen::Plan> streamed_plan;
+    std::optional<size_t> input_rows;
     std::string reason;
     for (unsigned window=first; window; window=tune.window ? window/2 : 0) {
         if (batch && window<r.parallel) break;
@@ -237,7 +245,18 @@ Request recommend(const Model& model, const Host& host, const Limits& limits, Re
                 if (window/2<1024) return std::move(*without_draft);
                 continue;
             }
-            if (!attempt && !streamed && (window<=1024 || !tune.window)) streamed=std::move(candidate);
+            if (!attempt && (window<=1024 || !tune.window)) {
+                if (!streamed) {
+                    streamed=std::move(candidate);
+                    if (short_input && qwen::pageable_prompt_window_plan(p)) streamed_plan=std::move(p);
+                } else if (streamed_plan && p.window>=128 && p.window<streamed_plan->window) {
+                    if (!input_rows) input_rows=qwen::count_input_tokens(model,r);
+                    if (qwen::prefer_prompt_window(*streamed_plan,p,*input_rows)) {
+                        streamed=std::move(candidate);
+                        streamed_plan=std::move(p);
+                    }
+                }
+            }
         }
     }
     if (without_draft) return std::move(*without_draft);

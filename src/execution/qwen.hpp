@@ -346,5 +346,6 @@ public:
     Completion run(const Request&,const Callbacks& = {});
 };
 
+size_t count_input_tokens(const Model&,const Request&);
 Completion generate(const Model&,const Host&,const Limits&,const Request&,const Callbacks&);
 }

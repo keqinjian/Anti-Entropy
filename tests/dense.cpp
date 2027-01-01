@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <string_view>
 #include <iostream>
 #include <numeric>
 #include <vector>
@@ -135,6 +137,30 @@ static_assert(volta_short.select(RoutedMath::i8x2,Encoding::Q6_K,511)==RoutedMat
 static_assert(volta_short.select(RoutedMath::i8x2,Encoding::Q6_K,512)==RoutedMath::i8x2);
 static_assert(volta_short.select(RoutedMath::i8x3,Encoding::Q6x4,975)==RoutedMath::i8x3);
 static_assert(volta_short.select(RoutedMath::fp32,Encoding::Q6_K,512)==RoutedMath::fp32);
+constexpr ExpertPolicy turing_fallback{75,false};
+constexpr ExpertPolicy turing{75,false,false,0,0,true};
+constexpr bool turing_routes() {
+    for (auto bank:{Encoding::IQ3_XXS,Encoding::IQ3_S,Encoding::IQ3_P}) {
+        for (int n:{255,256,511,512,1023,1024,1025,4096,4097}) {
+            const auto expected=n<512 || n>4096 ? RoutedMath::fp32 :
+                n<=1024 ? RoutedMath::i8x3 : RoutedMath::i8x2;
+            if (turing.select(RoutedMath::i8x2,bank,n)!=expected ||
+                turing.select(RoutedMath::i8x3,bank,n)!=(expected==RoutedMath::fp32 ? expected : RoutedMath::i8x3) ||
+                turing_fallback.select(RoutedMath::i8x3,bank,n)!=RoutedMath::fp32 ||
+                turing.select(RoutedMath::fp32,bank,n)!=RoutedMath::fp32)
+                return false;
+        }
+    }
+    return turing.select(RoutedMath::i8x2,Encoding::Q6_K,1024)==RoutedMath::fp32 &&
+           turing.select(RoutedMath::i8x3,Encoding::Q6x4,4096)==RoutedMath::fp32;
+}
+static_assert(turing_routes());
+static_assert(turing_tensor_device("Tesla T4"));
+static_assert(turing_tensor_device("NVIDIA GeForce RTX 2060"));
+static_assert(turing_tensor_device("NVIDIA GeForce RTX 2080 Ti"));
+static_assert(!turing_tensor_device("NVIDIA GeForce GTX 1650"));
+static_assert(!turing_tensor_device("NVIDIA GeForce GTX 1660 SUPER"));
+static_assert(!turing_tensor_device("unknown SM75"));
 
 // Compare sparse and tiled mixed experts against independent matvec calls.
 // Eight experts share the tokens, one slot belongs to a CPU worker.
@@ -295,24 +321,40 @@ void iq3_lift(Stream& stream) {
     pack_iq3s_tiles(bank.data(),packed.data(),count,stream);
     if (read(packed,Encoding::IQ3_P)!=expected) throw std::runtime_error("IQ3_S nibble packing");
 }
+template<int n>
 void iq_slots(Dense& dense,Stream& stream) {
-    constexpr int n=41,experts=8,routes=n*experts,pitch=144*4096;
+    constexpr int experts=12,routes=n*8,pitch=144*4096;
+    // Four hot experts see every token, four rotating experts split the
+    // remaining routes. This exercises mixed tile sizes on one launch.
     struct Index { int offsets[257],order[routes],slots[256]; } m{};
-    for (int e=0;e<=256;++e) m.offsets[e]=std::min(e,experts)*n;
-    for (int e=0;e<experts;++e) {
-        m.slots[e]=experts-1-e;
-        for (int r=0;r<n;++r) m.order[e*n+r]=r*8+e;
+    auto expert=[](int route) {
+        const int e=route%8;
+        return e<4 ? e : 4+(route/8+e-4)%8;
+    };
+    for (int r=0;r<routes;++r) ++m.offsets[expert(r)+1];
+    std::partial_sum(m.offsets,m.offsets+257,m.offsets);
+    int cursor[256]{};
+    for (int r=0;r<routes;++r) {
+        const int e=expert(r);
+        m.order[m.offsets[e]+cursor[e]++]=r;
     }
+    for (int e=0;e<experts;++e) m.slots[e]=e==7 ? -1 : experts-1-e;
     Buffer table(sizeof(m)),bank(pitch*experts),input(routes*512*4);
     Buffer ref(routes*2048*4),out(routes*2048*4);
     check(cudaMemcpyAsync(table.data(),&m,sizeof(m),cudaMemcpyHostToDevice,stream));
     auto* p=table.data<Index>();
     std::vector<float> x(routes*512);
     for (size_t i=0;i<x.size();++i) x[i]=float(int(i*47%239)-119)/256;
+    std::fill_n(x.begin(),2048,0.f);
+    x[2048]=8.f;
     check(cudaMemcpyAsync(input.data(),x.data(),x.size()*4,cudaMemcpyHostToDevice,stream));
     auto path=dense.experts(Encoding::IQ3_S,1024,RoutedMath::i8x2);
     if (path.math!=RoutedMath::i8x3) throw std::runtime_error("missing IQ digit path");
-    for (auto type:{Encoding::IQ3_S,Encoding::IQ3_XXS,Encoding::IQ4_XS,Encoding::Q4_K}) {
+    struct Fixture { Encoding type; bool down; };
+    constexpr Fixture fixtures[]={{Encoding::IQ3_S,false},{Encoding::IQ3_XXS,false},
+        {Encoding::IQ3_P,false},{Encoding::IQ3_S,true},{Encoding::IQ3_P,true},
+        {Encoding::IQ4_XS,true},{Encoding::Q4_K,true}};
+    for (const auto& [type,down]:fixtures) {
         std::vector<uint16_t> w(pitch*experts/2);
         unsigned seed=211;
         for (auto& v:w) v=uint16_t((seed=1664525*seed+1013904223)>>16);
@@ -324,8 +366,9 @@ void iq_slots(Dense& dense,Stream& stream) {
                 if (type==Encoding::Q4_K) block[1]=uint16_t(0x1000+b%1024);
             }
         check(cudaMemcpyAsync(bank.data(),w.data(),w.size()*2,cudaMemcpyHostToDevice,stream));
-        const bool down=type==Encoding::IQ4_XS || type==Encoding::Q4_K;
         const int k=down?512:2048,rows=down?2048:512;
+        check(cudaMemsetAsync(ref.data(),0xff,rows*routes*sizeof(float),stream));
+        check(cudaMemsetAsync(out.data(),0xff,rows*routes*sizeof(float),stream));
         grouped_iq(type,bank.data(),input.data<float>(),ref.data<float>(),k,rows,routes,
                    p->offsets,p->order,p->slots,down?1:8,stream,pitch);
         path.iq_projection(type,down?2:0,bank.data(),input.data<float>(),out.data<float>(),n,
@@ -336,12 +379,41 @@ void iq_slots(Dense& dense,Stream& stream) {
         stream.wait();
         double norm=0,err=0;
         for (size_t j=0;j<a.size();++j) {
+            if (m.slots[expert(int(j)/rows)]<0) {
+                if (!std::isnan(a[j]) || !std::isnan(b[j]))
+                    throw std::runtime_error("IQ projection wrote a retired slot");
+                continue;
+            }
+            if (!std::isfinite(a[j]) || !std::isfinite(b[j]))
+                throw std::runtime_error("IQ projection left non-finite output");
+            if (int(j)/rows<(down?4:8) && b[j]!=0.f)
+                throw std::runtime_error("IQ zero activation mismatch");
             const double diff=double(a[j])-b[j];
             norm+=double(a[j])*a[j]; err+=diff*diff;
         }
-        std::cout<<"IQ panel "<<int(type)<<" relative L2 "<<std::sqrt(err/norm)<<'\n';
+        std::cout<<"IQ panel "<<int(type)<<" routes="<<n<<" relative L2 "<<std::sqrt(err/norm)<<'\n';
         if (!(err<norm*1.e-10)) throw std::runtime_error("IQ digit projection mismatch");
-        if (down) continue;
+        if (down) {
+            const auto two=dense.experts(Encoding::IQ3_S,2048,RoutedMath::i8x2);
+            if (two.math!=RoutedMath::i8x2) throw std::runtime_error("missing two-digit IQ Down path");
+            check(cudaMemsetAsync(out.data(),0xff,b.size()*sizeof(float),stream));
+            two.iq_projection(type,2,bank.data(),input.data<float>(),out.data<float>(),n,
+                              p->offsets,p->order,p->slots,pitch,stream);
+            check(cudaMemcpyAsync(b.data(),out.data(),b.size()*sizeof(float),cudaMemcpyDeviceToHost,stream));
+            stream.wait();
+            double err2=0;
+            for (size_t j=0;j<b.size();++j) {
+                if (m.slots[expert(int(j)/rows)]<0) {
+                    if (!std::isnan(b[j])) throw std::runtime_error("two-digit IQ Down wrote a retired slot");
+                    continue;
+                }
+                if (!std::isfinite(b[j]) || (int(j)/rows<4 && b[j]!=0.f))
+                    throw std::runtime_error("two-digit IQ Down output mismatch");
+                const double d=double(a[j])-b[j]; err2+=d*d;
+            }
+            if (!(err2<norm*1.e-8)) throw std::runtime_error("two-digit IQ Down differs from FP32 reference");
+            continue;
+        }
 
         // Remove slot padding and rotate Up by one expert to catch swapped operands.
         const size_t bytes=words*2*4096;
@@ -350,8 +422,22 @@ void iq_slots(Dense& dense,Stream& stream) {
         auto* up=gate+bytes;
         check(cudaMemcpy2DAsync(gate,bytes,bank.data(),pitch,bytes,experts,cudaMemcpyDeviceToDevice,stream));
         check(cudaMemcpyAsync(gate+experts*bytes,gate,bytes,cudaMemcpyDeviceToDevice,stream));
+        Buffer separate(a.size()*sizeof(float));
+        check(cudaMemsetAsync(ref.data(),0xff,a.size()*sizeof(float),stream));
+        check(cudaMemsetAsync(separate.data(),0xff,a.size()*sizeof(float),stream));
+        grouped_iq(type,gate,input.data<float>(),ref.data<float>(),k,rows,routes,
+                   p->offsets,p->order,nullptr,8,stream);
+        grouped_iq(type,up,input.data<float>(),separate.data<float>(),k,rows,routes,
+                   p->offsets,p->order,nullptr,8,stream);
+        swiglu(ref.data<float>(),separate.data<float>(),int(a.size()),stream);
+        std::vector<float> exact(a.size());
+        check(cudaMemcpyAsync(exact.data(),ref.data(),exact.size()*sizeof(float),cudaMemcpyDeviceToHost,stream));
+        stream.wait();
         for (auto math:{RoutedMath::i8x2,RoutedMath::i8x3}) {
             const auto trial=dense.experts(type,2048,math);
+            if (trial.math!=math) throw std::runtime_error("missing requested IQ digit path");
+            check(cudaMemsetAsync(ref.data(),0xff,a.size()*sizeof(float),stream));
+            check(cudaMemsetAsync(out.data(),0xff,b.size()*sizeof(float),stream));
             trial.iq_projection(type,0,gate,input.data<float>(),ref.data<float>(),n,p->offsets,p->order,nullptr,0,stream);
             trial.iq_projection(type,1,up,input.data<float>(),ref.data<float>(),n,p->offsets,p->order,nullptr,0,stream);
             trial.iq_gate_up(type,gate,up,input.data<float>(),out.data<float>(),n,p->offsets,p->order,stream);
@@ -359,6 +445,17 @@ void iq_slots(Dense& dense,Stream& stream) {
             check(cudaMemcpyAsync(b.data(),out.data(),b.size()*4,cudaMemcpyDeviceToHost,stream));
             stream.wait();
             if (a!=b) throw std::runtime_error("IQ Gate/Up differs from separate projections");
+            double norm=0,err=0;
+            for (size_t j=0;j<b.size();++j) {
+                if (!std::isfinite(exact[j]) || !std::isfinite(b[j]))
+                    throw std::runtime_error("non-finite IQ Gate/Up");
+                const double diff=double(exact[j])-b[j];
+                norm+=double(exact[j])*exact[j]; err+=diff*diff;
+            }
+            // A two-digit approximation has a looser error budget than
+            // the sensitive three-digit path. Neither may skip the strict oracle.
+            const double tol=math==RoutedMath::i8x3 ? 1.e-5 : 1.e-4;
+            if (!(err<norm*tol*tol)) throw std::runtime_error("IQ Gate/Up differs from FP32 reference");
         }
     }
 }
@@ -370,9 +467,15 @@ void affine_input(Dense& prefix, Stream& stream) {
     static_assert(early.retained_bytes(type,k,m)==(30u<<20));
     static_assert(volta.prepare(type,k,m)==Layout::pair && volta.retained_bytes(type,k,m)==(96u<<20));
     const bool paired=prefix.path(type,k,m,1025).layout==Layout::pair;
-    const int n=paired ? 1025 : 259;
-    if (!paired && prefix.path(type,k,m,n).layout!=Layout::q8_digits) return;
-    const auto bytes=(paired ? volta : early).retained_bytes(type,k,m);
+    const bool digits=!paired && prefix.path(type,k,m,259).layout==Layout::q8_digits;
+    int device,major,minor;
+    check(cudaGetDevice(&device));
+    check(cudaDeviceGetAttribute(&major,cudaDevAttrComputeCapabilityMajor,device));
+    check(cudaDeviceGetAttribute(&minor,cudaDevAttrComputeCapabilityMinor,device));
+    const bool direct_dp4a=major==7 && minor==5;
+    if (!paired && !digits && !direct_dp4a) return;
+    const int n=paired ? 1025 : digits ? 259 : 3;
+    const auto bytes=paired ? volta.retained_bytes(type,k,m) : digits ? early.retained_bytes(type,k,m) : size_t(n)*k*sizeof(float);
     std::vector<uint16_t> w(row_bytes(type,k)*m/2);
     unsigned seed=911;
     for (auto& code:w) code=uint16_t((seed=1664525*seed+1013904223)>>16);
@@ -399,7 +502,7 @@ void affine_input(Dense& prefix, Stream& stream) {
         std::cout<<"Q5 rows="<<rows<<" relative L2 "<<std::sqrt(err/norm)<<'\n';
         if (!(err<norm*1.e-10)) throw std::runtime_error("affine Q5 projection mismatch");
     };
-    for (bool keep:{false,true}) {
+    if (paired || digits) for (bool keep:{false,true}) {
         if (keep) prefix.retain(type,a.data(),cache.data(),k,m,stream);
         check(cudaMemsetAsync(c.data(),0xff,m*n*4,stream));
         if (!prefix.multiply(type,a.data(),b.data<float>(),c.data<float>(),k,m,n,m,keep?cache.data():nullptr))
@@ -409,12 +512,17 @@ void affine_input(Dense& prefix, Stream& stream) {
 
     // Reuse the panel buffer for the three-token verification path.
     constexpr int rows=3;
-    if (paired) volta_q5_qkvz(a.data(),b.data<float>(),c.data<float>(),rows,cache.data<float>(),stream);
-    else {
+    if (paired || direct_dp4a) {
+        for (int count=1;count<=rows;++count) {
+            check(cudaMemsetAsync(c.data(),0xff,m*count*4,stream));
+            volta_q5_qkvz(a.data(),b.data<float>(),c.data<float>(),count,cache.data<float>(),stream);
+            compare(count);
+        }
+    } else {
         cache_q5(a.data(),cache.data(),m,stream);
         verify_q5(cache.data(),b.data<float>(),c.data<float>(),m,rows,stream);
+        compare(rows);
     }
-    compare(rows);
 }
 
 // Compare the two physical layouts on identical codes and activations.
@@ -591,8 +699,30 @@ int main() try {
         Dense routed(dense,guarded.at(20));
         if (routed_tensor_supported() || routed.experts(Encoding::Q6_K,1024,RoutedMath::i8x2).math==RoutedMath::i8x2)
             native_slots(routed,stream);
-        if (routed.experts(Encoding::Q6_K,1024,RoutedMath::i8x2).math==RoutedMath::i8x2)
-            iq_slots(routed,stream);
+        const auto selected=routed.experts(Encoding::IQ3_XXS,1024,RoutedMath::i8x3).math;
+        if (routed.experts(Encoding::IQ3_XXS,1024,RoutedMath::fp32).math!=RoutedMath::fp32)
+            throw std::runtime_error("missing strict routed fallback");
+        int device;
+        cudaDeviceProp props{};
+        check(cudaGetDevice(&device));
+        check(cudaGetDeviceProperties(&props,device));
+        if (props.major==7 && props.minor==5) {
+            const char* opt=std::getenv("AE_TURING_MMA");
+            const bool active=opt && std::string_view(opt)=="1" &&
+                              turing_tensor_device(props.name) && routed_tensor_target()==75;
+            if ((selected==RoutedMath::i8x3)!=active)
+                throw std::runtime_error("incorrect SM75 routed dispatch");
+        }
+        if (const char* required=std::getenv("AE_TEST_EXPECT_TURING");
+            required && std::string_view(required)=="1" &&
+            (props.major!=7 || props.minor!=5 || selected!=RoutedMath::i8x3))
+            throw std::runtime_error("required Turing routed path was not active");
+        if (selected==RoutedMath::i8x3) {
+            iq_slots<7>(routed,stream);
+            iq_slots<16>(routed,stream);
+            iq_slots<33>(routed,stream);
+            iq_slots<65>(routed,stream);
+        }
     }
     Dense prefix(dense,guarded.at(0));
     iq3_lift(stream);
@@ -602,7 +732,10 @@ int main() try {
     int device,major;
     check(cudaGetDevice(&device));
     check(cudaDeviceGetAttribute(&major,cudaDevAttrComputeCapabilityMajor,device));
-    if (major==7 && prefix.path(packed_type,2048,8192,1024).layout!=Layout::pair)
+    cudaDeviceProp props{};
+    check(cudaGetDeviceProperties(&props,device));
+    if (major==7 && (props.minor==0 || turing_tensor_device(props.name)) &&
+        prefix.path(packed_type,2048,8192,1024).layout!=Layout::pair)
         throw std::runtime_error("SM7x compensated Q8x4 test failed");
     project(prefix,stream,true,true,1024);
     project(prefix,stream,true,true,51); // 32,819 tokens after eight full panels

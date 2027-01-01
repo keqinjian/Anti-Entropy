@@ -337,7 +337,7 @@ tools/               调优与重放入口
 tests/               小型黄金样本、并发与故障用例
 ```
 
-本机基线工具链为 CUDA 12.8，构建时检查目标列表并产出 sm_70、sm_89。新版 CUDA 可另出目标包。[NVIDIA 已从 CUDA 13 起移除 Volta 离线编译支持](https://developer.nvidia.com/blog/navigating-gpu-architecture-support-a-guide-for-nvidia-cuda-developers/)，故保留 12.x 构建线。混用 V100 与 Ada 时优先同一兼容构建，不能假定最新工具链会生成旧卡可执行代码。以真实设备加载和数值对照验收，不支持的指令分派等价核。
+本机基线工具链为 CUDA 12.8。源码默认构建包含 sm_70、sm_75、sm_89，CUDA 13.x 默认包含 sm_75、sm_89；手动设置的目标列表优先。参见 [Turing 实验调优](turing.md)。[NVIDIA 已从 CUDA 13 起移除 Volta 离线编译支持](https://developer.nvidia.com/blog/navigating-gpu-architecture-support-a-guide-for-nvidia-cuda-developers/)，故保留 12.x 构建线。混用 V100 与 Ada 时优先同一兼容构建，不能假定最新工具链会生成旧卡可执行代码。以真实设备加载和数值对照验收，不支持的指令分派等价核。
 
 先有实现再建目录。无 GPU 的 CI 可构建核心、参考后端、回放和协议检查。GPU 计时与正确性分开，性能发布用冻结的专机条件。构建、性能仪器、示例不得改变默认采样语义。
 

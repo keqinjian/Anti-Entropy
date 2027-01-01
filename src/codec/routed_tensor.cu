@@ -286,6 +286,8 @@ __device__ __forceinline__ unsigned iq_codes(const T& b,int g,int q) {
 
 #if __CUDA_ARCH__ == 700
 #include "codec/routed_volta.cuh"
+#elif __CUDA_ARCH__ == 750
+#include "codec/routed_turing.cuh"
 #elif __CUDA_ARCH__ >= 800
 template<int K,int active,int N,int limbs,int groups,class Bank>
 __device__ __forceinline__ void joint_product(
@@ -456,6 +458,9 @@ __global__ __launch_bounds__(32*W,2) void grouped_int8(
 #if __CUDA_ARCH__ == 700
     if constexpr (limbs==2 || limbs==3)
         volta::grouped<K,N,W>(weights,up,x,scales,y,offsets,order,slots,activate,slot_stride);
+#elif __CUDA_ARCH__ == 750
+    if constexpr (indexed_bank<Bank> && (limbs==2 || limbs==3))
+        turing::grouped<K,N,W>(weights,x,scales,y,offsets,order,slots,activate,slot_stride);
 #elif __CUDA_ARCH__ >= 800
     constexpr int rows=2048*512/K, pitch=K/256;
     constexpr bool native=!std::is_same_v<Bank,Tile>;

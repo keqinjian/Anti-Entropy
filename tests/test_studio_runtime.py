@@ -20,6 +20,13 @@ def setup(gpus, codec="baseline", **opts):
 
 
 class StudioRuntimeTest(unittest.TestCase):
+    def test_cli_only_experiments_do_not_leak_to_studio(self):
+        flags = ("AE_TURING_MMA", "AE_TURING_Q5_DP4A", "AE_QWEN_PROMPT_WINDOW", "AE_TEST_EXPECT_TURING")
+        with patch.dict(os.environ, {key: "1" for key in flags}):
+            env = native.environment()
+            self.assertTrue(all(key not in env for key in flags))
+            self.assertTrue(all(os.environ[key] == "1" for key in flags))
+
     def test_default_picks_a_supported_card_over_a_larger_legacy_card(self):
         devices = [dict(CARDS[3], vram_bytes=24 << 30), dict(CARDS[2], vram_bytes=11 << 30)]
         self.assertEqual(native.defaults(HOST, devices)["gpus"], [dict(gpu=2, vram_mib=11 * 1024 - 256)])

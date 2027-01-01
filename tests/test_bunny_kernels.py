@@ -57,7 +57,8 @@ class KernelCalibration(unittest.TestCase):
             self.assertIn("--slice", command)
             self.assertEqual(command[command.index("--gpu") + 1], "0")
             self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "3")
-            self.assertFalse({"AE_API_KEY", "AE_BUNNY_OPS", "AE_BUNNY_TRACE"} & env.keys())
+            self.assertFalse({"AE_API_KEY", "AE_BUNNY_OPS", "AE_BUNNY_TRACE", "AE_TURING_MMA",
+                              "AE_TURING_Q5_DP4A", "AE_QWEN_PROMPT_WINDOW", "AE_TEST_EXPECT_TURING"} & env.keys())
             rows = [hc(i, k, 10 - k) for i in (0, 3) for k in (0, 1, 2)]
             lines = [",".join(rows[0]), *[",".join(map(str, r.values())) for r in rows]]
             return subprocess.CompletedProcess(command, 0, "\n".join(lines), "bunny_binding=" + binding)
@@ -69,7 +70,8 @@ class KernelCalibration(unittest.TestCase):
             for f in (engine, weights, root / "ae_opbench.exe"):
                 f.write_bytes(b"mock")
             args = engine, weights, 0, root / "receipts"
-            env = dict(CUDA_VISIBLE_DEVICES="3", AE_API_KEY="private", AE_BUNNY_OPS="old")
+            env = dict(CUDA_VISIBLE_DEVICES="3", AE_API_KEY="private", AE_BUNNY_OPS="old",
+                       AE_TURING_MMA="1", AE_TURING_Q5_DP4A="1", AE_QWEN_PROMPT_WINDOW="1", AE_TEST_EXPECT_TURING="1")
             with (patch.object(bench_ops, "check_benchmark_host"),
                   patch.object(kernels.Budget, "execute", staticmethod(sample)),
                   patch.object(kernels.bunny_compile, "toolchain", side_effect=ValueError("缺少编译工具"))):

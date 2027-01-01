@@ -549,6 +549,17 @@ void Dense::init(MatrixProfile profile) {
     half_mix_=sm>=80 && profile.dense==MatmulMode::fast && half_mix_supported();
     const bool needs_mma=profile.routed!=RoutedMath::fp32 || profile.compressed_q8;
     b.routed={sm,sm>=80 && needs_mma && routed_tensor_supported()};
+    // Until broader device and quality validation, SM75 integer IQ is opt-in.
+    // Check both the compiled target and the physical model; a GTX 16-series
+    // device reports 7.5 too, despite lacking tensor cores.
+    if (sm==75 && needs_mma) {
+        const char* option=std::getenv("AE_TURING_MMA");
+        if (option && std::string_view(option)=="1") {
+            cudaDeviceProp prop{};
+            check(cudaGetDeviceProperties(&prop,b.device));
+            b.routed.turing_mma=turing_tensor_device(prop.name) && routed_tensor_target()==75;
+        }
+    }
     if (sm==70 && needs_mma && routed_tensor_target()==70) {
         b.routed.volta_min_rows=volta_mma_rows(1024);
         b.routed.volta_panel_rows=volta_mma_rows(512);

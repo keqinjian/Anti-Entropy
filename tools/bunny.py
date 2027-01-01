@@ -159,6 +159,15 @@ class BudgetEnd(Exception):
     pass
 
 
+def benchmark_environment(visible, cores):
+    env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID",
+               CUDA_VISIBLE_DEVICES=",".join(map(str, visible)), OMP_NUM_THREADS=str(cores))
+    # CLI-only experiments are not registered Bunny profiles.
+    for name in ("AE_TURING_MMA", "AE_TURING_Q5_DP4A", "AE_QWEN_PROMPT_WINDOW", "AE_TEST_EXPECT_TURING"):
+        env.pop(name, None)
+    return env
+
+
 class Session:
     def __init__(self, a):
         self.started = clock()
@@ -168,8 +177,7 @@ class Session:
         selected = [a.gpu] if helper is None else [a.gpu, helper]
         # Studio grants use ordinals within its inherited CUDA visibility mask.
         visible = getattr(a, "visible_devices", selected)
-        self.env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID",
-                        CUDA_VISIBLE_DEVICES=",".join(map(str, visible)), OMP_NUM_THREADS=str(a.cores))
+        self.env = benchmark_environment(visible, a.cores)
         if hasattr(a, "operator_table"):
             self.env.pop("AE_BUNNY_OPS", None)
             if a.operator_table:

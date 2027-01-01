@@ -80,7 +80,9 @@ def executable():
 
 def environment(**keys):
     env = os.environ.copy()
-    for name in ("AE_API_KEY", "AE_CONTROL_KEY", "AE_CLIENT_KEYS", "AE_BUNNY_OPS"):
+    # CLI-only experiments are not part of the published plan/profile identity.
+    for name in ("AE_API_KEY", "AE_CONTROL_KEY", "AE_CLIENT_KEYS", "AE_BUNNY_OPS",
+                 "AE_TURING_MMA", "AE_TURING_Q5_DP4A", "AE_QWEN_PROMPT_WINDOW", "AE_TEST_EXPECT_TURING"):
         env.pop(name, None)
     return dict(env, CUDA_DEVICE_ORDER="PCI_BUS_ID", **keys)
 
