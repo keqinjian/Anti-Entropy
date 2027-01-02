@@ -33,6 +33,8 @@ def selection(host, devices, config):
     if not 1 <= len(grants) <= 4:
         raise Error("invalid_gpu", "请选择 1 到 4 张显卡。")
     inventory = {card["gpu"]: card for card in devices}
+    if len(inventory) != len(devices):
+        raise Error("device_changed", CHANGED)
     cards = []
     for grant in grants:
         gpu = native.integer(grant["gpu"], "GPU", 0)
@@ -204,7 +206,7 @@ class Calibration:
                 or any(not isinstance(new, dict) or new.get("gpu") != index
                        or type(new.get("free_bytes")) is not int
                        or any(new.get(k) != old.get(k) for k in ("pci", "name", "sm", "vram_bytes"))
-                       or not device_inventory.same_card(old, new)
+                       or not device_inventory.same_live_card(old, new)
                        for index, (old, new) in enumerate(zip(cards, observed)))):
             raise Error("device_changed", CHANGED)
         size = device_size(observed, config["gpus"], reserve)

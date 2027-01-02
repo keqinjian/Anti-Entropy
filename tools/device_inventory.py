@@ -8,15 +8,20 @@ def card_identity(card):
 
 
 def same_card(expected, observed):
-    # Older probes and local presets omit some optional fields.
+    # A public native plan intentionally omits UUID; legacy data may omit
+    # other optional fields. Comparing a fresh inventory needs stronger proof.
     return bool(expected.get("pci")) and expected["pci"] == observed.get("pci") and all(
         observed.get(k) in (None, v) for k, v in card_identity(expected).items())
 
 
+def same_live_card(expected, observed):
+    """A fresh probe must not silently lose an already known local UUID."""
+    return same_card(expected, observed) and (not expected.get("uuid") or expected["uuid"] == observed.get("uuid"))
+
+
 def locate(expected, devices):
     """No guess on missing or ambiguous devices, including shared PCI addresses."""
-    matches = [d for d in devices if same_card(expected, d)
-               and (not expected.get("uuid") or expected["uuid"] == d.get("uuid"))]
+    matches = [d for d in devices if same_live_card(expected, d)]
     return matches[0] if len(matches) == 1 else None
 
 

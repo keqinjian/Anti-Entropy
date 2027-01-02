@@ -335,6 +335,8 @@ class Workspace:
         if config.get("inference", {}).get("ahead") and bunny_owner_options(config) is not None:
             self.initial = bunny.initial_recipe(bunny.FLASH_AHEAD)
         by_id = {d["gpu"]: d for d in devices}
+        if len(by_id) != len(devices):
+            raise Error("device_changed", "显卡探测结果存在重复设备编号。请重新探测。")
         self.cards = {g["gpu"]: device_inventory.card_identity(by_id[g["gpu"]]) for g in config["gpus"]}
         self.pci = [card["pci"] for card in self.cards.values()]
         weights = Path(config["weights"])
@@ -352,7 +354,8 @@ class Workspace:
 
     def matches_devices(self, devices):
         current = {d["gpu"]: d for d in devices}
-        return all(device_inventory.same_card(card, current.get(gpu, {})) for gpu, card in self.cards.items())
+        return len(current) == len(devices) and all(
+            device_inventory.same_live_card(card, current.get(gpu, {})) for gpu, card in self.cards.items())
 
     def _observations(self, profile):
         doc = json.loads(self.usage_path.read_bytes()) if self.usage_path.is_file() else dict(enabled=True)
