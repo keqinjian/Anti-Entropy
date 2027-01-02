@@ -57,6 +57,74 @@ int Sampler::commit(int id) {
 int Sampler::sample(std::span<const float> logits) {
     const bool greedy = config_.temperature == 0 || config_.top_k == 1;
     pool_.clear();
+    if (!filter_ && !config_.host_selection()) {
+        if (greedy) {
+            // Plain greedy has no history or filter callbacks. A single
+            // comparison rejects both NaN and +inf; -inf remains masked.
+            float peak = -std::numeric_limits<float>::infinity();
+            int best = -1;
+            for (std::size_t i = 0; i < logits.size(); ++i) {
+                const float x = logits[i];
+                if (!(x <= std::numeric_limits<float>::max())) throw std::domain_error("invalid logit");
+                if (x > peak) { peak = x; best = int(i); }
+            }
+            if (best < 0) throw std::domain_error("no unmasked tokens");
+            return commit(best);
+        }
+        // The bounded-rank case needs only k retained candidates. Batch
+        // selection amortizes the cost on ascending as well as scattered
+        // rows, while keeping scratch bounded (about 64 KiB of candidates).
+        constexpr std::size_t batch = 4096;
+        const auto k = config_.top_k;
+        if (k && k <= rank_limit && logits.size() > k + batch) {
+            pool_.reserve(k + batch);
+            Candidate floor{0, -std::numeric_limits<float>::infinity(), 0};
+            float peak = floor.logit;
+            bool truncated = false;
+            const auto scan = [&](std::size_t begin, std::size_t end) {
+                for (auto i = begin; i < end; ++i) {
+                    float x = logits[i];
+                    // Use the library's random-access scan for long runs of
+                    // masked entries. Still examine every non-masked score.
+                    if (x == -std::numeric_limits<float>::infinity()) {
+                        const auto finish = logits.begin() + end;
+                        const auto next = std::find_if(logits.begin() + i + 1, finish, [](float v) {
+                            return v != -std::numeric_limits<float>::infinity();
+                        });
+                        if (next == finish) break;
+                        i = std::size_t(next - logits.begin());
+                        x = *next;
+                    }
+                    if (!(x <= std::numeric_limits<float>::max())) throw std::domain_error("invalid logit");
+                    if (x < floor.logit || (x == floor.logit && i >= std::size_t(floor.id))) continue;
+                    peak = std::max(peak, x);
+                    pool_.push_back({int(i), x, 0});
+                    if (pool_.size() == k + batch) {
+                        const auto last = pool_.begin() + k - 1;
+                        std::nth_element(pool_.begin(), last, pool_.end(), higher);
+                        floor = *last;
+                        pool_.resize(k);
+                        truncated = true;
+                    }
+                }
+            };
+            // Seed with a disjoint suffix batch before the forward scan. A
+            // rank-ordered row would otherwise keep replacing the shortlist
+            // until its end. Compare equal scores by ID, since this changes
+            // visitation order but not the retained set.
+            scan(logits.size() - batch, logits.size());
+            scan(0, logits.size() - batch);
+            if (pool_.empty()) throw std::domain_error("no unmasked tokens");
+            if (pool_.size() > k) {
+                std::nth_element(pool_.begin(), pool_.begin() + k, pool_.end(), higher);
+                pool_.resize(k);
+                truncated = true;
+            }
+            // With at most k legal tokens, restore ID-order draws.
+            if (!truncated && config_.top_p == 1) std::ranges::sort(pool_, {}, &Candidate::id);
+            return draw(peak, truncated || config_.top_p < 1);
+        }
+    }
     const std::size_t k = !greedy && (filter_ || config_.host_selection()) ? config_.top_k : 0;
     if (!greedy) pool_.reserve(k ? std::min(k, logits.size()) : logits.size());
     bool heap = false;
