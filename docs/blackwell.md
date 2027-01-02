@@ -51,3 +51,5 @@ PTX 的向前兼容与原生 cubin 不同，参考 [NVIDIA Blackwell compatibili
 2. Linux 选择单张实际可见卡，运行 `CUDA_VISIBLE_DEVICES=0 bash tools/cuda_smoke.sh 120`（按实际 SM 替换）。脚本编译且执行原生数值测试，**不应在无卡主机上执行**。
 3. 对固定 Qwen4 Q6/IQ3、Flash Next IQ3 相同权重、输入、资源上限与精度，比较 2K/8K/16K 预填和长答、续问、显存低预算/全驻留，并记录质量、峰值显存、冷启动与稳态。再测试 Boost、MTP、Graph、异构卡组合；对相同模型同尺度实测，不能从小规模合成测试推出速度。
 4. 保留 SM89/SM70 实测限定的特定快速路径（例如 Flash RT 双步、某些固定 cuBLAS 方案）；不能把等号机械改成大于等于。现有 SM80+ 通用算子在硬件与编译能力允许时可复用；Blackwell NVFP4、特有 MMA 等是另行研究方向。未测量前不把它们接入严格档或宣称性能提升。
+
+需要可复现的跨架构构建、逐对象检查和不支持目标的反例时，参见 [无 GPU 的跨架构编译验收](cuda-build-evidence.md)。
