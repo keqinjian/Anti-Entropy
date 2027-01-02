@@ -17,10 +17,14 @@ const nxDeploy = (() => {
         JSON.stringify([d.pci, d.uuid, d.name, d.sm, d.vram_bytes]) : null);
     const inventoryKey = s => JSON.stringify([s.capabilities.engine, s.host.cuda, s.host.driver,
         s.devices.map(d => [d.gpu, cardKey(d)])]);
-    const setupKey = (s, c = s.config) => JSON.stringify([key(c), inventoryKey(s)]);
+    // Persist drafts by confirmed physical identity and config, not by the
+    // transient ability to submit an action. Pending actions use a stricter key.
+    const draftKey = (s, c = s.config) => JSON.stringify([key(c), inventoryKey(s)]);
+    const setupKey = (s, c = s.config) => nxOpt.inventoryIssue(s) ?
+        JSON.stringify([draftKey(s,c), 'inventory_stale']) : draftKey(s,c);
     const base = s => draft || s.config;
     const clean = s => !review && key(base(s)) === key(s.config);
-    const current = s => Boolean(s.plan && !planning && clean(s));
+    const current = s => Boolean(s.plan && !planning && clean(s) && !nxOpt.inventoryIssue(s));
     const launchable = s => s.capabilities.server && current(s) && nxFacts.canStart(s) && !nxOpt.problem(s, s.config);
     const maxMib = d => Math.floor(d.vram_bytes / 2**20);
     const gpuRoom = (d, reserve) => Math.max(0,
@@ -362,6 +366,7 @@ const nxDeploy = (() => {
     }
     const gpuOrder = ids => 'GPU ' + ids.join(' → ');
     function calibrationIssue(s, c) {
+        if (nxOpt.inventoryIssue(s)) return nxOpt.inventoryIssue(s);
         if (!s.capabilities.calibrate) return '当前引擎不支持测量。';
         if (active(s)) return '请先卸载模型或停止服务。';
         if (!c.gpus.length) return '先选择要测量的显卡。';
@@ -429,6 +434,7 @@ const nxDeploy = (() => {
     function preview(config, done) {
         const s = nx.state;
         if (!s || nx.busy() || !clean(s)) return;
+        if (nxOpt.inventoryIssue(s)) return nx.notice(nxOpt.inventoryIssue(s));
         draft = prior = null;
         return nx.act('plan', {config:nxLaunch.retainPort(s, structuredClone(config))}, done);
     }
@@ -462,7 +468,7 @@ const nxDeploy = (() => {
     }
     // Give the native recommender a budget, never force a codec, draft depth or placement.
     function voltaBudget(s,c) {
-        if (!s.capabilities.recommend || active(s) || c.gpus.length !== 1 || nxOpt.isIQ3XXS(s,c) ||
+        if (nxOpt.inventoryIssue(s) || !s.capabilities.recommend || active(s) || c.gpus.length !== 1 || nxOpt.isIQ3XXS(s,c) ||
             (idOf(s,c) || nxGuide.checkedModel(c)) !== nxOpt.QWEN) return null;
         const [grant] = c.gpus, card = s.devices.find(d => d.gpu === grant.gpu);
         if (card?.sm !== 70 || !/\bV100S?\b/i.test(card.name)) return null;
@@ -492,6 +498,7 @@ const nxDeploy = (() => {
     }
     function recommend(grant = null, preset = null) {
         if (nx.busy() || !validForm()) return;
+        if (nxOpt.inventoryIssue(nx.state)) return nx.notice(nxOpt.inventoryIssue(nx.state));
         const original = structuredClone(base(nx.state));
         if (nxOpt.pinIssue(nx.state, original)) return root.querySelector('#dp-pin-note button')?.click();
         // A larger grant is a separate quote. Keep the user's form intact until adoption.
@@ -709,7 +716,7 @@ const nxDeploy = (() => {
         // Structure only. Live values are filled separately so dragging a slider survives polling.
         const rows = [...c.gpus.map(g => s.devices.find(d => d.gpu === g.gpu)).filter(Boolean),
             ...s.devices.filter(d => !c.gpus.some(g => g.gpu === d.gpu))];
-        const most = nxOpt.isIQ3XXS(s,c) || String(idOf(s, c)).startsWith('ternary-bonsai-') ? 1 : 4;
+        const most = nxOpt.gpuMax(s,c);
         write('dp-selection', `已选 ${c.gpus.length} / ${rows.length} 张。` +
             (rows.length > most ? `此模型最多选 ${most} 张。` : ''));
         if (!rows.length) return html`<div class="empty">${ic('alert')}${s.diagnostics.find(d => d.code === 'no_gpu')?.message || '未发现 CUDA 设备。'}</div>`;
@@ -925,10 +932,11 @@ const nxDeploy = (() => {
         const label = !running ? '启动服务' : reload ? '重新装载' : same ? '已应用' : '确认切换';
         const issue = nxOpt.problem(s, c);
         let tone, text;
-        if (!c.weights) { tone = 'warn'; text = '请先填写本机权重路径。'; }
+        if (nxOpt.inventoryIssue(s)) { tone = 'warn'; text = nxOpt.inventoryIssue(s); }
+        else if (!c.weights) { tone = 'warn'; text = '请先填写本机权重路径。'; }
         else if (planning || (lastPlan?.status === 'running')) { tone = 'busy'; text = lastPlan?.message || '正在核算各卡容量…'; }
         else if (lastError || (lastPlan?.status === 'error' && !plan)) { tone = 'err'; text = lastError || lastPlan.message; }
-        else if (issue && !ok) { tone = 'warn'; text = issue; }
+        else if (issue && !ok) { tone = 'warn'; text = [issue, review].filter(Boolean).join(' '); }
         else if (review) { tone = 'warn'; text = review; }
         else if (ok) { tone = 'ok'; text = running ? '方案与当前设置一致。' : '方案与当前设置一致，可以启动。'; }
         else if (changed && plan) { tone = 'warn'; text = '设置已修改，请重新预览。'; }
@@ -1027,10 +1035,10 @@ const nxDeploy = (() => {
             <span class="spacer"></span><span class="small faint ellipsis">${fmt.base(c.weights)}</span>`);
         write('dp-offers', caps.recommend && (!id || id === nxOpt.QWEN || id === nxOpt.FLASH) ? html`
             <div class="row between" style="margin-top:14px">
-                <button type="button" class="b sm" id="dp-recommend" ${attr('disabled', busy || !c.weights || !c.gpus.length)}>
+                <button type="button" class="b sm" id="dp-recommend" ${attr('disabled', busy || !!nxOpt.inventoryIssue(s) || !c.weights || !c.gpus.length)}>
                     ${ic('deploy')} ${c.gpus.length > 1 ? '比较推荐方案' : '比较三档推荐'}</button>
-                <span class="small muted">${!c.weights ? '请先选择模型权重' : !c.gpus.length ? '请先选择显卡' :
-                    flash ? 'Flash Next · 严格单路 · 由引擎核算预算' : iq3 ? 'IQ3 · 单卡单路 · 支持 Boost 和 MTP' : '均衡 · 速度优先 · 节省资源'}</span>
+                <span class="small muted">${nxOpt.inventoryIssue(s) || (!c.weights ? '请先选择模型权重' : !c.gpus.length ? '请先选择显卡' :
+                    flash ? 'Flash Next · 严格单路 · 由引擎核算预算' : iq3 ? 'IQ3 · 单卡单路 · 支持 Boost 和 MTP' : '均衡 · 速度优先 · 节省资源')}</span>
             </div>` : '');
         write(root.querySelector('#dp-goal'), replicas ? html`<button type="button" aria-pressed="true" disabled>多副本 · 手动</button>` :
             caps.goals.map(g => html`<button type="button" data-goal="${g}" aria-pressed="${c.goal === g}" ${attr('disabled', busy)}>${L.goals[g] || g}</button>`));
@@ -1085,7 +1093,7 @@ const nxDeploy = (() => {
                 (node.id === 'dp-helper-window' && nxOpt.volta(c, s.devices) && v.window === 4096);
         });
         root.querySelector('#dp-form').inert = nxLaunch.status.busy;
-        root.querySelector('#dp-context').max = replicas || flash || bonsai ? 262144 : 2147483647;
+        root.querySelector('#dp-context').max = nxOpt.contextMax(s,c);
         const diag = s.diagnostics.filter(d => d.level !== 'info' && d.code !== s.task?.code && !['no_gpu'].includes(d.code) &&
             !(s.plan?.prefill_helper && ['helper_context','helper_experiment'].includes(d.code)) && !s.task?.result?.notes?.includes(d.message));
         write(root.querySelector('#dp-diag'), diag.map(d => html`<div class="ban" data-tone="${d.level === 'error' ? 'err' : 'warn'}">${ic('alert')}<div>${d.message}</div></div>`));
@@ -1094,8 +1102,8 @@ const nxDeploy = (() => {
 
     return {mount, render, observe, apply, validForm, picked, quote, preview, compute, calibrate, calibrationIssue, measured, readings, hardwareFor,
         needsMeasurement, guideRecommendation, gpuRoom,
-        start, current, launchable, clean, key, setupKey, inventoryKey, base, commands:s => !s ? [] : [
-        {label:'预览预算', hint:'PLAN', keys:'plan preview budget', run:() => { nxQuick.show('pro'); setTimeout(quote); }, off:nx.busy()},
+        start, current, launchable, clean, key, draftKey, setupKey, inventoryKey, base, commands:s => !s ? [] : [
+        {label:'预览预算', hint:'PLAN', keys:'plan preview budget', run:() => { nxQuick.show('pro'); setTimeout(quote); }, off:nx.busy() || !!nxOpt.inventoryIssue(s)},
         {label:'启动服务', hint:'START', keys:'start launch', run:start, off:!launchable(s) || nx.busy()},
         {label:'打开配置库', hint:'LIBRARY', keys:'library preset config import export 导入 导出', run:() => { nxQuick.show('pro'); setTimeout(library); }},
         {label:'模型与实验性功能', hint:'MODELS', keys:'model catalog experimental 模型', run:() => nxOpt.modelsDialog(s, base(s))},

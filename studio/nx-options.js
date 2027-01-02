@@ -35,6 +35,13 @@ const nxOpt = (() => {
     const experimental = id => !!id && id !== QWEN;
     const name = id => (modelName(id) || '本机模型') + (experimental(id) ? ' · 实验性' : '');
     const isBonsai = id => id?.startsWith('ternary-bonsai-');
+    const gpuMax = (s,c) => isIQ3XXS(s,c) || isBonsai(selectedModel(s,c)) ? 1 : 4;
+    const contextMax = (s,c) => {
+        const id = selectedModel(s,c);
+        return c.inference?.replica_lanes || [QWEN,FLASH].includes(id) || isBonsai(id) ? 262144 : 2147483647;
+    };
+    // A failed probe retains the last physical grants, but they cannot justify new work.
+    const inventoryIssue = s => s?.capabilities?.inventory_error || '';
     const flashBoost = c => c?.inference?.matmul === FLASH_IQ;
     const mixed = c => RECIPES.includes(c?.inference?.matmul) || flashBoost(c);
     const tier = mode => mode === FLASH_IQ ? 'Flash Boost · 实验' : RECIPES.includes(mode) ? 'Boost · ' + mode : '日用 · 严格';
@@ -312,10 +319,16 @@ const nxOpt = (() => {
         return '';
     }
     function gpuIssue(s,c) {
+        const stale = inventoryIssue(s);
+        if (stale) return stale;
         if (!c.gpus.length) return selectedModel(s,c) === FLASH ?
             'Studio 的 Flash 推荐需要显卡。无 NVIDIA CUDA 设备时可从命令行用 ae run <权重目录> --cpu 试用。' :
-            '至少选择一张显卡，最多可选四张。';
-        if (c.gpus.length > 1 && isIQ3XXS(s,c)) return 'IQ3 实验档请只选一张显卡，或比较推荐方案后填入单卡配置。';
+            gpuMax(s,c) === 1 ? '此模型需要选择一张显卡。' : '至少选择一张显卡，最多可选四张。';
+        if (c.gpus.length > gpuMax(s,c)) {
+            if (isIQ3XXS(s,c)) return 'IQ3 实验档请只选一张显卡，或比较推荐方案后填入单卡配置。';
+            if (isBonsai(selectedModel(s,c))) return 'Bonsai 请只保留一张显卡，取消选择其余显卡后再预览。';
+            return '最多可选四张显卡。';
+        }
         for (const g of c.gpus) {
             const d = s.devices.find(d => d.gpu === g.gpu);
             if (!d) return '已选显卡不可用，请重新探测并选择设备。';
@@ -335,7 +348,9 @@ const nxOpt = (() => {
         if (id === FLASH && (c.parallel !== 1 && !(c.parallel === 2 && c.inference?.duet))) {
             return 'Flash Next 默认单路。双流须在预览通过后单独启用图与断点中的 RT 双流选项。';
         }
-        if (id === FLASH && c.kv_pool_tokens) return 'Flash Next 使用独立历史，请将共享 KV 池设为 0。';
+        if ((id === FLASH || isBonsai(id)) && c.kv_pool_tokens)
+            return (id === FLASH ? 'Flash Next' : 'Bonsai') + ' 使用独立历史，请将共享 KV 池设为 0。';
+        if (isBonsai(id) && c.parallel !== 1 && custom(c)) return 'Bonsai 草稿需要单路，请关闭手选推理或将并发路数改为 1。';
         if (c.inference && 'stage_cuts' in c.inference) {
             const v = c.inference;
             if (v.model_id !== QWEN || (id && id !== QWEN) || v.prefill_helper || v.split != null || v.window != null ||
@@ -364,8 +379,8 @@ const nxOpt = (() => {
             const split = c.inference.split;
             if (split != null && !(Number.isInteger(split) && split >= 2 && split <= 39)) return '副卡层数须为 2–39 的整数，留空自动分配。';
         }
-        const cap = c.inference?.replica_lanes || id === FLASH || isBonsai(id) ? 262144 : Infinity;
-        if (c.context > cap) return '此模型每路上下文最多为 262,144 token。';
+        const cap = contextMax(s,c);
+        if (c.context > cap) return `此模型每路上下文最多为 ${num(cap)} token。`;
         if (c.max_tokens >= c.context) return '输出上限须小于每路上下文，请调整「输出上限」。';
         const {kv_pool_tokens:pool, context, parallel} = c;
         if (pool && (parallel < 2 || context <= 2048)) return '共享 KV 池要求多路且每路上下文大于 2,048。填 0 可关闭。';
@@ -1008,7 +1023,7 @@ const nxOpt = (() => {
     }
 
     return {QWEN, FLASH, BONSAI, WINDOWS, REPLICAS, deviceCaps, selectedModel, get, custom, priced, mixed, flashBoost, tier, summary, cpuSummary, settings, draftSettings, kvIssue,
-        precision, performanceIssue, performanceHint, adapt, wideIssue, clearWide, clearStageCuts, gpuIssue, problem, replicaParallel, replicaLabel, replicaIssue,
+        precision, performanceIssue, performanceHint, adapt, wideIssue, clearWide, clearStageCuts, gpuMax, contextMax, inventoryIssue, gpuIssue, problem, replicaParallel, replicaLabel, replicaIssue,
         helperOn, volta, needsPhase, constraint, cutIssue, pilot, bridge, helperOptions, cutLabel, cutsValid, sameCuts, cutDialog,
         title, available, policySettings, name, experimental, modelOf, weightLabel, mtpLabel, isIQ3XXS, pinIssue, hostWeights, status, storage, comparison, cost, duetFacts, timing,
         draftDialog, flashDialog, policyDialog, modelsDialog};

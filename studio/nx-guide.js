@@ -117,17 +117,18 @@ const nxGuide = (() => {
             chosen || fmt.tokens(c.context) + ' · ' + c.parallel + ' 路', nxDeploy.current(s) ? fmt.mem(s.plan.vram_bytes) : '待核算', '本机服务'];
         const previous = page > 1 ? button('back','上一步',false,nx.busy()) : '';
         const message = !valid && checked?.message;
-        const problem = page === 2 ? nxOpt.gpuIssue(s,c) : page === 3 ? nxOpt.problem(s,c) : message;
+        const stale = nxOpt.inventoryIssue(s);
+        const problem = page === 1 ? message : stale || (page === 2 ? nxOpt.gpuIssue(s,c) : page === 3 ? nxOpt.problem(s,c) : '');
         const summary = page === 1 ? '核对分片、文件头与已支持的模型布局。' :
             page === 2 ? (count ? '主卡 · ' + primary(s,c) : '') : page === 3 ? (chosen ? '已填入 · ' + chosen : '预览后仍可调整') :
             tier + ' · ' + fmt.tokens(c.context) + ' 上下文 · ' + c.parallel + ' 路';
         const actions = [
             button('check', nx.busy() ? '正在处理…' : '检查权重并继续',true,nx.busy() || !c.weights),
             button('budget','配置预算',true,nx.busy() || !!problem),
-            html`${recommended ? button('compare',firstMeasure ? '测量并推荐' : count > 1 ? '比较推荐方案' : '比较三档推荐',!chosen,nx.busy()) : ''}
+            html`${recommended ? button('compare',firstMeasure ? '测量并推荐' : count > 1 ? '比较推荐方案' : '比较三档推荐',!chosen,nx.busy() || !!stale) : ''}
                 ${button('preview', '预览预算',!recommended || chosen,nx.busy() || !!problem)}`,
             html`${button('start',quick ? '直接启动' : '启动服务',!quick,$('dp-start').disabled)}
-                ${quick ? button('quick','快速实测 · 约 2–3 分钟',true,nx.busy()) : ''}`
+                ${quick ? button('quick','快速实测 · 约 2–3 分钟',true,nx.busy() || !!stale) : ''}`
         ];
         write('ng-actions',html`<div role="status" class="${problem ? 'warn' : 'muted'}">${problem || summary}</div>
             <div class="row">${previous}${actions[page-1]}</div>`);
@@ -256,7 +257,10 @@ const nxGuide = (() => {
         if (action === 'back') return move(page-1);
         if (Number(action)) return move(Number(action));
         if (action === 'check') return check();
-        if (action === 'budget') return move(3);
+        if (action === 'budget') {
+            if (!nxOpt.gpuIssue(nx.state,nxDeploy.base(nx.state))) move(3);
+            return;
+        }
         if (action === 'compare') return nxDeploy.guideRecommendation();
         if (action === 'prefer-boost' || action === 'prefer-strict') {
             preferBoost = action === 'prefer-boost';

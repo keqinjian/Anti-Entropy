@@ -8,7 +8,9 @@ function codeBlock(language, text) {
 
 // Plain-text Markdown subset. Every fragment is escaped before any tag is added.
 function nxMarkdown(text) {
-    const inline = s => esc(s).replace(/`([^`\n]+)`/g, '<code>$1</code>').replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>');
+    // Literal stars in code must survive the following emphasis pass.
+    const inline = s => esc(s).replace(/`([^`\n]+)`/g, (_, code) => '<code>' + code.replaceAll('*', '&#42;') + '</code>')
+        .replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>');
     const lines = String(text || '').replace(/\r\n?/g, '\n').split('\n');
     let out = '', para = [], list = null, quote = [];
     const flush = () => {
@@ -19,12 +21,16 @@ function nxMarkdown(text) {
     };
     for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
-        const fence = line.match(/^\s*```\s*([\w+#.-]*)/);
+        const fence = line.match(/^\s*(`{3,})\s*([\w+#.-]*)/);
         if (fence) {
             flush();
             const body = [];
-            while (++i < lines.length && !/^\s*```/.test(lines[i])) body.push(lines[i]);
-            out += esc(codeBlock(fence[1] || 'text', body.join('\n')));
+            while (++i < lines.length) {
+                const close = lines[i].match(/^\s*(`{3,})\s*$/);
+                if (close && close[1].length >= fence[1].length) break;
+                body.push(lines[i]);
+            }
+            out += esc(codeBlock(fence[2] || 'text', body.join('\n')));
             continue;
         }
         const head = line.match(/^(#{1,6})\s+(.*)/), ul = line.match(/^\s*[-*+]\s+(.*)/), ol = line.match(/^\s*\d+[.)]\s+(.*)/), bq = line.match(/^>\s?(.*)/);
@@ -84,9 +90,14 @@ nx.register('runtime', (() => {
     }
     function finishEdit() {
         const area = $('rt-prompt');
-        area.value = editing?.draft || '';
+        const saved = editing;
+        area.value = saved?.draft || '';
         editing = null;
         autosize(area);
+        if (saved) {
+            area.setSelectionRange(saved.start, saved.end, saved.direction);
+            area.scrollTop = saved.scrollTop;
+        }
     }
     function send(source = editing?.turn, more = false) {
         const s = nx.state, area = root.querySelector('#rt-prompt');
@@ -200,6 +211,9 @@ nx.register('runtime', (() => {
         }
         if (!nodes.size) write(box, '');
         const near = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+        const locked = nx.busy() || s.service.status !== 'ok' || !!editing;
+        const lockReplay = node => node.querySelectorAll('[data-retry-turn], [data-regenerate], [data-continue]')
+            .forEach(b => b.disabled = locked);
         items.forEach((item, i) => {
             let node = nodes.get(item);
             if (!node) {
@@ -212,16 +226,18 @@ nx.register('runtime', (() => {
             if (node.settled && node.past === item.past && node.ctx === item.ctx) return;
             node.style.opacity = item.past ? .55 : '';
             write(node, itemMarkup(item, i, s));
+            // A newly rendered completion must inherit the current lock, even
+            // when the service has stayed draining throughout the request.
+            lockReplay(node);
             node.past = item.past;
             node.ctx = item.ctx;
             node.settled = item.type === 'sep' || item.task.status === 'error' ||
                 (item.task.status === 'done' && (!item.task.result?.request_id ||
                     s.recent.some(r => r.id === item.task.result.request_id)));
         });
-        const locked = nx.busy() || s.service.status !== 'ok' || !!editing;
         if (box.replayLocked !== locked) {
             box.replayLocked = locked;
-            box.querySelectorAll('[data-retry-turn], [data-regenerate], [data-continue]').forEach(b => b.disabled = locked);
+            lockReplay(box);
         }
         if (near) box.scrollTop = box.scrollHeight;
     }
@@ -323,6 +339,20 @@ nx.register('runtime', (() => {
             nx.act('stop', {incarnation:svc.incarnation});
         }, 'dan');
     }
+    function loadService(s) {
+        if (!s || nx.busy()) return;
+        const issue = nxOpt.inventoryIssue(s), key = serviceKey;
+        if (issue) return nx.notice(issue);
+        const run = () => {
+            const current = nx.state, stale = nxOpt.inventoryIssue(current);
+            if (stale) return nx.notice(stale);
+            if (key !== serviceKey || current?.service.status !== 'unloaded' || current.service.restart_required)
+                return nx.notice('服务已变化，请重新核对。');
+            nx.act('load', {incarnation:current.service.incarnation});
+        };
+        if (nxDeploy.clean(s)) run();
+        else nx.confirm('重新装载原方案', '部署页还有未预览的修改。本次将沿用卸载前的方案，草稿仍会保留。', '装载原方案', run);
+    }
     // Read-only view of the plan the running process was started with.
     function budget(s) {
         const svc = s.service, plan = svc.plan, c = svc.config;
@@ -418,10 +448,12 @@ nx.register('runtime', (() => {
         const svc = s.service, st = svc.status;
         const pending = svc.active || svc.queued || svc.counting || s.requests.length;
         const chatting = s.task?.action === 'chat' && s.task.status === 'running';
+        const inventory = nxOpt.inventoryIssue(s);
         const info = {
             ok:chatting ? '本轮回复完成或取消后才能卸载。' : pending ? '先排空请求再卸载，避免中断生成。' : '排空会暂停接单。卸载释放模型并保留 API 地址，停止会关闭地址。',
             draining:pending ? '暂停接收新请求，等候在途请求结束。' : '已排空，可以卸载模型或恢复接单。',
-            unloaded:svc.restart_required ? '方案已变更，请停止服务后从部署页重新启动。' : '模型已释放，API 地址保留。重新装载沿用本进程配置。',
+            unloaded:inventory || (svc.restart_required ? '方案已变更，请停止服务后从部署页重新启动。' :
+                '模型已释放，API 地址保留。重新装载沿用本进程配置。'),
             loading:'正在装载模型。', unloading:'正在释放模型资源。',
             error:s.diagnostics.find(d => d.level === 'error')?.message || '暂时无法取得服务状态，请查看诊断。',
         };
@@ -446,7 +478,7 @@ nx.register('runtime', (() => {
                 ${st === 'ok' ? control('drain', '排空请求') : ''}
                 ${st === 'draining' ? control('resume', '恢复接单', 'pri') : ''}
                 ${st === 'ok' || st === 'draining' ? control('unload', '卸载模型', '', pending || chatting) : ''}
-                ${st === 'unloaded' ? control('load', '重新装载', 'pri', svc.restart_required) : ''}
+                ${st === 'unloaded' ? control('load', '重新装载', 'pri', svc.restart_required || !!inventory) : ''}
                 ${control('stop', '停止服务', 'dan')}
                 <a class="b sm ghost" href="#deploy">${ic('deploy')} 部署设置</a>
             </div>`;
@@ -621,13 +653,8 @@ nx.register('runtime', (() => {
                 if (a === 'stop') stopService();
                 else if (a === 'unload') nx.confirm('卸载模型', '释放模型占用的显存和内存，API 地址保留。当前对话和固定材料会清空。' + draftWarning(), '卸载',
                     () => nx.act('unload', {incarnation:s.service.incarnation}));
-                else if (a === 'load' && !nxDeploy.clean(s)) {
-                    const key = serviceKey;
-                    nx.confirm('重新装载原方案', '部署页还有未预览的修改。本次将沿用卸载前的方案，草稿仍会保留。', '装载原方案', () => {
-                        if (serviceKey !== key || nx.state?.service.status !== 'unloaded') return nx.notice('服务已变化，请重新核对。');
-                        nx.act('load');
-                    });
-                } else nx.act(a);
+                else if (a === 'load') loadService(s);
+                else nx.act(a);
             }
             if (b.hasAttribute('data-rt-start')) nxDeploy.start();
             if (b.dataset.stop || b.dataset.cancel) nx.act('cancel', {id:b.dataset.stop || b.dataset.cancel});
@@ -638,7 +665,9 @@ nx.register('runtime', (() => {
             if (b.dataset.regenerate) send(items[b.dataset.regenerate]);
             if (b.dataset.continue) send(items[b.dataset.continue], true);
             if (b.dataset.retryTurn) {
-                editing = {turn:items[b.dataset.retryTurn], draft:area.value};
+                editing = {turn:items[b.dataset.retryTurn], draft:area.value,
+                    start:area.selectionStart, end:area.selectionEnd, direction:area.selectionDirection,
+                    scrollTop:area.scrollTop};
                 area.value = editing.turn.question;
                 autosize(area);
                 render(s);

@@ -110,14 +110,21 @@ const nxHw = (() => {
             <path class="f-line" d="M44 ${n2(mid)}H64M64 ${n2(Math.min(first, mid))}V${n2(Math.max(last, mid))}"/>`;
         rows.forEach((r, i) => {
             const y = 4 + i * (H + G), cy = y + H / 2, w = 246 * pct(r.fill);
+            // Keep the full name on its own line. Reserve the second line's right end for the metric.
+            const subWidth = Math.max(0, 229 - 6 * r.value.length - 8);
             out += `<g style="color:${COLORS[i % 4]}">
                 <path class="f-line" d="M64 ${cy}H82"/><circle class="f-node" cx="64" cy="${cy}" r="2.4"/>
                 <rect class="f-body" x="82" y="${y}" width="246" height="${H}"/>
                 ${w ? `<rect class="f-fill" x="82" y="${y}" width="${n2(w)}" height="${H}"/>` : ''}
                 <path class="lit" d="M82 ${y}v${H}"/>
-                <text class="strong" x="91" y="${y + 12.5}">${esc(r.title)}</text>
-                <text x="91" y="${y + 24}">${esc(r.sub)}</text>
-                <text x="320" y="${y + 18.5}" text-anchor="end" class="strong">${esc(r.value)}</text>
+                <title>${esc(r.title)} · ${esc(r.sub)} · ${esc(r.value)}</title>
+                <svg x="91" y="${y + 3}" width="229" height="13" overflow="hidden">
+                    <text class="strong" x="0" y="9.5">${esc(r.title)}</text>
+                </svg>
+                <svg x="91" y="${y + 15}" width="${subWidth}" height="13" overflow="hidden">
+                    <text x="0" y="9">${esc(r.sub)}</text>
+                </svg>
+                <text x="320" y="${y + 24}" text-anchor="end" class="strong">${esc(r.value)}</text>
                 ${i < rows.length - 1 ? `<path class="f-lead" d="M300 ${y + H}v${G}m-3-4 3 4 3-4"/>` : ''}</g>`;
         });
         return raw(`<svg class="nxh topo" viewBox="0 0 332 ${n2(h)}" aria-hidden="true">${out}</svg>`);

@@ -97,7 +97,7 @@ const nxDownload = (() => {
                 if (!current()) return;
                 const {free, required, total, folder} = info;
                 enough = required <= free;
-                const hint = advice(nx.state, info.readiness || info.flash || info.qwen4);
+                const hint = nxOpt.inventoryIssue(nx.state) ? null : advice(nx.state, info.readiness || info.flash || info.qwen4);
                 write('dl-hint', hint?.message ? html`<p class="note"><span class="${hint.status === 'warning' ? 'warn' : ''}">${hint.message}</span></p>` : '');
                 write('dl-folder', folder);
                 write('dl-room', html`磁盘可用 ${fmt.mem(free)} · 还需下载 ${fmt.mem(required)}
@@ -161,7 +161,11 @@ const nxDownload = (() => {
         for (const button of document.querySelectorAll('#dl-source button, #dl-variants button')) button.disabled = locked;
         $('dl-parent').disabled = locked;
         if ($('dl-browse')) $('dl-browse').disabled = locked || nx.busy();
-        $('dl-hardware').hidden = running || ready;
+        const stale = nxOpt.inventoryIssue(s);
+        $('dl-hardware').hidden = running || ready || !!stale;
+        $('dl-inventory-note').hidden = running || ready || !stale;
+        if (stale) write('dl-hint', '');
+        else if (!running && !ready) write('dl-hardware-metrics', hardware(s));
         $('dl-origin').hidden = ready;
         $('dl-start').hidden = running || ready;
         $('dl-start').disabled = !enough || pending;
@@ -211,7 +215,8 @@ const nxDownload = (() => {
                 <p class="note" id="dl-about" aria-live="polite"></p>
                 <div id="dl-license-note"></div>
             </div>
-            <div id="dl-hardware">${hardware(s)}<div id="dl-hint" aria-live="polite"></div></div>
+            <div id="dl-hardware"><div id="dl-hardware-metrics"></div><div id="dl-hint" aria-live="polite"></div></div>
+            <p class="note warn" id="dl-inventory-note" role="status" hidden>上次设备探测已失效，容量建议暂不可用；仍可下载权重。请在部署前重新探测。</p>
             <div id="dl-origin">
                 <div class="row between" style="margin-bottom:6px"><span class="lab">下载源</span>
                     <div class="row">
