@@ -91,6 +91,36 @@ class DeploymentIdentityTest(unittest.TestCase):
         self.assertEqual(remapped.pci, original.pci)
         self.assertIsNone(remapped.read()["trial"])
 
+    def test_match_fresh_inventory_requires_previous_uuid(self):
+        known = [dict(card, uuid=f"known-{i}") for i, card in enumerate(self.cards)]
+        original = self.workspace(known)
+        self.assertTrue(original.matches_devices(list(reversed(known))))
+        self.assertTrue(self.workspace().matches_devices(known))  # older inventory can gain identity
+        for observed in (self.cards[0], dict(known[0], uuid=""), dict(known[0], uuid="replacement")):
+            self.assertFalse(original.matches_devices([observed, known[1]]))
+
+    def test_ambiguous_device_ordinals_never_bind_approvals(self):
+        known = [dict(card, uuid=f"known-{i}") for i, card in enumerate(self.cards)]
+        original = self.workspace(known)
+        replacement = dict(known[0], uuid="replacement")
+        for cards in ([replacement, *known], [*known, replacement]):
+            self.assertFalse(original.matches_devices(cards))
+            with self.assertRaisesRegex(studio_runtime.Error, "设备"):
+                self.workspace(cards)
+
+    def test_masked_tuning_inventory_cannot_lose_a_known_uuid(self):
+        known = [dict(card, uuid=f"known-{i}") for i, card in enumerate(self.cards)]
+        workspace = self.workspace(known)
+        with patch.dict(os.environ, CUDA_VISIBLE_DEVICES="3,1"):
+            args = workspace.arguments("plan", {}, v2=True)
+        child = [dict(d, gpu=i) for i, d in enumerate(reversed(known))]
+        child[0].pop("uuid")
+        responses = [SimpleNamespace(stdout=b"fixture"), SimpleNamespace(stdout=json.dumps(dict(devices=child)).encode())]
+        with patch.object(upgrade.bunny.Session, "invoke", side_effect=responses) as invoke:
+            with self.assertRaisesRegex(ValueError, "GPU identity changed"):
+                upgrade.bunny.Session(args)
+            self.assertEqual(invoke.call_count, 2)
+
     def test_studio_detects_overwrites_even_when_the_file_stamp_is_preserved(self):
         rt = self.root / "draft"
         rt.mkdir()

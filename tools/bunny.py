@@ -210,7 +210,7 @@ class Session:
                 len({d["pci"] for d in devices}) != len(selected)):
             raise ValueError("expected the selected GPUs in CUDA order")
         if ((getattr(a, "expected_pci", None) and [d["pci"] for d in devices] != a.expected_pci)
-                or any(not device_inventory.same_card(old, new) for old, new in zip(getattr(a, "expected_cards", ()), devices))):
+                or any(not device_inventory.same_live_card(old, new) for old, new in zip(getattr(a, "expected_cards", ()), devices))):
             raise ValueError("selected GPU identity changed; refresh the device inventory")
         smi = shutil.which("nvidia-smi")
         self.scope = {"limits": self.limits, "version": version,

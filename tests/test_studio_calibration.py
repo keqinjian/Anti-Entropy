@@ -116,6 +116,14 @@ class CalibrationTest(unittest.TestCase):
         self.assertEqual(result["device_mib"], 32)
         self.assertEqual(self.popen.call_args.args[0], [self.cal.probe, "32", "0"])
 
+    def test_ambiguous_unmasked_ordinals_never_bind_calibration(self):
+        replacement = dict(self.cards[2], pci="replacement")
+        for cards in ([replacement, *self.cards], [*self.cards, replacement]):
+            with self.assertRaises(hardware.Error) as caught:
+                self.cal.measure(self.host, cards, self.config, self.observer)
+            self.assertEqual(caught.exception.code, "device_changed")
+        self.popen.assert_not_called()
+
     def test_card_or_budget_changes_never_relabel_previous_samples(self):
         self.measure()
         other = deepcopy(self.cards)
@@ -139,6 +147,25 @@ class CalibrationTest(unittest.TestCase):
         with self.assertRaisesRegex(hardware.Error, "身份"):
             self.measure()
         self.popen.assert_called_once()
+
+    def test_fresh_inventory_cannot_lose_a_known_uuid(self):
+        self.cards[2]["uuid"] = "known"
+        # Same PCI address, model, architecture and capacity cannot confirm
+        # the previously identified device without its known UUID.
+        for fresh in ("", "replacement", None):
+            with self.subTest(fresh=fresh):
+                self.popen.reset_mock()
+                if fresh is None:
+                    self.visible[0].pop("uuid", None)
+                else:
+                    self.visible[0]["uuid"] = fresh
+                with self.assertRaisesRegex(hardware.Error, "身份"):
+                    self.measure()
+                self.popen.assert_called_once()
+                self.assertFalse(self.cal.folder.exists())
+                self.assertIsNone(self.cal.read(self.host, self.cards, self.config))
+        self.visible[0]["uuid"] = "known"
+        self.assertEqual(self.measure()["gpus"], [2, 0])
 
     def test_pause_between_processes_and_invalid_samples_do_not_publish(self):
         self.guard.side_effect = [None, RuntimeError("paused")]
