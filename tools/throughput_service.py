@@ -8,8 +8,12 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
 
-from local_service import launch
-from verification_work import verification_work
+if __package__:
+    from .local_service import launch
+    from .verification_work import verification_work
+else:
+    from local_service import launch
+    from verification_work import verification_work
 
 
 def check(condition, reason):
