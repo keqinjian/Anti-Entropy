@@ -26,6 +26,10 @@ def valid_time(value):
     return type(value) in (int, float) and isfinite(value) and value >= 0
 
 
+def identifier(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
 def inconsistent_verification(engine):
     rows, batches = (engine.get(key) for key in VERIFICATION)
     return (valid_count(rows) and valid_count(batches) and
@@ -81,8 +85,11 @@ def measure(report):
         if name in TURNS:
             timing = (row["first_ms"], row["total_ms"], e["prompt_ms"], e["decode_ms"])
             optional = (row.get("p95_gap_ms"), e.get("ple_read_ms"), e.get("decode_ple_ms"))
-            if (not all(valid_time(v) for v in timing) or
-                    any(v is not None and not valid_time(v) for v in optional)):
+            if (not all(valid_time(v) for v in timing)
+                    or any(v is not None and not valid_time(v) for v in optional)
+                    or not row["total_ms"] or row["first_ms"] > row["total_ms"]
+                    or row["new_tokens"] and not e["prompt_ms"]
+                    or e["output_tokens"] > 1 and not e["decode_ms"]):
                 raise ValueError(f"{name} has an invalid timing")
     select = records["select"]
     if not isinstance(select["grade"], str) or not select["grade"] or not valid_count(select["fields_correct"]):
@@ -109,7 +116,8 @@ def differences(base, run):
     changed, missing = {}, set()
 
     def check(group, key, a, b):
-        if a is None or b is None or a == "" or b == "":
+        signature = key.endswith("_sha256") or key in ("scenario", "model", "settings", "recipe")
+        if a is None or b is None or a == "" or b == "" or signature and not (identifier(a) and identifier(b)):
             missing.add(key)
         elif a != b:
             changed.setdefault(group, []).append(key)
@@ -122,13 +130,20 @@ def differences(base, run):
         check("setup", "recipe", base.get("recipe"), run.get("recipe"))
 
     def weights(item):
-        return [(w["bytes"], w["sampled_sha256"]) for w in item.get("weights", [])] or None
+        parts = item.get("weights", [])
+        if not parts or any(not identifier(w.get("sampled_sha256")) or not valid_count(w.get("bytes"))
+                            or not w["bytes"] for w in parts):
+            return None
+        return [(w["bytes"], w["sampled_sha256"]) for w in parts]
 
     def batches(engine):
-        return [{k: v for k, v in b.items() if k != "elapsed_ms"} for b in engine.get("draft_cost", ())]
+        costs = engine.get("draft_cost", [])
+        if not isinstance(costs, list) or not all(isinstance(b, dict) for b in costs):
+            raise ValueError("invalid draft_cost")
+        return [{k: v for k, v in b.items() if k != "elapsed_ms"} for b in costs]
 
     check("setup", "weights", weights(base), weights(run))
-    if not base.get("exe_sha256") or not run.get("exe_sha256"):
+    if not identifier(base.get("exe_sha256")) or not identifier(run.get("exe_sha256")):
         missing.add("exe_sha256")
     for name in (*TURNS, "select"):
         a, b = base["records"][name], run["records"][name]
@@ -196,14 +211,20 @@ def compare(reports):
         # Legacy reports have unique HTTP request IDs but no load ID.
         identities = []
         for name in TURNS:
-            identity = run["records"][name].get("id")
-            if isinstance(identity, str) and identity:
+            turn = run["records"][name]
+            client, server = turn.get("id"), turn["engine"].get("id")
+            if identifier(client) and identifier(server) and client != server:
+                raise ValueError(f"{name} request ID disagrees with its ledger")
+            identity = client if identifier(client) else server
+            if identifier(identity):
                 identities.append(("request", identity))
         identity = run.get("load_id")
-        if isinstance(identity, str) and identity:
+        if identifier(identity):
             identities.append(("load", identity, row["round"]))
-        if (len(set(identities)) != len(identities) or any(key in seen for key in identities)
-                or not identities and run in reports[:i]):
+        if not identities:
+            # Changing report metadata cannot make a copy of six anonymous turns independent.
+            identities.append(("anonymous", json.dumps([run["records"][n] for n in TURNS], sort_keys=True)))
+        if len(set(identities)) != len(identities) or any(key in seen for key in identities):
             row["differences"]["duplicate"] = ["repeated process round or timed request"]
         seen.update(identities)
         if i and reference["differences"].get("duplicate"):

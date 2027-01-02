@@ -340,6 +340,33 @@ class ComparePreview(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "timing"):
             compare_preview.measure(self.base)
 
+    def test_one_impossible_turn_cannot_lower_aggregate_time(self):
+        for field in ("total_ms", "first_ms", "prompt_ms", "decode_ms"):
+            other = self.distinct()
+            turn = other["records"]["review1"]
+            (turn if field in turn else turn["engine"])[field] = 53 if field == "first_ms" else 0
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "invalid timing"):
+                compare_preview.measure(other)
+
+    def test_invalid_signatures_do_not_match_each_other(self):
+        self.base["records"]["review1"]["output_sha256"] = False
+        self.base["weights"][0]["sampled_sha256"] = None
+        row = compare_preview.compare([self.base, self.distinct()])["reports"][1]
+        self.assertEqual(row["differences"]["missing"], ["review1.output_sha256", "weights"])
+        self.assertFalse(row["work_comparison"]["matched"])
+        self.assertNotIn("ratios", row)
+
+    def test_anonymous_copy_and_repeated_ledger_id_are_not_independent(self):
+        copy = dict(deepcopy(self.base), startup_s=5)
+        result = compare_preview.compare([self.base, copy])
+        self.assertEqual(result["medians"]["new"]["n"], 1)
+        self.base["records"]["review1"]["engine"]["id"] = "same"
+        other = self.distinct()
+        self.assertIn("duplicate", compare_preview.compare([self.base, other])["reports"][1]["differences"])
+        other["records"]["review1"]["id"] = "different"
+        with self.assertRaisesRegex(ValueError, "request ID"):
+            compare_preview.compare([self.base, other])
+
     def test_repeated_process_round_or_any_timed_request_is_unpaired(self):
         other = self.distinct()
         for n in compare_preview.TURNS:
