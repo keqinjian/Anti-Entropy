@@ -377,6 +377,136 @@ class CustomDownloadTest(unittest.TestCase):
         self.assertEqual(info["required"], 0)
         self.assertTrue(info["missing_empty"])
 
+    def test_verify_selection_missing_empty_rejects_without_replacing_existing_job(self):
+        config = self.select(paths=["config.json"])
+        with patch.object(catalog, "file_url", side_effect=self.url):
+            self.job.control(dict(config, mode="start"))
+            ready = self.join()
+            self.assertEqual(ready["status"], "ready")
+            saved = self.job.record.read_bytes()
+            worker = self.job.worker
+            empty = self.select(paths=["empty"])
+            preview = self.job.control(dict(empty, mode="inspect"))
+            self.assertEqual(preview["required"], 0)
+            self.assertTrue(preview["missing_empty"])
+            self.server.calls.clear()
+            try:
+                with self.assertRaisesRegex(ValueError, "改变"):
+                    self.job.control(dict(empty, mode="verify_selection"))
+            finally:
+                self.join()
+        self.assertIs(self.job.worker, worker)
+        self.assertEqual(self.job.snapshot()["job_id"], ready["job_id"])
+        self.assertEqual(self.job.snapshot()["status"], "ready")
+        self.assertEqual(self.job.record.read_bytes(), saved)
+        self.assertEqual(self.server.calls, [])
+
+    def test_verify_existing_empty_partial_needs_no_creation_or_network(self):
+        selection = self.select(paths=["empty"])
+        _, plan = self.job.selection(selection)
+        folder = custom.destination(str(self.parent), plan)
+        final, part = custom.file_paths(folder, plan["files"][0])
+        part.parent.mkdir(parents=True)
+        part.write_bytes(b"")
+        preview = self.job.control(dict(selection, mode="inspect"))
+        self.assertEqual(preview["required"], 0)
+        self.assertFalse(preview["missing_empty"])
+        with patch.object(catalog, "file_url", side_effect=self.url):
+            self.job.control(dict(selection, mode="verify_selection"))
+            ready = self.join()
+        self.assertEqual(ready["status"], "ready", ready)
+        self.assertEqual(final.read_bytes(), b"")
+        self.assertFalse(part.exists())
+        self.assertEqual(self.server.calls, [])
+        self.assertEqual(custom.CustomDownload(self.job.root).snapshot()["status"], "ready")
+        # A complete retained file is not a published final file. Moving
+        # it back to partial invalidates the saved ready confirmation.
+        final.rename(part)
+        restored = custom.CustomDownload(self.job.root).snapshot()
+        self.assertEqual(restored["status"], "paused")
+        self.assertFalse(restored["missing_empty"])
+
+    def test_empty_partial_still_requires_matching_digest(self):
+        data = manifest()
+        for source in custom.SOURCES:
+            for entry in data["sources"][source]["files"]:
+                if entry["path"] == "empty":
+                    entry["sha256"] = "c" * 64
+        selection = self.select(paths=["empty"], data=data)
+        _, plan = self.job.selection(selection)
+        folder = custom.destination(str(self.parent), plan)
+        final, part = custom.file_paths(folder, plan["files"][0])
+        part.parent.mkdir(parents=True)
+        part.write_bytes(b"")
+        self.assertFalse(self.job.control(dict(selection, mode="inspect"))["missing_empty"])
+        with patch.object(catalog, "file_url", side_effect=self.url):
+            self.job.control(dict(selection, mode="verify_selection"))
+            state = self.join()
+        self.assertEqual(state["status"], "error", state)
+        self.assertIn("SHA-256", state["error"])
+        self.assertFalse(final.exists())
+        self.assertEqual(part.with_suffix(".bad").read_bytes(), b"")
+        self.assertEqual(self.server.calls, [])
+
+    def test_reverify_missing_empty_refuses_immediately_without_replacing_receipt(self):
+        selection = self.select(paths=["empty"])
+        with patch.object(catalog, "file_url", side_effect=self.url):
+            self.job.control(dict(selection, mode="start"))
+            ready = self.join()
+            self.assertEqual(ready["status"], "ready")
+            saved = self.job.record.read_bytes()
+            (Path(ready["folder"]) / "empty").unlink()
+            try:
+                refused = self.job.control(dict(mode="verify", job_id=ready["job_id"]))
+                self.assertEqual(refused["status"], "error")
+                self.assertIn("缺失", refused["error"])
+                self.assertTrue(refused["missing_empty"])
+                self.assertEqual(refused["job_id"], ready["job_id"])
+            finally:
+                self.join()
+        self.assertEqual(self.job.record.read_bytes(), saved)
+        self.assertEqual(self.server.calls, [])
+        with patch.object(catalog, "file_url", side_effect=self.url):
+            self.job.control(dict(mode="resume", job_id=ready["job_id"]))
+            restored = self.join()
+        self.assertEqual(restored["status"], "ready", restored)
+        self.assertEqual((Path(restored["folder"]) / "empty").read_bytes(), b"")
+        self.assertEqual(self.server.calls, [])
+
+    def test_verify_empty_rechecks_under_lease_before_changing_receipt(self):
+        config = self.select(paths=["config.json"])
+        with patch.object(catalog, "file_url", side_effect=self.url):
+            self.job.control(dict(config, mode="start"))
+            ready = self.join()
+            self.assertEqual(ready["status"], "ready")
+            saved = self.job.record.read_bytes()
+            empty = self.select(paths=["empty"])
+            _, plan = self.job.selection(empty)
+            folder = custom.destination(str(self.parent), plan)
+            final, _ = custom.file_paths(folder, plan["files"][0])
+            final.write_bytes(b"")
+            inspect = custom.inspect
+            calls = []
+
+            def remove_after_preflight(parent, plan):
+                result = inspect(parent, plan)
+                calls.append(result[0]["missing_empty"])
+                if len(calls) == 1:
+                    final.unlink()
+                return result
+
+            self.server.calls.clear()
+            with patch.object(custom, "inspect", side_effect=remove_after_preflight):
+                self.job.control(dict(empty, mode="verify_selection"))
+                refused = self.join()
+        self.assertEqual(refused["status"], "error")
+        self.assertTrue(refused["missing_empty"])
+        self.assertEqual(calls[:2], [False, True])
+        self.assertEqual(self.job.record.read_bytes(), saved)
+        self.assertEqual(custom.CustomDownload(self.job.root).snapshot()["status"], "ready")
+        self.assertFalse(final.exists())
+        self.assertEqual(self.server.calls, [])
+
     def test_verify_selection_is_local_only_and_preserves_previous_job(self):
         selection = self.select(paths=["config.json"])
         _, plan = self.job.selection(selection)
