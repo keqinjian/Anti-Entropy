@@ -119,22 +119,9 @@ if(AE_CUDA)
   unset(ae_cuda_targets)
   set_target_properties(ae_core PROPERTIES CUDA_STANDARD 17 CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}" CUDA_RUNTIME_LIBRARY Static)
   set(CMAKE_CUDA_RUNTIME_LIBRARY Static)
-  # The operator probe and inference executable share these exact kernel objects.
-  set(op_key "${PROJECT_VERSION}|${CMAKE_CUDA_COMPILER_VERSION}|${CMAKE_CUDA_ARCHITECTURES}|${CMAKE_CUDA_FLAGS}|${CMAKE_BUILD_TYPE}|${AE_CUBLAS}")
-  foreach(source IN ITEMS encoding.hpp matvec.cuh matvec.cu matvec.detail.cuh quant_k.detail.cuh ../flash/grids.hpp hc_packed.cuh verify_hc.cuh verify_output.cuh
-                          dense.cu matrix_path.cuh q8_product.cuh winner.cu winner.cuh winner.detail.cuh winner_filter.cuh
-                          ../flash/head_screen.cuh ../flash/paired_pick.cuh ../flash/draft_ops.cu ../flash/kernels.cu ../flash/stripe.cuh
-                          bunny_ops.cpp bunny_ops.hpp verify_input.cu verify_input.cuh short_panels.cuh
-                          batch.cu batch.cuh q5_dot.cuh q6_rows.cuh gated.cu routed_iq.cuh routed_iq_gate.cuh routed_iq_down.cuh routed_tensor.cu
-                          ../../tools/opbench_iq.hpp
-                          ../backends/warp.cuh ../../tools/bunny_local/hc.cuh)
-    set(path "${CMAKE_CURRENT_SOURCE_DIR}/src/codec/${source}")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
-    file(SHA256 "${path}" digest)
-    string(APPEND op_key "|${digest}")
-  endforeach()
-  string(SHA256 op_key "${op_key}")
-  set_property(SOURCE src/codec/bunny_ops.cpp APPEND PROPERTY COMPILE_DEFINITIONS AE_BUNNY_BUILD="${op_key}")
+  # The operator probe and inference executable share a local tuning identity.
+  include(cmake/BunnyOperatorKey.cmake)
+  ae_bind_bunny_operator_key("${CMAKE_CURRENT_SOURCE_DIR}")
   target_sources(ae_core PRIVATE
     src/codec/bunny_ops.cpp
     src/flash/device.cpp
@@ -292,6 +279,7 @@ if(BUILD_TESTING)
   target_link_libraries(ae_expert_policy_test PRIVATE ae_core)
   add_test(NAME expert_policy COMMAND ae_expert_policy_test)
   add_test(NAME cuda_architectures COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda_architectures.cmake")
+  add_test(NAME bunny_operator_key COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/bunny_operator_key.cmake")
   add_executable(ae_transport_test tests/transport.cpp)
   target_link_libraries(ae_transport_test PRIVATE ae_core)
   add_test(NAME transport COMMAND ae_transport_test)
