@@ -5,7 +5,7 @@
 
 namespace ae::cpu::projection_detail {
 using Byte=std::uint8_t;
-enum class Kind { F32,F16,BF16,Q6,Q8,IQ3_S,IQ3_XXS,Other };
+enum class Kind { F32,F16,BF16,Q6,Q8,IQ3_S,IQ3_XXS,Q4,Q5,IQ4_XS,IQ4_NL };
 struct Format {
     Kind kind;
     std::size_t width, bytes;
