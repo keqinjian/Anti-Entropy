@@ -2,8 +2,11 @@
 import argparse
 from copy import deepcopy
 from io import StringIO
+import json
 from pathlib import Path
 import subprocess
+import sys
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -190,3 +193,240 @@ class ComparePreview(unittest.TestCase):
         self.assertEqual(row["differences"], dict(outputs=["select.output_sha256"], missing=["weights"],
                                                   speculation=["review1.drafted"]))
         self.assertNotIn("ratios", row)
+
+    def distinct(self):
+        other = deepcopy(self.base)
+        self.base["load_id"] = "base"
+        other["load_id"] = "candidate"
+        return other
+
+    def test_matching_seven_answers_need_not_mean_matching_verification_work(self):
+        for name, n, rows, batches in zip(compare_preview.TURNS, (1, 2, 11, 1, 3, 4),
+                                          (0, 2, 16, 0, 4, 3), (0, 1, 7, 0, 2, 1)):
+            self.base["records"][name]["engine"].update(output_tokens=n, verified_rows=rows,
+                                                        verified_batches=batches)
+        # The seventh turn is a grading check, not part of the timed cohort.
+        self.base["records"]["select"]["engine"].update(verified_rows=900, verified_batches=300)
+        other = self.distinct()
+        other["records"]["review2"]["engine"].update(verified_rows=22, verified_batches=8)
+        other["plan"]["matmul"] = "other"
+        cold, run = compare_preview.compare([self.base, other])["reports"]
+        self.assertEqual(cold["verification_work"], dict(generated_tokens=22, first_tokens=6,
+                         decode_tokens=16, verified_rows=25, verified_batches=11, rows_per_decode_token=25/16))
+        self.assertEqual(run["verification_work"]["rows_per_decode_token"], 31/16)
+        self.assertEqual(run["work_comparison"], dict(matched=True, same_verification_counts=False,
+                         verified_rows_delta=6, verified_batches_delta=1))
+        self.assertEqual(run["differences"]["setup"], ["plan"])
+        self.assertNotIn("ratios", run)
+        # Equal totals also do not prove equal per-turn verification counts.
+        other["records"]["review2"]["engine"].update(verified_rows=15, verified_batches=7)
+        other["records"]["follow1"]["engine"]["verified_rows"] = 3
+        result = compare_preview.compare([self.base, other])
+        row = result["reports"][1]
+        self.assertEqual(row["work_comparison"], dict(matched=True, same_verification_counts=False,
+                         verified_rows_delta=0, verified_batches_delta=0))
+        self.assertNotIn("ratios", row)
+        for i, report in enumerate(result["reports"]):
+            report["file"] = f"{i}.json"
+        with patch("sys.stdout", new_callable=StringIO) as out:
+            compare_preview.display(result)
+        self.assertIn("per-turn verification counts differ", out.getvalue())
+        self.assertIn("+0 rows, +0 batches", out.getvalue())
+
+    def test_select_only_changes_do_not_relax_strict_ratios(self):
+        other = self.distinct()
+        other["records"]["select"].update(output_sha256="new", grade="correct")
+        other["records"]["select"]["engine"].update(verified_batches=4, verified_rows=9)
+        cold, row = compare_preview.compare([self.base, other])["reports"]
+        self.assertEqual(cold["verification_work"], row["verification_work"])
+        self.assertTrue(row["work_comparison"]["matched"])
+        self.assertTrue(row["work_comparison"]["same_verification_counts"])
+        self.assertNotIn("ratios", row)
+
+    def test_work_pair_checks_every_timed_input_output_and_cache(self):
+        for field, value, engine in (("input_sha256", "different", False),
+                                     ("output_sha256", "different", False),
+                                     ("output_tokens", 12, True),
+                                     ("reasoning_tokens", 1, True),
+                                     ("max_tokens", 64, True),
+                                     ("reasoning_effort", "low", True),
+                                     ("cached_tokens", 1, True)):
+            with self.subTest(field=field):
+                other = self.distinct()
+                target = other["records"]["follow3"]
+                (target["engine"] if engine else target)[field] = value
+                if field == "cached_tokens":
+                    target["new_tokens"] -= 1
+                row = compare_preview.compare([self.base, other])["reports"][1]
+                self.assertFalse(row["work_comparison"]["matched"])
+                self.assertIn("follow3." + field, row["work_comparison"]["reasons"])
+                self.assertNotIn("ratios", row)
+        other = self.distinct()
+        del other["records"]["review1"]["input_sha256"]
+        self.assertFalse(compare_preview.compare([self.base, other])["reports"][1]["work_comparison"]["matched"])
+
+    def test_length_is_bounded_evidence_and_must_match(self):
+        self.base["records"]["review1"]["finish"] = "length"
+        self.base["records"]["review1"]["engine"].update(reason="length", max_tokens=11)
+        other = self.distinct()
+        row = compare_preview.compare([self.base, other])["reports"][1]
+        self.assertEqual(row["truncated"], ["review1"])
+        self.assertTrue(row["work_comparison"]["matched"])
+        self.assertIn("ratios", row)
+        # EOS can be counted at the exact cap, but its termination reason differs.
+        other["records"]["review1"]["finish"] = "stop"
+        other["records"]["review1"]["engine"]["reason"] = "stop"
+        row = compare_preview.compare([self.base, other])["reports"][1]
+        self.assertFalse(row["work_comparison"]["matched"])
+        self.assertNotIn("ratios", row)
+        self.base["records"]["review1"]["engine"]["max_tokens"] += 1
+        with self.assertRaisesRegex(ValueError, "inconsistent output count"):
+            compare_preview.measure(self.base)
+
+    def test_invalid_or_missing_verification_is_never_zero_work(self):
+        for value in (None, float("nan"), float("inf"), -1, True, 1.5):
+            with self.subTest(value=value):
+                other = self.distinct()
+                e = other["records"]["follow2"]["engine"]
+                if value is None:
+                    del e["verified_rows"]
+                else:
+                    e["verified_rows"] = value
+                row = compare_preview.compare([self.base, other])["reports"][1]
+                self.assertIsNone(row["verification_work"]["verified_rows"])
+                self.assertIsNone(row["verification_work"]["rows_per_decode_token"])
+                self.assertFalse(row["work_comparison"]["matched"])
+                self.assertNotIn("ratios", row)
+                json.dumps(row, allow_nan=False)
+        other = self.distinct()
+        other["records"]["review1"]["engine"].update(verified_rows=0, verified_batches=1)
+        other["records"]["follow1"]["engine"].update(verified_rows=20, verified_batches=1)
+        # Per-turn contradictions must not be masked by plausible sums.
+        row = compare_preview.compare([self.base, other])["reports"][1]
+        self.assertIsNone(row["verification_work"]["verified_batches"])
+        self.assertFalse(row["work_comparison"]["matched"])
+        self.assertNotIn("ratios", row)
+
+    def test_ledger_and_individual_timing_validation(self):
+        for field, value in (("output_tokens", True), ("output_tokens", 1025), ("cached_tokens", 101),
+                             ("input_tokens", float("inf")), ("reasoning_tokens", -1),
+                             ("prompt_ms", -1), ("decode_ms", float("nan")), ("ple_read_ms", float("inf"))):
+            with self.subTest(field=field):
+                other = self.distinct()
+                row = other["records"]["review2"]
+                row["engine"][field] = value
+                if field == "cached_tokens":
+                    row["new_tokens"] = -1
+                with self.assertRaises(ValueError):
+                    compare_preview.compare([self.base, other])
+        for field in ("first_ms", "p95_gap_ms", "total_ms"):
+            other = self.distinct()
+            other["records"]["follow2"][field] = float("nan")
+            with self.assertRaisesRegex(ValueError, "invalid timing"):
+                compare_preview.compare([self.base, other])
+        other = self.distinct()
+        other["records"]["select"]["fields_correct"] = float("nan")
+        with self.assertRaisesRegex(ValueError, "invalid grade"):
+            compare_preview.compare([self.base, other])
+
+    def test_zero_decode_steps_do_not_invent_a_rate(self):
+        for name in compare_preview.TURNS:
+            self.base["records"][name]["engine"]["output_tokens"] = 1
+        work = compare_preview.verification_work(self.base["records"])
+        self.assertEqual(work["decode_tokens"], 0)
+        self.assertEqual(work["first_tokens"], 6)
+        self.assertIsNone(work["rows_per_decode_token"])
+        # The existing strict speed gate still requires positive decode throughput.
+        with self.assertRaisesRegex(ValueError, "timing"):
+            compare_preview.measure(self.base)
+
+    def test_one_impossible_turn_cannot_lower_aggregate_time(self):
+        for field in ("total_ms", "first_ms", "prompt_ms", "decode_ms"):
+            other = self.distinct()
+            turn = other["records"]["review1"]
+            (turn if field in turn else turn["engine"])[field] = 53 if field == "first_ms" else 0
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "invalid timing"):
+                compare_preview.measure(other)
+
+    def test_invalid_signatures_do_not_match_each_other(self):
+        self.base["records"]["review1"]["output_sha256"] = False
+        self.base["weights"][0]["sampled_sha256"] = None
+        row = compare_preview.compare([self.base, self.distinct()])["reports"][1]
+        self.assertEqual(row["differences"]["missing"], ["review1.output_sha256", "weights"])
+        self.assertFalse(row["work_comparison"]["matched"])
+        self.assertNotIn("ratios", row)
+
+    def test_anonymous_copy_and_repeated_ledger_id_are_not_independent(self):
+        copy = dict(deepcopy(self.base), startup_s=5)
+        result = compare_preview.compare([self.base, copy])
+        self.assertEqual(result["medians"]["new"]["n"], 1)
+        self.base["records"]["review1"]["engine"]["id"] = "same"
+        other = self.distinct()
+        self.assertIn("duplicate", compare_preview.compare([self.base, other])["reports"][1]["differences"])
+        other["records"]["review1"]["id"] = "different"
+        with self.assertRaisesRegex(ValueError, "request ID"):
+            compare_preview.compare([self.base, other])
+
+    def test_repeated_process_round_or_any_timed_request_is_unpaired(self):
+        other = self.distinct()
+        for n in compare_preview.TURNS:
+            self.base["records"][n]["id"] = "base-" + n
+            other["records"][n]["id"] = "other-" + n
+        overlapping = deepcopy(other)
+        overlapping["load_id"] = "third"
+        for n in compare_preview.TURNS[:-1]:
+            overlapping["records"][n]["id"] = "third-" + n
+        rows = compare_preview.compare([self.base, other, deepcopy(other), overlapping])["reports"]
+        self.assertEqual(rows[1]["work_comparison"], dict(matched=True, same_verification_counts=True,
+                         verified_rows_delta=0, verified_batches_delta=0))
+        self.assertIn("ratios", rows[1])
+        for repeated in rows[2:]:
+            self.assertIn("duplicate", repeated["differences"])
+            self.assertFalse(repeated["work_comparison"]["matched"])
+            self.assertNotIn("ratios", repeated)
+        # Legacy anonymous reports cannot get a second vote by repeating the exact report.
+        del self.base["load_id"]
+        for n in compare_preview.TURNS:
+            del self.base["records"][n]["id"]
+        row = compare_preview.compare([self.base, deepcopy(self.base)])["reports"][1]
+        self.assertFalse(row["work_comparison"]["matched"])
+
+    def test_duplicate_timed_request_in_reference_blocks_all_pairing(self):
+        other = self.distinct()
+        self.base["records"]["review1"]["id"] = "repeated"
+        self.base["records"]["follow2"]["id"] = "repeated"
+        result = compare_preview.compare([self.base, other])
+        for row in result["reports"]:
+            self.assertIn("duplicate", row["differences"])
+            self.assertFalse(row["work_comparison"]["matched"])
+            self.assertNotIn("ratios", row)
+        self.assertEqual(result["medians"], {})
+
+    def test_cli_keeps_json_counts_when_speed_ratios_are_refused(self):
+        other = self.distinct()
+        other["records"]["review1"]["engine"].update(verified_rows=8, verified_batches=2)
+        command = [sys.executable, str(Path(compare_preview.__file__).resolve())]
+        with TemporaryDirectory() as directory:
+            paths = [Path(directory) / name for name in ("base.json", "run.json")]
+            paths[0].write_text(json.dumps(self.base), encoding="utf-8")
+            paths[1].write_text(json.dumps(other), encoding="utf-8")
+            args = command + [str(path) for path in paths]
+            run = subprocess.run(args + ["--json"], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 2, run.stderr)
+            report = json.loads(run.stdout)["reports"][1]
+            self.assertEqual(report["work_comparison"]["verified_rows_delta"], 8)
+            self.assertNotIn("ratios", report)
+            run = subprocess.run(args, capture_output=True, text=True)
+            self.assertEqual(run.returncode, 2, run.stderr)
+            self.assertIn("not a speed comparison", run.stdout)
+            other["records"]["review1"]["engine"]["verified_rows"] = float("nan")
+            paths[1].write_text(json.dumps(other), encoding="utf-8")
+            run = subprocess.run(args + ["--json"], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 2, run.stderr)
+            self.assertFalse(json.loads(run.stdout)["reports"][1]["work_comparison"]["matched"])
+            other["records"]["review1"]["first_ms"] = float("nan")
+            paths[1].write_text(json.dumps(other), encoding="utf-8")
+            run = subprocess.run(args + ["--json"], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 2)
+            self.assertIn("invalid timing", run.stderr)
+            self.assertNotIn("Traceback", run.stderr)
