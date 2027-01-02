@@ -301,6 +301,27 @@ void project(const Projection& p,unsigned lo,unsigned hi,unsigned n,const float*
 }
 } // namespace
 
+void index_scores_avx2(const float* query,const float* keys,unsigned groups,IndexCandidate* out) {
+    for (unsigned g=0;g<groups;++g) {
+        const auto* key=keys+std::size_t(g)*index_dim;
+        __m256 lo[index_heads]{}, hi[index_heads]{};
+        // Load each key chunk once, preserving the 16-lane FP32 dot tree
+        // and the order of the four positive head contributions.
+        for (unsigned k=0;k<index_dim;k+=16) {
+            const auto a=_mm256_loadu_ps(key+k);
+            const auto b=_mm256_loadu_ps(key+k+8);
+            for (unsigned h=0;h<index_heads;++h) {
+                lo[h]=_mm256_add_ps(lo[h],_mm256_mul_ps(a,_mm256_loadu_ps(query+h*index_dim+k)));
+                hi[h]=_mm256_add_ps(hi[h],_mm256_mul_ps(b,_mm256_loadu_ps(query+h*index_dim+k+8)));
+            }
+        }
+        float score=0;
+        for (unsigned h=0;h<index_heads;++h)
+            score+=std::max(0.f,finish(lo[h],hi[h]))/std::sqrt(float(index_dim));
+        out[g]={score,g};
+    }
+}
+
 // Divide before ranking: rounded probabilities can tie even for different
 // logits. Pick the first winning block and lane, then refresh just that block.
 void rank_experts_avx2(float* logits,float total,Pick* picks) {

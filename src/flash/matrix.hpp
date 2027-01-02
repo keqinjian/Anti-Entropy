@@ -40,6 +40,29 @@ inline float dot(const float* x, const float* w, unsigned cols) {
     return a[0];
 }
 
+// Flash's sparse index shares one pooled key across four query heads.
+inline constexpr unsigned index_heads=4, index_dim=128;
+struct IndexCandidate { float score; unsigned group; };
+void index_scores_avx2(const float* query,const float* keys,unsigned groups,IndexCandidate* out);
+
+inline void index_scores_scalar(const float* query,const float* keys,unsigned groups,IndexCandidate* out) {
+    for (unsigned g=0;g<groups;++g) {
+        float score=0;
+        for (unsigned h=0;h<index_heads;++h)
+            score+=std::max(0.f,dot(query+h*index_dim,keys+std::size_t(g)*index_dim,index_dim))/std::sqrt(float(index_dim));
+        out[g]={score,g};
+    }
+}
+
+inline void index_scores(const float* query,const float* keys,unsigned groups,IndexCandidate* out) {
+// Eight live accumulators plus shared key loads require the x64 register file.
+#if defined(_M_X64) || defined(__x86_64__)
+    static const bool simd=cpu::supports_avx2();
+    if (simd) return index_scores_avx2(query,keys,groups,out);
+#endif
+    index_scores_scalar(query,keys,groups,out);
+}
+
 struct Projection;
 void rows_avx2(const Projection&,unsigned lo,unsigned hi,unsigned n,const float*,float*);
 void rank_experts_avx2(float* logits,float total,Pick* picks);
