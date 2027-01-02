@@ -1,4 +1,5 @@
 // Standalone projection and routed expert check. Build target ae_w18_check.
+#include "core/resources.hpp"
 #include "backends/memory.hpp"
 #include "codec/stq_w18.cuh"
 #include "model/stq.hpp"
@@ -202,6 +203,7 @@ int main(int argc,char** argv)
 #endif
 try {
     if (argc<2 || argc>3) throw std::runtime_error("usage: w18_check pack.basalt [0..10239|--bench|--routes|--sparse-routes]");
+    ae::require_cuda_host();
     if (argc==3 && (std::filesystem::path(argv[2])=="--routes" || std::filesystem::path(argv[2])=="--sparse-routes")) {
         check_routes(argv[1],std::filesystem::path(argv[2])=="--sparse-routes");
         return 0;

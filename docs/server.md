@@ -80,10 +80,10 @@ cmake --build out/cuda --target ae_replay_test
 
 ### STQ 实验入口
 
-Qwen4 STQ 4.0 可通过单独的 `ae_stq` 进程运行。构建时启用 `AE_CUDA`、`AE_CUBLAS`、`AE_DFLASH_CUDA` 与 `AE_SERVER`，显式构建 `ae_stq` 目标。按上文设置 `AE_API_KEY`，用单张可见显卡运行。
+Qwen4 STQ 4.0 可通过单独的 `ae_stq` 进程运行。构建时启用 `AE_CUDA`、`AE_CUBLAS`、`AE_DFLASH_CUDA` 与 `AE_SERVER`，显式构建 `ae_stq` 目标。按上文设置 `AE_API_KEY`，用单张可见显卡运行。在仓库根目录通过下列入口启动，它会在 Windows 上检查当前及关联工作树的 CUDA 暂停标记和 CPU 亲和掩码。原生入口也会检查 CPU 亲和掩码，但不负责工作树暂停状态。
 
 ```powershell
-ae_stq.exe "D:\Models\model.basalt" 1024 16384 --serve 8080
+python tools/stq_launch.py ae_stq.exe "D:\Models\model.basalt" 1024 16384 --serve 8080
 ```
 
 两个数字依次为预填块大小和上下文上限。模型名为 `qwen4-35b-a3b-stq`，本机单路排队，共用 Chat Completions、Responses、思考档、文本工具、结构化输出与取消接口。不同调用身份独立使用上下文。图像和 Studio 部署继续使用 GGUF 入口。服务占用一个模型进程，退出时用 Ctrl+C。

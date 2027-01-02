@@ -7,8 +7,10 @@ from pathlib import Path
 import subprocess
 
 if __package__:
+    from . import local_service
     from .spec_compare import assess, scenarios
 else:
+    import local_service
     from spec_compare import assess, scenarios
 
 
@@ -47,6 +49,20 @@ def replay(proc, suite, args):
     return dict(scenario=hashlib.sha256(json.dumps(tasks).encode()).hexdigest(), summary=summary, records=rows)
 
 
+def schedule_check(row, width):
+    # The scheduler's per-width counts record DFlash windows only; column
+    # proposals are counted separately and are disabled by a forced width.
+    counts = row["width_counts"]
+    windows = row["windows"]
+    if row["columns"] or sum(counts) != windows or windows != counts[width]:
+        return "unexpected"
+    if width and not windows:
+        return "insufficient"
+    if not width and windows:
+        return "unexpected"
+    return "match"
+
+
 def prefix_check(proc, limit, sampled=False):
     """Compare identical sampler draws without reusing request state."""
     sampling = dict(temperature=0.65, top_k=20, top_p=0.9, seed=4721) if sampled else {}
@@ -68,10 +84,11 @@ def prefix_check(proc, limit, sampled=False):
             windows = row["windows"] + row["columns"]
             elapsed = row["target_ms"] / windows if windows else None
             row.update(name=name, width=width, first_divergence=mismatch, target_ms_per_window=elapsed,
+                       schedule_check=schedule_check(row, width),
                        ids_sha256=hashlib.sha256(json.dumps(ids).encode()).hexdigest())
             rows.append(row)
             print(name, width or "AR", len(ids), "tokens", "first_diff", mismatch,
-                  "target_ms/window", round(elapsed, 3) if elapsed is not None else "-", flush=True)
+                  "schedule", row["schedule_check"], "target_ms/window", round(elapsed, 3) if elapsed is not None else "-", flush=True)
     return dict(prefix_check=limit, records=rows, reuse=False, draft_backoff="off", confidence=False, sampling=sampling)
 
 
@@ -98,6 +115,7 @@ def main():
         parser.error("--sampled requires --prefix-check")
     if args.prefix_check is not None and args.prefix_check < 16:
         parser.error("--prefix-check requires at least 16 tokens")
+    local_service.check_benchmark_host()
     with subprocess.Popen([args.exe, args.model, str(args.chunk)], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         run(proc, prompt="OK", max_tokens=1)
         if args.prefix_check:
@@ -109,8 +127,16 @@ def main():
     result.update(model=args.model.name, timing="engine_ms", chunk=args.chunk)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf8")
-    if args.prefix_check and any(r["first_divergence"] is not None for r in result["records"]):
-        raise SystemExit(f"greedy verification diverged, see {args.out}")
+    if args.prefix_check:
+        failures = []
+        if any(r["first_divergence"] is not None for r in result["records"]):
+            failures.append("verification diverged")
+        if any(r["schedule_check"] == "unexpected" for r in result["records"]):
+            failures.append("unexpected verification schedule")
+        if any(r["schedule_check"] == "insufficient" for r in result["records"]):
+            failures.append("insufficient verification windows")
+        if failures:
+            raise SystemExit(f"{'; '.join(failures)}, see {args.out}")
 
 
 if __name__ == "__main__":

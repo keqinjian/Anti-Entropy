@@ -1,4 +1,5 @@
 // Resident STQ runner. JSONL and the optional HTTP API share one session.
+#include "core/resources.hpp"
 #include "execution/stq_session.hpp"
 #include "model/stq.hpp"
 #include "cli_runtime.hpp"
@@ -109,6 +110,7 @@ try {
     constexpr bool http=false;
 #endif
     if (argc>4 && !http) throw std::invalid_argument("unexpected STQ runner arguments");
+    ae::require_cuda_host();
     cuda::check(cudaSetDevice(0));
     stq::Container file(argv[1]);
     stq::Session session(file,ctx,chunk);

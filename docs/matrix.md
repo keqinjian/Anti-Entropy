@@ -140,7 +140,7 @@ Windows 4090 48 GiB，直接读取同一份 Qwen4 35B A3B STQ 4.000 bpw 24GB v4�
 
 单卡 2080 Ti 22 GiB，Linux SM75，六轮首次 / 增量预填 / 解码，IQ3 为 878.1 / 795 / 124.7，Q6 为 888.9 / 752.7 / 97.1 tok/s。两组分别用 33.36 / 40.85 秒，输出 1648 / 2010 token。独立 JSON 检查均未通过，字段命中 4/8 与 1/8。IQ3 分别尝试图灵 MMA、Q5 DP4A 开关，六轮 33.52 / 33.81 秒，继续默认关闭。W18 真实切片 1/4/8/128 行相对误差均为零，128 行热机全窗与短窗时间重叠。云端未加载 STQ 整模。4090 上启用主存输入表、16K 与草稿后，显存增量采样约 21876 MiB，24 GiB 仍需实机。
 
-使用 `ae_w18_check <模型> --routes` 查看算子误差。设置 `AE_STQ_HOST_INPUT=1`，执行 `python tools/stq_compare.py <ae_stq> <模型> --out result.json --chunk 1024 --verify-rows 0`。指定 4 或 8 固定 DFlash2 验证宽度，另起进程设 `AE_W18_TC=1` 测补偿。对 Basalt 分别执行 `tools/spec_compare.py` 的 `--suite all` 与 `--suite review`。本地证据位于 `out/m5bt/` 的 default、comp、basaltall、basaltreview 四份 JSON。
+在仓库根目录使用 `python tools/stq_launch.py <ae_w18_check> <模型> --routes` 查看算子误差。设置 `AE_STQ_HOST_INPUT=1`，执行 `python tools/stq_compare.py <ae_stq> <模型> --out result.json --chunk 1024 --verify-rows 0`。指定 4 或 8 固定 DFlash2 验证宽度，另起进程设 `AE_W18_TC=1` 测补偿。对 Basalt 分别执行 `tools/spec_compare.py` 的 `--suite all` 与 `--suite review`。本地证据位于 `out/m5bt/` 的 default、comp、basaltall、basaltreview 四份 JSON。
 
 <a id="m5bs"></a>
 
@@ -161,9 +161,9 @@ Windows，RTX 4090 48 GiB，Qwen4 35B A3B STQ 4.000 bpw 24GB v4，16K 单路，�
 
 **执行。** W18 按相同专家合并行，变换直接写四元组，短投影复用输入。验证只提交接受的 GDN 更新并修复 PLE 和索引尾。DFlash2 以 38 个实际隐藏状态重复滚动 640 窗，4480 个草稿 ID 的分段摘要相同，2048 历史混合窗从 3.234 降至 2.271 ms。调度比较整窗用时与同等提交量的原生耗时。32 GiB 及以下默认把 11.23 GiB 输入表放入 RAM，每行上传 3396 字节，另有每批 4 字节位置。4090 强制此路径观察到约 20.9 GiB 显存。
 
-**复现。** CUDA 12.8 + cuBLAS，启用 `AE_DFLASH_CUDA=ON`，构建 `ae_stq`。运行 `ae_stq FILE.basalt 128 16384`，标准输入每行一笔 `{"prompt":"17+25=?","max_tokens":32,"draft":true}`，或用 messages、ids 替换 prompt。默认纯自回归，单进程顺序请求，reuse 默认开启。独立实验入口，标准服务继续使用 GGUF。
+**复现。** CUDA 12.8 + cuBLAS，启用 `AE_DFLASH_CUDA=ON`，构建 `ae_stq`。运行 `python tools/stq_launch.py <ae_stq> FILE.basalt 128 16384`，标准输入每行一笔 `{"prompt":"17+25=?","max_tokens":32,"draft":true}`，或用 messages、ids 替换 prompt。默认纯自回归，单进程顺序请求，reuse 默认开启。独立实验入口，标准服务继续使用 GGUF。
 
-设置 `AE_STQ_HOST_INPUT=1`，执行 `python tools/stq_compare.py EXE FILE.basalt --out results.json`。可选 `--no-draft`、`--no-reuse`。设 `AE_W18_WINDOW=0` 或 `AE_STQ_VERIFY8=0` 分别回退专家重排或八行投影。
+设置 `AE_STQ_HOST_INPUT=1`，执行 `python tools/stq_compare.py EXE FILE.basalt --out results.json`。可选 `--no-draft`、`--no-reuse`。独立入口与对照脚本复用 Windows CUDA 暂停与 CPU 亲和检查；启动前按 [AGENTS.md](../AGENTS.md#windows-gpu-experiments) 确认只有一个 GPU 任务。固定宽度 `--prefix-check` 除 token 一致外还要求实测请求中出现对应 DFlash2 验证窗；只有列预测或没有实际验证窗不能作为通过证据。没有验证窗时保留 JSON 记录并以非零状态退出。设 `AE_W18_WINDOW=0` 或 `AE_STQ_VERIFY8=0` 分别回退专家重排或八行投影。
 
 <a id="m5br"></a>
 
@@ -184,7 +184,7 @@ Windows RTX 4090 48 GiB，Qwen4 35B A3B，16K 单路、贪心、关闭思考、�
 
 **STQ 边界。** 20 个区段、40 层共 10240 个 W18 条目通过布局检查。首末专家六个投影相对 L2 最大 1.55×10⁻⁷。64 个真实专家轮换，三个独立投影含 Hadamard，八行从 136.30 降至 49.78 µs。尚需整合稠密投影、超连接和路由，完整 STQ 主模型继续标记 unsupported。
 
-**复现。** 现有 CUDA + cuBLAS 构建可加 `-DAE_DFLASH_PROBE=ON -DAE_DFLASH_CUDA=ON`，需要 nlohmann/json。构建目标 `ae`、`ae_w18_check`、`ae_dflash_probe`。用 `ae inspect model FILE.basalt --compat --json` 检查，`ae_w18_check FILE.basalt --bench` 对照。设进程环境变量 `AE_DFLASH_CUDA` 为本地 STQ 文件绝对路径，按上述设置运行 GGUF 主模型，限 SM80+ 单卡全驻留。约 2352 MiB 预留含隐藏状态。CPU 首窗诊断单独用 `AE_DFLASH_PROBE`。对本地服务执行 `python tools/spec_compare.py --port 18772 --suite all --out all.json`，再换 `--suite review --out review.json`，使用服务对应的 AE_API_KEY。
+**复现。** 现有 CUDA + cuBLAS 构建可加 `-DAE_DFLASH_PROBE=ON -DAE_DFLASH_CUDA=ON`，需要 nlohmann/json。构建目标 `ae`、`ae_w18_check`、`ae_dflash_probe`。用 `ae inspect model FILE.basalt --compat --json` 检查，`python tools/stq_launch.py <ae_w18_check> FILE.basalt --bench` 对照。设进程环境变量 `AE_DFLASH_CUDA` 为本地 STQ 文件绝对路径，按上述设置运行 GGUF 主模型，限 SM80+ 单卡全驻留。约 2352 MiB 预留含隐藏状态。CPU 首窗诊断单独用 `AE_DFLASH_PROBE`。对本地服务执行 `python tools/spec_compare.py --port 18772 --suite all --out all.json`，再换 `--suite review --out review.json`，使用服务对应的 AE_API_KEY。
 
 <a id="m5bq"></a>
 
