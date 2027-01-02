@@ -48,6 +48,9 @@ add_library(ae_core STATIC
   src/core/resources.cpp
   src/backends/cpu_experts.cpp
   src/backends/cpu_experts_avx2.cpp
+  src/backends/gdn_host.cpp
+  src/backends/gdn_host_avx2.cpp
+  src/backends/cpu_ple.cpp
   src/codec/ple.cpp
   src/codec/k_lowbit.cpp
   src/flash/experts.cpp
@@ -66,12 +69,26 @@ add_library(ae_core STATIC
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_sources(ae_core PRIVATE src/core/cgroup_memory.cpp)
 endif()
+# Host references freeze their scalar arithmetic; GDN's SIMD candidate
+# keeps explicit FMAs and separate operations, not implicit contraction.
+set(_ae_host_reference_sources
+    src/backends/gdn_host.cpp src/backends/gdn_host_avx2.cpp
+    src/backends/cpu_ple.cpp tests/gdn_host.cpp tests/cpu_ple.cpp
+    tests/cpu_attention.cpp tests/cpu_qsa_index.cpp tests/hc_host.cpp)
+if(MSVC)
+  set_source_files_properties(${_ae_host_reference_sources} PROPERTIES COMPILE_OPTIONS "/fp:strict")
+else()
+  set_source_files_properties(${_ae_host_reference_sources} PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+endif()
+unset(_ae_host_reference_sources)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|amd64|x86_64|i.86")
   if(MSVC)
     set_source_files_properties(src/backends/cpu_experts_avx2.cpp src/flash/matrix_avx2.cpp src/flash/matrix_int8_avx2.cpp
                                 PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    set_property(SOURCE src/backends/gdn_host_avx2.cpp APPEND PROPERTY COMPILE_OPTIONS "/arch:AVX2")
   else()
     set_source_files_properties(src/backends/cpu_experts_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+    set_property(SOURCE src/backends/gdn_host_avx2.cpp APPEND PROPERTY COMPILE_OPTIONS "-mavx2;-mfma")
     set_source_files_properties(src/flash/matrix_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-ffp-contract=off")
     set_source_files_properties(src/flash/matrix_int8_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
   endif()
@@ -284,6 +301,22 @@ if(BUILD_TESTING)
   target_link_libraries(ae_transport_test PRIVATE ae_core)
   add_test(NAME transport COMMAND ae_transport_test)
   set_tests_properties(transport PROPERTIES TIMEOUT 10)
+  add_executable(ae_gdn_host_test tests/gdn_host.cpp)
+  target_link_libraries(ae_gdn_host_test PRIVATE ae_core Threads::Threads)
+  add_test(NAME gdn_host COMMAND ae_gdn_host_test)
+  set_tests_properties(gdn_host PROPERTIES TIMEOUT 60)
+  add_executable(ae_cpu_ple_test tests/cpu_ple.cpp)
+  target_link_libraries(ae_cpu_ple_test PRIVATE ae_core)
+  add_test(NAME cpu_ple COMMAND ae_cpu_ple_test)
+  add_executable(ae_cpu_attention_test tests/cpu_attention.cpp)
+  target_link_libraries(ae_cpu_attention_test PRIVATE ae_core)
+  add_test(NAME cpu_attention COMMAND ae_cpu_attention_test)
+  add_executable(ae_cpu_qsa_index_test tests/cpu_qsa_index.cpp)
+  target_link_libraries(ae_cpu_qsa_index_test PRIVATE ae_core)
+  add_test(NAME cpu_qsa_index COMMAND ae_cpu_qsa_index_test)
+  add_executable(ae_hc_host_test tests/hc_host.cpp)
+  target_link_libraries(ae_hc_host_test PRIVATE ae_core)
+  add_test(NAME hc_host COMMAND ae_hc_host_test)
   add_executable(ae_flash_test tests/flash.cpp)
   target_link_libraries(ae_flash_test PRIVATE ae_core)
   add_test(NAME flash_formats COMMAND ae_flash_test)
