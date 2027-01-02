@@ -378,14 +378,7 @@ public:
 
 int infer(const Model& model,const Host& host,const Limits& limits,const qwen::Request& request,
           const Selection& selection,bool trace,bool trace_ids,bool trace_output) {
-#ifdef AE_CUDA
-    auto generate=infer_once;
     const auto model_id=features(model).id;
-#else
-    if (!limits.gpus.empty()) throw std::runtime_error("GPU inference needs the AE_CUDA build");
-    auto generate=flash::generate;
-    constexpr auto model_id="qwen3.8-flash-next-q8g";
-#endif
     cli::catch_interrupt();
     TextStream text;
     qwen::Callbacks cb;
@@ -402,7 +395,7 @@ int infer(const Model& model,const Host& host,const Limits& limits,const qwen::R
     if (trace) cb.on_sample=trace_top;
     flash::Profile sample;
     auto stats=file ? flash::Runtime(model,host,limits,file->prior()).run(request,cb,file->prior()?nullptr:&sample)
-                    : generate(model,host,limits,request,cb);
+                    : infer_once(model,host,limits,request,cb);
     text.finish();
     if (request.plan_only) return 0;
     if (file && !file->prior() && stats.reason!="cancelled") {

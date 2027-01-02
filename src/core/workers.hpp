@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <exception>
 #include <functional>
@@ -119,15 +120,25 @@ public:
 
     template<class F>
     void chunks(unsigned count,F&& f,Crew team={}) {
-        const auto n=(team.end?team.end:size())-team.begin;
+        // A range with fewer items than workers cannot use the whole crew.
+        // Keep the caller as leader and leave unused helpers asleep.
+        const auto n=std::min(count,(team.end?team.end:size())-team.begin);
+        if (!n) return;
+        if (n==1) { f(0,count); return; }
         run([&](unsigned i) {
             const auto j=i-team.begin;
             f(count*j/n,count*(j+1)/n);
-        },team);
+        },{team.begin,team.begin+n});
     }
 
     template<class F>
     void jobs(unsigned n, F&& f,Crew team={}) {
+        const auto active=std::min(n,(team.end?team.end:size())-team.begin);
+        if (!active) return;
+        if (active==1) {
+            for (unsigned i=0;i<n;++i) f(team.begin,i);
+            return;
+        }
         std::atomic<unsigned> next{0};
         run([&](unsigned id){
             for (;;) {
@@ -135,7 +146,7 @@ public:
                 if (i>=n) return;
                 f(id,i);
             }
-        },team);
+        },{team.begin,team.begin+active});
     }
 };
 

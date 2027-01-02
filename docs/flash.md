@@ -289,7 +289,7 @@ python tools/flash_service.py --ae out/cuda/ae.exe --weights $weights --check-to
 - 每张卡持有一段连续层的压缩投影、专家缓存、GDN 状态和 KV。分界处仅经主机传递 FP32 残差，不依赖 P2P。长窗口按 SM 规模和每层压缩字节对可用槽容量的压力均衡最慢的一段。短窗口优先降低缺槽成本。双卡可用 `--split N` 指定第一张卡的层数。
 - 输入超过一个窗口时，后卡处理上一段输入，前卡同时处理新输入。提交线程和读盘线程共用 CPU 预算。若 CPU 核心少于显卡数或 RAM 放不下残差环，退回串行。`prefill_buffer_bytes` 为额外环空间。`--serial-experts` 可关闭这条流水线，对照时同时固定分层。
 - 36 个 GDN 层复用 48 值头内核。12 个 GQA 层的 QSA 索引器先将四个原始键取均值，按首个位置归一化并旋转，再由四个查询头选出最多 512 组。注意力按时间顺序读取这些组，另带尚未成组的 0–3 个键。预填时相邻四个查询头共用一次 K/V 读取。
-- 连续调用可持有一个 `ae::flash::Runtime`，复用分词器、主干和热槽。延迟加载的构造方式支持[按轮改变预填窗口](#resize)。CUDA 构建也支持 `ae::Engine` 与 `input_tokens`。参见[嵌入示例](../examples/embed/main.cpp)和下方的[多轮实测](#多轮实测)。
+- 连续调用可持有一个 `ae::flash::Runtime`，复用分词器、主干和热槽。延迟加载的构造方式支持[按轮改变预填窗口](#resize)。纯 CPU 与 CUDA 构建均提供共同的 `ae::Engine`、`input_tokens` 和单次入口 `ae::infer_once`。不授予 GPU 时只接受既有 Flash Next CPU 路径；纯 CPU 构建拒绝 GPU 授权和其它架构，不提供自动策略搜索。CLI 仍使用显式 CPU 配置。安装后的[嵌入示例](../examples/embed/main.cpp)可用 `embed WEIGHTS_DIRECTORY --cpu` 显式执行短答；CPU 版不加开关仍只读模型清单。参见下方的[多轮实测](#多轮实测)。
 
 ## 如何读计划与搬运量
 
