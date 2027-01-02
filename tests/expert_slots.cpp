@@ -5,7 +5,9 @@
 #include "codec/kv.hpp"
 #include "codec/expert_balance.hpp"
 
+#include <algorithm>
 #include <array>
+#include <initializer_list>
 #include <iostream>
 #include <stdexcept>
 
@@ -207,6 +209,102 @@ void exchange_batch() {
     s.limit=24;
     s.hand=37;
     if (bind(72,0) || bind(48,24)) throw std::runtime_error("stale loan after overwrite");
+}
+
+static void exchange_windows() {
+    using namespace ae::codec;
+    constexpr int base=3*256, peer=256, capacity=40, reduced=24;
+    static_assert(reduced>=PullMap::routes*PullMap::max_rows);
+    PullMap::State s{};
+    s.limit=capacity;
+    s.hand=capacity-1;
+    std::array<int,base+256> inverse{};
+    std::array<int,capacity> tags{};
+    inverse.fill(-1);
+    tags.fill(-1);
+    auto seed=[&](int slot,int key) {
+        tags[slot]=key;
+        inverse[key]=slot;
+    };
+    seed(39,base+3);
+    seed(0,base+5);
+    seed(1,peer+5);
+    seed(22,base+6);
+    seed(23,base+7);
+    seed(24,base+8);
+    seed(25,base+9);
+    seed(38,peer+3);
+    seed(2,base+10);
+
+    auto window=[&](int layer,std::initializer_list<int> pending,
+                    std::initializer_list<int> old,unsigned expected_hits) {
+        std::copy(pending.begin(),pending.end(),s.pending);
+        std::copy(old.begin(),old.end(),s.exchange);
+        const auto before=tags; // Physical contents before any copy blocks run.
+        auto after=before;
+        auto expected_inverse=inverse;
+        auto hand=s.hand;
+        std::array<bool,capacity> reserved{};
+        const auto hits=exchanges(s,inverse.data(),tags.data(),layer,int(pending.size()));
+        unsigned reference_hits=0;
+        for (size_t i=0;i<pending.size();++i) {
+            const int id=pending.begin()[i], victim=old.begin()[i], x=s.exchange[i];
+            if (s.pending[i]!=id) throw std::runtime_error("exchange modified pending route");
+            if (id<0) {
+                if (x!=victim) throw std::runtime_error("skipped exchange was modified");
+                continue;
+            }
+            // Search actual old contents, not the (possibly stale) inverse
+            // directory. Already reserved positions cannot satisfy later reads.
+            const auto found=std::find(before.begin(),before.begin()+s.limit,layer+id);
+            int slot=int(found-before.begin());
+            const bool hit=slot<s.limit && !reserved[slot];
+            if (!hit) {
+                const int start=hand<s.limit?hand:0;
+                for (int d=0;d<s.limit;++d) {
+                    slot=(start+d)%s.limit;
+                    if (!reserved[slot]) break;
+                }
+                hand=slot+1;
+            }
+            if (x!=(hit?slot:~slot) || reserved[slot])
+                throw std::runtime_error("wrong exchange hit or ring slot");
+            reserved[slot]=true;
+            after[slot]=victim;
+            if (victim>=0) expected_inverse[victim]=slot;
+            reference_hits+=hit;
+        }
+        if (hits!=reference_hits || hits!=expected_hits || tags!=after ||
+            inverse!=expected_inverse || s.hand!=hand)
+            throw std::runtime_error("exchange directory or hit count diverged");
+        for (int i=0;i<s.limit;++i)
+            if (tags[i]>=0 && inverse[tags[i]]!=i)
+                throw std::runtime_error("live tag lost its inverse");
+    };
+
+    // Last slot is a hit. A miss wraps past it and claims slot zero,
+    // displacing a later requested hit. Primary hits and CPU bypasses
+    // contribute neither copies nor swaps.
+    window(base,{3,4,5,6,-1,-2-12,7,13},
+                {peer+20,peer+21,peer+22,-1,17,18,peer+23,peer+24},3);
+
+    // Revoking loans leaves the shadow and upper tags intact, but a
+    // request must not read them until they are available again.
+    s.limit=reduced;
+    window(peer,{21,20,-1,3,22,14,15,16},
+                {base+30,base+31,19,base+32,base+33,base+34,-1,base+35},2);
+
+    // The pool growth protocol invalidates just the returning tags,
+    // retaining stale shadow addresses and every still-valid lower slot.
+    std::fill(tags.begin()+reduced,tags.end(),-1);
+    s.limit=capacity;
+    window(base,{30,8,9,-1,33,34,35,36},
+                {peer+40,peer+41,peer+42,20,peer+43,peer+44,peer+45,peer+46},4);
+
+    // A primary victim can be needed by a later row. Its newly assigned
+    // tag is not yet physically present in the secondary bank.
+    window(peer,{60,40,-1,-1,-1,-1,-1,-1,70,-1,-1,-1,-1,-1,-1,-1},
+                {peer+70,base+60,1,2,3,4,5,6,base+61,7,8,9,10,11,12,13},1);
 }
 
 void kv_fit() {
@@ -425,6 +523,7 @@ int main() try {
     check_residency();
     host_tiers();
     exchange_batch();
+    exchange_windows();
     kv_fit();
     expert_capacity();
     loans();
