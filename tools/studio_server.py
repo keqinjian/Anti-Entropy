@@ -134,10 +134,16 @@ class Studio:
                 notes.append(dict(code="gpu_remapped", level="info", message="设备编号已变化，已按原显卡顺序保留预算。"))
 
         # Opaque per-session handles let the UI remap unsaved edits without exporting UUIDs.
+        # Use the same old-to-new binding as grants: a known UUID cannot disappear.
+        matches = {}
+        for old in self.devices:
+            card = device_inventory.locate(old, cards)
+            if card:
+                matches.setdefault(card["gpu"], []).append(self.device_ids[old["gpu"]])
         handles = {}
         for card in cards:
-            old = device_inventory.locate(card, self.devices)
-            handles[card["gpu"]] = self.device_ids[old["gpu"]] if old else secrets.token_hex(8)
+            candidates = matches.get(card["gpu"], [])
+            handles[card["gpu"]] = candidates[0] if len(candidates) == 1 else secrets.token_hex(8)
         self.device_ids = handles
 
     def display_devices(self):
