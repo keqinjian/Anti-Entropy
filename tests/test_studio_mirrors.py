@@ -71,14 +71,25 @@ class MirrorTest(unittest.TestCase):
     def test_old_receipt_and_unknown_source(self):
         self.file.parent.mkdir()
         self.file.write_bytes(b"abcdef")
+        stamp = self.file.stat()
         receipt = dict(parent=str(self.root), revision=weights.REVISION,
-                       stamps=weights.Download.stamps(self.file.parent))
+                       stamps=[[stamp.st_size, stamp.st_mtime_ns]])  # legacy two-field receipt
         weights.Download(self.root).record.write_text(json.dumps(receipt), encoding="utf-8")
         job = weights.Download(self.root)
-        self.assertEqual(job.snapshot()["status"], "ready")
+        self.assertEqual(job.snapshot()["status"], "paused")
+        self.assertEqual(job.snapshot()["done"], 6)
         with self.assertRaisesRegex(ValueError, "来源"):
             job.control(dict(mode="start", parent=str(self.root), source="https://example.org"))
         self.assertIsNone(job.worker)
+        with patch.object(weights, "urlopen") as http:
+            job.control(dict(mode="start", parent=str(self.root)))
+            job.worker.join(3)
+            http.assert_not_called()
+        self.assertEqual(job.snapshot()["status"], "ready")
+        new_receipt = json.loads(job.record.read_text(encoding="utf-8"))
+        self.assertEqual(len(new_receipt["stamps"][0]), 5)
+        self.assertEqual(new_receipt["manifest"], [[self.file.name, 6, self.digest]])
+        self.assertEqual(weights.Download(self.root).snapshot()["status"], "ready")
 
     def test_variant_manifest_and_pinned_mirrors(self):
         job = weights.Download(self.root)

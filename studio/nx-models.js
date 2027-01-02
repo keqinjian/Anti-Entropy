@@ -38,6 +38,7 @@ const nxModels = (() => {
         write('ml-items', matches.length ? matches.map(m => row(m, busy)) :
             !s || scanning ? '' : html`<div class="empty">${ic('folder')}${all.length ? '没有符合搜索条件的模型。' :
                 '尚未找到 GGUF。添加模型目录，或准备已提供校验信息的模型权重。'}</div>`);
+        if ($('ml-download')) $('ml-download').disabled = !s?.download;
         if (!$('ml-path')) return;
         write('ml-count', roots.length);
         write('ml-issue', issue);

@@ -95,7 +95,7 @@ const nx = (() => {
     const aliases = {bunny:'tuning', observatory:'tuning', replay:'archive', clock:'archive', flow:'archive'};
     let state = null, issue = '', posting = null, poll = null, timer = null, connectedAt = null;
     let view = 'overview', prev = null, noticeText = '', dismissedTask = null;
-    const callbacks = new Map();
+    const callbacks = new Map(), downloadRefreshes = new Set();
 
     const transport = () => window.nxDemo?.active ? nxDemo : null;
     const busy = () => Boolean(posting || state?.task?.status === 'running');
@@ -135,8 +135,12 @@ const nx = (() => {
                 (fmt.finite(r.decode_tps) ? ` · ${fmt.dec(r.decode_tps, 1)} tok/s` : ''), r.reason === 'error' ? 'err' : '');
         }
         const d = next.download, pd = prev?.download;
+        const downloadStatus = {running:'进行中', paused:'已暂停', ready:'已就绪', error:'出错', pausing:'暂停中'};
         if (d && pd && (d.status !== pd.status || d.variant !== pd.variant))
-            log('PENGUIN', `${d.label || '模型'} 下载 · ${{running:'进行中', paused:'已暂停', ready:'已就绪', error:'出错', pausing:'暂停中'}[d.status] || d.status}`);
+            log('PENGUIN', `${d.label || '模型'} 下载 · ${downloadStatus[d.status] || d.status}`);
+        if (d?.custom?.repo && (d.custom.status !== pd?.custom?.status || d.custom.repo !== pd?.custom?.repo) &&
+            downloadStatus[d.custom.status])
+            log('PENGUIN', `${d.custom.repo} 下载 · ${downloadStatus[d.custom.status]}`);
     }
 
     // ---------- transport ----------
@@ -152,12 +156,13 @@ const nx = (() => {
     function schedule() {
         clearTimeout(timer);
         if ((file && !transport()) || (document.hidden && !callbacks.size && !busy())) return;
-        const active = busy() || state?.requests?.length || ['running','pausing'].includes(state?.download?.status) || state?.service.status === 'loading';
+        const active = busy() || state?.requests?.length || ['running','pausing'].includes(state?.download?.status) ||
+            ['running','pausing'].includes(state?.download?.custom?.status) || state?.service.status === 'loading';
         timer = setTimeout(sync, !state || document.hidden ? 5000 : active ? 500 : 2400);
     }
     async function sync() {
         if ((file && !transport()) || poll || posting) return;
-        const controller = new AbortController();
+        const controller = new AbortController(), refreshes = [...downloadRefreshes];
         poll = controller;
         const timeout = setTimeout(() => controller.abort(), 10000);
         try {
@@ -177,19 +182,23 @@ const nx = (() => {
             clearTimeout(timeout);
             if (controller === poll) poll = null;
         }
-        if (state) nxQuick.restore(state);
-        for (const def of Object.values(views)) def.observe?.(state);
-        const t = state?.task;
-        // A lost connection or a second tab can break a chain of actions. Settle
-        // it once so reconnecting cannot resume an old preview, trial or launch.
-        for (const [id, done] of callbacks) {
-            if (id === t?.id && t.status === 'running') continue;
-            callbacks.delete(id);
-            done(id === t?.id ? t : {status:'error', message:state ? '工作台已有新任务，请重新确认配置。' :
-                '连接中断，已停止后续操作。请重新连接后核对服务状态。'});
+        try {
+            if (state) nxQuick.restore(state);
+            for (const def of Object.values(views)) def.observe?.(state);
+            const t = state?.task;
+            // A lost connection or a second tab can break a chain of actions. Settle
+            // it once so reconnecting cannot resume an old preview, trial or launch.
+            for (const [id, done] of callbacks) {
+                if (id === t?.id && t.status === 'running') continue;
+                callbacks.delete(id);
+                done(id === t?.id ? t : {status:'error', message:state ? '工作台已有新任务，请重新确认配置。' :
+                    '连接中断，已停止后续操作。请重新连接后核对服务状态。'});
+            }
+            schedule();
+            paint();
+        } finally {
+            for (const done of refreshes) if (downloadRefreshes.delete(done)) done();
         }
-        schedule();
-        paint();
     }
     async function act(action, args = {}, done, accepted) {
         if (!state || posting || (busy() && action !== 'cancel')) return null;
@@ -218,14 +227,33 @@ const nx = (() => {
         }
         return id;
     }
-    async function download(mode, parent, source, variant) {
-        const data = await request('download', {
-            method:'POST', headers:{'Content-Type':'application/json', 'X-Studio-CSRF':state.csrf},
-            body:JSON.stringify({mode, parent, source, variant}), signal:AbortSignal.timeout(15000)
+    function refreshDownloadState() {
+        return new Promise(resolve => {
+            downloadRefreshes.add(resolve);
+            // Any poll started before this operation may still report the old
+            // Ready/Running state. Discard it and keep controls pending until a
+            // fresh snapshot arrives. If act() is posting, its completion already
+            // initiates that fresh snapshot without interfering with callbacks.
+            if (posting) return;
+            poll?.abort();
+            poll = null;
+            void sync();
         });
-        if (mode !== 'inspect') await sync();
-        return data;
     }
+    async function downloadRequest(body, timeout = 15000) {
+        const readonly = ['inspect','lookup','search'].includes(body.mode);
+        try {
+            return await request('download', {
+                method:'POST', headers:{'Content-Type':'application/json', 'X-Studio-CSRF':state.csrf},
+                body:JSON.stringify(body), signal:AbortSignal.timeout(timeout)
+            });
+        } finally {
+            if (!readonly) await refreshDownloadState();
+        }
+    }
+    const download = (mode, parent, source, variant) => downloadRequest({mode, parent, source, variant});
+    const modelDownload = (mode, args = {}) => downloadRequest({...args,kind:'custom',mode},
+        ['lookup','search'].includes(mode) ? 45000 : 15000);
     async function apiKey(action) {
         const data = await request('api-key', {
             method:'POST', headers:{'Content-Type':'application/json', 'X-Studio-CSRF':state.csrf},
@@ -296,7 +324,7 @@ const nx = (() => {
     }
     function paint() {
         header();
-        write('nx-task', taskBar());
+        write('nx-task', html`${taskBar()}${nxDownload.activity(state?.download)}`);
         const off = !state && !local.includes(view);
         $('v-offline').hidden = !off;
         if (off) write('v-offline', offline());
@@ -313,7 +341,7 @@ const nx = (() => {
             nxQuick.render(state);
         }
         nxModels.refresh(state);
-        if (state) nxDownload.render(state);
+        nxDownload.render(state);
         if ($('nx-modal').open) {
             renderUpdate();
             nxApi.refresh(state);
@@ -642,7 +670,8 @@ const nx = (() => {
         if (b.hasAttribute('data-dismiss-notice')) notice('');
         if (b.hasAttribute('data-retry')) sync();
         if (b.hasAttribute('data-update-info')) diagnostics();
-        if (b.hasAttribute('data-dismiss-task')) { dismissedTask = state?.task?.id; write('nx-task', ''); }
+        if (b.hasAttribute('data-dismiss-task')) { dismissedTask = state?.task?.id; paint(); }
+        if (b.hasAttribute('data-model-download')) nxDownload.openCustom();
         if (b.dataset.cancelTask) act('cancel', {id:b.dataset.cancelTask});
         if (b.dataset.copy) copy(b.dataset.copy, b);
     });
@@ -670,7 +699,7 @@ const nx = (() => {
         },
         get state() { return state; },
         get view() { return view; },
-        file, act, busy, sync, paint, notice, modal, confirm, copy, log, download, apiKey, palette,
+        file, act, busy, sync, paint, notice, modal, confirm, copy, log, download, modelDownload, apiKey, palette,
         palettes, setPalette,
     };
 })();

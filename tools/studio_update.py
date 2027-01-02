@@ -42,6 +42,9 @@ REQUIRED = (
 # is shared with earlier releases. Include the new transitive configuration
 # and device dependencies; this is not a full package or import-graph check.
 SPLIT_STUDIO_MODULES = ("studio_plan", "studio_config", "device_inventory")
+# The universal downloader is another mandatory Studio startup import; old
+# packages that predate it must remain valid.
+DOWNLOAD_STUDIO_MODULES = ("studio_custom_download", "studio_catalog", "studio_weights", "local_lock")
 
 
 def _version(version):
@@ -100,11 +103,15 @@ def _valid(folder, version):
         # Inspect a known import declaration only; never import or execute
         # code from the replacement directory during update verification.
         startup = (folder / "tools/studio_server.py").read_text(encoding="utf-8")
+        modules = ()
         if re.search(r"^[ \t]*from \.?studio_plan import\b", startup, re.M):
-            for module in SPLIT_STUDIO_MODULES:
-                path = folder / "tools" / f"{module}.py"
-                if not path.is_file() or not path.stat().st_size:
-                    return False
+            modules += SPLIT_STUDIO_MODULES
+        if re.search(r"^[ \t]*import studio_custom_download\b", startup, re.M):
+            modules += DOWNLOAD_STUDIO_MODULES
+        for module in modules:
+            path = folder / "tools" / f"{module}.py"
+            if not path.is_file() or not path.stat().st_size:
+                return False
         source = (folder / "tools/observation.py").read_text(encoding="utf-8")
     except (OSError, UnicodeError):
         return False
