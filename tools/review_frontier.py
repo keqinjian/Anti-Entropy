@@ -6,6 +6,7 @@ to unseen hardware. Cache reuse *between* waves is deliberately excluded.
 """
 import argparse
 import json
+import math
 from pathlib import Path
 
 
@@ -30,23 +31,40 @@ def insertion_context(run):
 def sample(name, run):
     summary, requests = run["summary"], run["requests"]
     rows = list(requests.values())
+    if not rows:
+        raise ValueError(f"{name}: no observed requests to measure")
     plan = run["plan"]
     # Insertions follow the first answer. Their absolute launch time depends on
     # the engine. Match the trigger, not that measured timestamp.
     delay = summary.get("delay_after_first_ms")
-    workload = (
-        plan["model_id"], plan.get("matmul", "strict"), run["context"], run["scenario_sha256"],
-        tuple(requests), delay,
-        tuple(None if delay is not None and k in summary["short"] else r["scheduled_ms"]
-              for k, r in requests.items()),
-    )
+    fixed = (plan["model_id"], plan.get("matmul", "strict"), run["context"], delay,
+             summary.get("json_object", False) if delay is not None else None)
+    short = summary.get("short", {})
+    # On a failed mixed run, no visible review means the two insertion jobs
+    # were never submitted. Other failed streams may lack the engine input
+    # count used in scenario_sha256. Do not claim a full identity for either.
+    # review_batch always schedules six review jobs and these two named
+    # insertions in mixed mode; a partial insertion record cannot identify
+    # the requested eight-lane workload.
+    short_complete = (isinstance(short, dict) and short.keys() == {"config", "budget"}
+                      and short.keys() <= requests.keys() and len(rows) == 8)
+    signature = run.get("scenario_sha256")
+    complete = ((delay is None or short_complete)
+                and isinstance(signature, str) and bool(signature)
+                and all(isinstance(r.get("engine"), dict)
+                        and type(r["engine"].get("input_tokens")) is int
+                        and r["engine"]["input_tokens"] >= 0 for r in rows))
+    workload = (signature, tuple(requests),
+                tuple(None if delay is not None and k in short else r["scheduled_ms"]
+                      for k, r in requests.items())) if complete else None
     lead = min(rows, key=lambda r: r["start_ms"])
     origin = lead["start_ms"]
     wall = round(1000 * (max(r["end_ms"] for r in rows) - origin))
-    bad = not (summary["balanced"] and summary["drained"] and not summary["failed"]
+    bad = not (complete and summary["balanced"] and summary["drained"] and not summary["failed"]
                and summary["passed"] == len(rows) and all(r["ok"] for r in rows))
     measured = dict(
         label=name, binary=run["ae"]["sha256"][:16], valid=not bad,
+        workload_identity_complete=complete,
         gpus=[d["gpu"] for d in run["devices"]],
         groups=[p["parallel"] for p in plan.get("replicas", [plan])],
         startup_us=round(run["startup_s"] * 1_000_000), wave_us=wall,
@@ -57,8 +75,8 @@ def sample(name, run):
         max_slip_ms=round(max(abs(r["start_ms"] - r["scheduled_ms"]) for r in rows), 2),
     )
     if delay is not None:
-        measured["insertion"] = insertion_context(run)
-    return workload, measured
+        measured["insertion"] = insertion_context(run) if complete else {}
+    return (fixed, workload), measured
 
 
 def envelope(samples):
@@ -83,16 +101,27 @@ def envelope(samples):
 
 def compare(records, limits):
     rows = []
-    workload = None
+    fixed = workload = None
+    for key, bound in limits.items():
+        if bound is not None and (type(bound) not in (int, float) or
+                                  not math.isfinite(bound) or bound < 0):
+            raise ValueError(f"{key}: expected a finite nonnegative limit")
     for name, record in records:
-        identity, point = sample(name, record)
-        if workload is not None and workload != identity:
+        (scope, identity), point = sample(name, record)
+        if ((fixed is not None and fixed != scope) or
+                (workload is not None and identity is not None and workload != identity)):
             raise ValueError(f"{name}: model, precision, context, tasks or arrival policy changed")
-        workload = identity
+        fixed = scope
+        # An incomplete input signature never qualifies or replaces the
+        # reference for other records. Complete failed records still have
+        # their full input identity checked just like successful records.
+        if identity is not None:
+            workload = identity
         point["excluded"] = [] if point["valid"] else ["incomplete_or_failed"]
         for key, bound in limits.items():
             value = len(point["gpus"]) if key == "gpu_count" else point[key]
-            if bound is not None and value > bound:
+            if bound is not None and (type(value) not in (int, float) or
+                                      not math.isfinite(value) or value < 0 or value > bound):
                 point["excluded"].append(key)
         rows.append(point)
     return dict(limits=limits, samples=rows, waves=envelope([p for p in rows if not p["excluded"]]))
