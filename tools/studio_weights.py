@@ -65,6 +65,7 @@ PROBE_BYTES = 1 << 20
 PROBE_TIMEOUT = 8
 TRANSFER_TIMEOUT = 10
 ATTEMPTS = 3
+_WINDOWS_FILE_STAMPS = os.name == "nt"
 
 
 def shards(variant=DEFAULT_VARIANT):
@@ -298,7 +299,7 @@ def rank_sources(size, digest, stop, sources, event=None):
     return {source: sources[source] for _, _, source in ranked}
 
 
-def _file_stamp(path):
+def _path_file_info(path):
     try:
         info = path.lstat()
     except FileNotFoundError:
@@ -311,20 +312,50 @@ def _file_stamp(path):
     return info
 
 
+def file_stamp(path):
+    """Canonical ordinary-file identity, with Windows ctime from a handle.
+
+    Windows Python can expose creation time in stat(path)/lstat(path) and
+    change time in fstat(fd) (CPython #157671). Check the pathname for links
+    and type, then compare handle stamps with other handle stamps; do not drop
+    ctime from receipt or transfer integrity checks.
+    """
+    info = _path_file_info(path)
+    if info is None or not _WINDOWS_FILE_STAMPS:
+        return info
+    changed = "校验期间本机文件已改变，已保留。请重新校验。"
+    try:
+        with path.open("rb") as stream:
+            opened = os.fstat(stream.fileno())
+            # Preserve the pathname's ordinary-file checks and check fields
+            # that do not use different Windows ctime definitions. Some
+            # filesystems return zero for unavailable identity fields.
+            if (not stat.S_ISREG(opened.st_mode) or
+                    (info.st_size, info.st_mtime_ns) != (opened.st_size, opened.st_mtime_ns) or
+                    any(getattr(info, field) and getattr(opened, field) and
+                        getattr(info, field) != getattr(opened, field)
+                        for field in ("st_dev", "st_ino", "st_nlink")) or
+                    _fingerprint(_path_file_info(path)) != _fingerprint(info)):
+                raise ValueError(changed)
+            return opened
+    except FileNotFoundError as exc:
+        raise ValueError(changed) from exc
+
+
 def _fingerprint(stamp):
     return None if stamp is None else (
         stamp.st_size, stamp.st_mtime_ns, stamp.st_ctime_ns, stamp.st_dev, stamp.st_ino, stamp.st_nlink)
 
 
 def _existing_size(path, tmp, size):
-    final = _file_stamp(path)
+    final = file_stamp(path)
     if final is not None:
         if final.st_size != size:
             raise ValueError(f"已有同名文件大小不符，已保留。{path.name}")
         # A crash between link() and unlink() can leave a second name for the
         # published file. Never access an irrelevant partial when final exists.
         return path, final.st_size
-    staged = _file_stamp(tmp)
+    staged = file_stamp(tmp)
     if staged is not None and (staged.st_nlink != 1 or staged.st_size > size):
         raise ValueError(f"临时文件异常，请检查 {tmp.name}。")
     return tmp, staged.st_size if staged is not None else 0
@@ -385,7 +416,7 @@ def transfer(path, size, digest, stop, progress, sources, *, algorithm="sha256",
     if tmp == path:
         raise ValueError("临时文件不能与正式文件同名。")
     local, initial = _existing_size(path, tmp, size)
-    expected_stamp = _fingerprint(_file_stamp(local))
+    expected_stamp = _fingerprint(file_stamp(local))
     changed = "校验期间本机文件已改变，已保留。请重新校验。"
     if local_only and (initial != size or expected_stamp is None):
         raise ValueError("文件缺失，请继续下载。")
@@ -398,8 +429,8 @@ def transfer(path, size, digest, stop, progress, sources, *, algorithm="sha256",
         progress(phase, done if count is None else count)
 
     def partial_unchanged():
-        found = _file_stamp(tmp)
-        if _file_stamp(path) is not None or _fingerprint(found) != expected_stamp:
+        found = file_stamp(tmp)
+        if file_stamp(path) is not None or _fingerprint(found) != expected_stamp:
             raise ValueError(changed)
         return found
 
@@ -431,7 +462,7 @@ def transfer(path, size, digest, stop, progress, sources, *, algorithm="sha256",
                 if (out.tell() != done or opened.st_size != done or opened.st_nlink != 1 or
                         not stat.S_ISREG(opened.st_mode) or
                         (listed is not None and _fingerprint(opened) != expected_stamp) or
-                        _fingerprint(_file_stamp(tmp)) != _fingerprint(opened)):
+                        _fingerprint(file_stamp(tmp)) != _fingerprint(opened)):
                     raise ValueError(changed)
                 report("download", "正在下载", active_source=source,
                        attempt=attempt, max_attempts=attempts)
@@ -460,7 +491,7 @@ def transfer(path, size, digest, stop, progress, sources, *, algorithm="sha256",
                         raise ResponseMismatch("服务器返回了额外数据，已保留下载进度。")
             # Track the exact retained file across network retries. Do not
             # append to a local file that changed outside this download.
-            actual = _file_stamp(tmp)
+            actual = file_stamp(tmp)
             if (actual is None or (actual.st_dev, actual.st_ino) != (opened.st_dev, opened.st_ino)
                     or actual.st_size != done or actual.st_nlink != 1):
                 raise ValueError(changed)
@@ -507,12 +538,12 @@ def transfer(path, size, digest, stop, progress, sources, *, algorithm="sha256",
     if size == 0 and expected_stamp is None:
         with tmp.open("xb"):
             pass
-        expected_stamp = _fingerprint(_file_stamp(tmp))
+        expected_stamp = _fingerprint(file_stamp(tmp))
     # Hash the actual file on disk once, after all bytes have been retained.
     # This catches disk/other-writer changes to any part of the file, unlike
     # hashing only received network chunks. A resumed partial can start its
     # network request immediately and never needs a redundant prefix pass.
-    verified_file = _file_stamp(local)
+    verified_file = file_stamp(local)
     if (_fingerprint(verified_file) != expected_stamp or verified_file is None
             or verified_file.st_size != size):
         raise ValueError(changed)
@@ -535,10 +566,10 @@ def transfer(path, size, digest, stop, progress, sources, *, algorithm="sha256",
         if stop.is_set():
             return
         if (hashed != size or _fingerprint(os.fstat(stream.fileno())) != expected_stamp or
-                _fingerprint(_file_stamp(local)) != expected_stamp):
+                _fingerprint(file_stamp(local)) != expected_stamp):
             raise ValueError(changed)
     # A complete local partial is still unpublished until its digest succeeds.
-    if _fingerprint(_file_stamp(local)) != expected_stamp:
+    if _fingerprint(file_stamp(local)) != expected_stamp:
         raise ValueError(changed)
     if hashed != size or sha.hexdigest() != digest:
         label = "SHA-256" if algorithm == "sha256" else "Git SHA-1"
@@ -555,14 +586,14 @@ def transfer(path, size, digest, stop, progress, sources, *, algorithm="sha256",
         else:
             os.link(tmp, path)
             tmp.unlink()
-        final = _file_stamp(path)
+        final = file_stamp(path)
         # Publication may legitimately update ctime/link count. Its content
         # identity, size and modification time must still be the hashed file.
         if (final is None or (final.st_dev, final.st_ino, final.st_size, final.st_mtime_ns) !=
                 (verified_file.st_dev, verified_file.st_ino, verified_file.st_size, verified_file.st_mtime_ns)):
             raise ValueError(changed)
     else:
-        final = _file_stamp(path)
+        final = file_stamp(path)
         if _fingerprint(final) != expected_stamp:
             raise ValueError(changed)
     return list(_fingerprint(final)[:5])
@@ -716,7 +747,7 @@ class Download:
         entries = []
         for name, size, _ in shards(variant):
             path = folder / name
-            stamp = _file_stamp(path)
+            stamp = file_stamp(path)
             if stamp is None or stamp.st_size != size:
                 raise ValueError("权重文件已改变，请重新校验。")
             entries.append([stamp.st_size, stamp.st_mtime_ns, stamp.st_ctime_ns, stamp.st_dev, stamp.st_ino])

@@ -1,6 +1,7 @@
 """Offline coverage for the fixed preview download. Never fetch weights in the test suite."""
 import hashlib
 from io import BytesIO
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -137,6 +138,62 @@ class TransferOriginTest(unittest.TestCase):
                                                        weights._DOWNLOAD_DOMAINS["modelscope.cn"]))
         with self.assertRaises(weights.ResponseMismatch):
             weights.urlopen(Request("https://example.org/model"), timeout=1)
+
+
+class FileStampTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.path = Path(temporary.name) / "model.gguf"
+        self.path.write_bytes(b"ordinary local data")
+
+    def test_windows_style_path_birthtime_differs_from_handle_ctime(self):
+        """Emulate CPython #157671 on every CI platform."""
+        from types import SimpleNamespace
+        real_path_info = weights._path_file_info
+
+        def birth_stamp(path):
+            info = real_path_info(path)
+            if info is None:
+                return None
+            return SimpleNamespace(st_mode=info.st_mode, st_size=info.st_size,
+                st_mtime_ns=info.st_mtime_ns, st_ctime_ns=info.st_ctime_ns-1234567,
+                st_dev=info.st_dev, st_ino=info.st_ino, st_nlink=info.st_nlink)
+
+        with patch.object(weights, "_WINDOWS_FILE_STAMPS", True),              patch.object(weights, "_path_file_info", side_effect=birth_stamp):
+            with self.path.open("rb") as stream:
+                expected = os.fstat(stream.fileno())
+                self.assertNotEqual(birth_stamp(self.path).st_ctime_ns, expected.st_ctime_ns)
+                self.assertEqual(weights._fingerprint(weights.file_stamp(self.path)),
+                                 weights._fingerprint(expected))
+            self.assertIsNone(weights.file_stamp(self.path.with_name("absent")))
+
+    def test_path_identity_mismatch_is_not_accepted(self):
+        from types import SimpleNamespace
+        real_path_info = weights._path_file_info
+
+        def wrong_inode(path):
+            info = real_path_info(path)
+            if info is None:
+                return None
+            return SimpleNamespace(st_mode=info.st_mode, st_size=info.st_size,
+                st_mtime_ns=info.st_mtime_ns, st_ctime_ns=info.st_ctime_ns,
+                st_dev=info.st_dev, st_ino=info.st_ino+1, st_nlink=info.st_nlink)
+
+        if not self.path.stat().st_ino:
+            self.skipTest("filesystem does not expose an inode identity")
+        with patch.object(weights, "_WINDOWS_FILE_STAMPS", True),              patch.object(weights, "_path_file_info", side_effect=wrong_inode):
+            with self.assertRaisesRegex(ValueError, "本机文件已改变"):
+                weights.file_stamp(self.path)
+
+    @unittest.skipUnless(os.name == "nt", "real Windows descriptor metadata check")
+    def test_windows_canonical_stamp_matches_open_descriptor(self):
+        self.path.write_bytes(b"a changed timestamp")
+        with self.path.open("rb") as stream:
+            expected = os.fstat(stream.fileno())
+            self.assertEqual(weights._fingerprint(weights.file_stamp(self.path)),
+                             weights._fingerprint(expected))
+
 
 
 class TransportLoopbackTest(unittest.TestCase):
@@ -658,6 +715,39 @@ class TransportLoopbackTest(unittest.TestCase):
         self.transfer({"huggingface": "/good"}, local_only=True)
         self.assertEqual(self.path.read_bytes(), self.payload)
         self.assertEqual(self.requests, [])
+
+    def test_windows_style_stamp_retry_and_final_receipt(self):
+        from types import SimpleNamespace
+        real_path_info = weights._path_file_info
+
+        def birth_stamp(path):
+            info = real_path_info(path)
+            if info is None:
+                return None
+            return SimpleNamespace(st_mode=info.st_mode, st_size=info.st_size,
+                st_mtime_ns=info.st_mtime_ns, st_ctime_ns=info.st_ctime_ns-1234567,
+                st_dev=info.st_dev, st_ino=info.st_ino, st_nlink=info.st_nlink)
+
+        manifest = (("model.gguf", len(self.payload), self.digest),)
+        folder = weights.target(str(self.home))
+        folder.mkdir()
+        with patch.object(weights, "_WINDOWS_FILE_STAMPS", True),              patch.object(weights, "_path_file_info", side_effect=birth_stamp),              patch.object(weights, "SHARDS", manifest),              patch.object(weights, "shard_url", return_value=self.url + "/retry"):
+            job = weights.Download(self.home / "state")
+            job.control(dict(mode="start", parent=str(self.home)))
+            job.worker.join(4)
+            self.assertFalse(job.worker.is_alive())
+            self.assertEqual(job.snapshot()["status"], "ready", job.snapshot().get("error"))
+            self.assertEqual(self.requests, [("/retry", None), ("/retry", "bytes=5-")])
+            final = folder / "model.gguf"
+            with final.open("rb") as stream:
+                expected = os.fstat(stream.fileno())
+                self.assertEqual(weights.Download.stamps(folder)[0],
+                                 list(weights._fingerprint(expected)[:5]))
+            self.assertEqual(weights.Download(self.home / "state").snapshot()["status"], "ready")
+            job.control(dict(mode="verify"))
+            job.worker.join(4)
+            self.assertEqual(job.snapshot()["status"], "ready")
+            self.assertEqual(self.requests, [("/retry", None), ("/retry", "bytes=5-")])
 
 
 class ProgressTest(unittest.TestCase):

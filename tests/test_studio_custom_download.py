@@ -254,6 +254,18 @@ class CustomDownloadTest(unittest.TestCase):
             self.assertEqual(sum(source == "huggingface" and name == large
                                  for source, name, _ in self.server.calls), 1)
 
+    def test_custom_receipt_uses_transport_canonical_stamp(self):
+        from types import SimpleNamespace
+        selection = self.select(paths=["config.json"])
+        _, plan = self.job.selection(selection)
+        folder = custom.destination(str(self.parent), plan)
+        final, _ = custom.file_paths(folder, plan["files"][0])
+        # The Windows handle ctime can differ from path lstat's ctime.
+        info = SimpleNamespace(st_size=2, st_mtime_ns=11, st_ctime_ns=22, st_dev=33, st_ino=44)
+        with patch.object(weights, "file_stamp", return_value=info) as canonical:
+            self.assertEqual(custom.stamps(folder, plan), {"config.json": [2, 11, 22, 33, 44]})
+        canonical.assert_called_once_with(final)
+
     def test_post_save_file_identity_is_rechecked(self):
         selection = self.select(paths=["config.json"])
         original = self.job.save

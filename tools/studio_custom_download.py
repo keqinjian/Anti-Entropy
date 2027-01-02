@@ -162,7 +162,9 @@ def inspect(parent, plan):
 def stamps(folder, plan):
     result = {}
     for entry in plan["files"]:
-        info = checked(file_paths(folder, entry)[0])
+        # Same canonical path/handle fingerprint as the transport, especially
+        # on Windows where stat(path) and fstat(fd) can disagree on ctime.
+        info = weights.file_stamp(file_paths(folder, entry)[0])
         if info is None or info.st_size != entry["size"]:
             raise ValueError("有文件缺失，请继续下载。")
         result[entry["path"]] = [info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_dev, info.st_ino]
