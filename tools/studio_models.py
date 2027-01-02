@@ -54,7 +54,8 @@ def walk(root, groups, stop=None):
         try:
             with os.scandir(folder) as entries:
                 for entry in entries:
-                    _check_scan(stop)
+                    if stop is not None and stop.is_set():
+                        raise _ScanSuperseded
                     visited += 1
                     if visited > MAX_ENTRIES:
                         return "已达扫描上限，请选择更具体的模型目录。"
