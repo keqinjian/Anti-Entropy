@@ -1,7 +1,9 @@
 #include "execution/engine.hpp"
 #include "execution/engine_model.hpp"
+#ifdef AE_CUDA
 #include "execution/qwen_io.hpp"
 #include "execution/window_choice.hpp"
+#endif
 #include <cstdlib>
 #include <string_view>
 #include "planner/vram.hpp"
@@ -19,8 +21,14 @@ namespace {
 using detail::Family;
 using detail::identify;
 
-Family identify_request(const Model& m,const Request& r) {
+Family identify_request(const Model& m,const Limits& l,const Request& r) {
+#ifndef AE_CUDA
+    if (!l.gpus.empty())
+        throw std::invalid_argument("GPU inference needs the AE_CUDA build");
+#endif
     const auto family=identify(m);
+    if (l.gpus.empty() && family!=Family::flash_next)
+        throw std::invalid_argument("CPU inference requires Flash Next Q8G");
     if (r.cpu_int8 && family!=Family::flash_next)
         throw std::invalid_argument("CPU INT8 requires Flash Next");
     if (r.stream_owner && family!=Family::qwen4)
@@ -73,12 +81,17 @@ std::optional<MatmulMode> boost_matmul(const Model& model,const Host& host,const
 }
 
 Completion infer_once(const Model& m,const Host& h,const Limits& l,const Request& r,const Callbacks& cb) {
-    const auto family=identify_request(m,r);
-    const auto generate=family==Family::flash_next ? flash::generate :
-                        family==Family::bonsai ? bonsai::generate : qwen::generate;
-    return generate(m,h,l,r,cb);
+    [[maybe_unused]] const auto family=identify_request(m,l,r);
+#ifdef AE_CUDA
+    if (family==Family::qwen4) return qwen::generate(m,h,l,r,cb);
+    if (family==Family::bonsai) return bonsai::generate(m,h,l,r,cb);
+#endif
+    return flash::generate(m,h,l,r,cb);
 }
 
+// Strategy search remains a GPU feature; the CPU planner accepts explicit
+// settings and prices them through the same Flash runtime as generation.
+#ifdef AE_CUDA
 static Request search(const Model& model, const Host& host, const Limits& limits, Request r,
                       Goal goal, Tuning tune) {
     const auto family=identify(model);
@@ -275,7 +288,9 @@ static Request search(const Model& model, const Host& host, const Limits& limits
     throw std::runtime_error("no feasible strategy: "+reason);
 }
 
+#endif
 Request recommend(const Model& model,const Host& host,const Limits& limits,Request r,Goal goal,Tuning tune) {
+#ifdef AE_CUDA
     // Every projection-cache candidate prices the same sequence. Encode it
     // once, including chat framing and tools, across window and batch retries.
     if (!r.projection_cache || (r.prompt.empty() && r.messages.empty()) || identify(model)!=Family::qwen4)
@@ -294,10 +309,17 @@ Request recommend(const Model& model,const Host& host,const Limits& limits,Reque
     chosen.tools=std::move(tools);
     chosen.effort=effort;
     return chosen;
+#else
+    throw std::invalid_argument("strategy selection needs the AE_CUDA build; use explicit CPU settings");
+#endif
 }
 
 struct Engine::Impl {
-    using Runtime=std::variant<qwen::Runtime,bonsai::Runtime,flash::Runtime>;
+    using Runtime=std::variant<
+#ifdef AE_CUDA
+        qwen::Runtime,bonsai::Runtime,
+#endif
+        flash::Runtime>;
     Runtime runtime;
     template<class T,class... A>
     Impl(std::in_place_type_t<T> type,const A&... args):runtime(type,args...) {}
@@ -306,14 +328,18 @@ struct Engine::Impl {
 Engine::Engine(const Model& m,const Host& h,const Limits& l,const Request& r,const Callbacks& cb,
                const StageProfile* prior) {
     auto make=[&](auto type,auto... extra) { return std::make_unique<Impl>(type,m,h,l,r,cb,extra...); };
-    const auto family=identify_request(m,r);
+    const auto family=identify_request(m,l,r);
     if (prior && family!=Family::flash_next)
         throw std::invalid_argument("stage calibration requires Flash Next");
+#ifdef AE_CUDA
     switch (family) {
         case Family::qwen4: impl_=make(std::in_place_type<qwen::Runtime>); break;
         case Family::bonsai: impl_=make(std::in_place_type<bonsai::Runtime>); break;
         case Family::flash_next: impl_=make(std::in_place_type<flash::Runtime>,prior); break;
     }
+#else
+    impl_=make(std::in_place_type<flash::Runtime>,prior);
+#endif
 }
 Engine::~Engine()=default;
 size_t Engine::input_tokens(const Request& r) const {

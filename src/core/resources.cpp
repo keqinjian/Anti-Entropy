@@ -2,9 +2,11 @@
 #ifdef __linux__
 #include "core/cgroup_memory.hpp"
 #endif
+#ifndef _WIN32
+#include "core/cpu_topology.hpp"
+#endif
 #include <algorithm>
 #include <bit>
-#include <set>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -92,15 +94,20 @@ std::vector<int> core_masks() {
     cpu_set_t available;
     if (sched_getaffinity(0, sizeof(available), &available))
         throw std::runtime_error("CPU affinity unavailable");
-    std::vector<int> cores;
-    std::set<std::pair<int,int>> used;
-    for (int id = 0; id < CPU_SETSIZE; ++id) if (CPU_ISSET(id, &available)) {
-        auto path = "/sys/devices/system/cpu/cpu" + std::to_string(id) + "/topology/";
-        int socket, core;
-        if (!(std::ifstream(path+"physical_package_id") >> socket) ||
-            !(std::ifstream(path+"core_id") >> core) || used.emplace(socket,core).second)
-            cores.push_back(id);
+    std::vector<detail::LogicalCpu> visible;
+    bool missing=false;
+    for (int id=0;id<CPU_SETSIZE;++id) if (CPU_ISSET(id,&available)) {
+        auto path="/sys/devices/system/cpu/cpu"+std::to_string(id)+"/topology/";
+        int socket,core;
+        std::optional<detail::CoreId> identity;
+        if (std::ifstream(path+"physical_package_id")>>socket && std::ifstream(path+"core_id")>>core)
+            identity=detail::CoreId{socket,core};
+        missing=missing || !detail::known_core(identity);
+        visible.push_back({id,identity});
     }
+    std::ifstream cpuinfo;
+    if (missing) cpuinfo.open("/proc/cpuinfo");
+    auto cores=detail::physical_cpu_ids(visible,cpuinfo);
 #ifdef __linux__
     // Standalone operator calibration must see the same effective budget as the planner.
     auto count=static_cast<unsigned>(cores.size());

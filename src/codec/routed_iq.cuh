@@ -112,6 +112,13 @@ __device__ __forceinline__ float4 quartet(const IQ3P& block, int half) {
     return decode_quartet(iq3_bytes(block, group, lane % 8), iq3_gain(block, group));
 }
 
+__device__ __forceinline__ float4 quartet(const IQ4XS& b, int half) {
+    const int lane = threadIdx.x, g = 4 * half + lane / 8;
+    const int lo = b.low[g / 2] >> (4 * (g % 2)) & 15;
+    const float scale = __half2float(b.d) * (lo + 16 * ((b.high >> (2 * g)) & 3) - 32);
+    return decode_quartet(iq4_quartet(b, g, lane % 8) ^ 0x80808080u, scale);
+}
+
 __device__ __forceinline__ float accumulate4(float dot, float4 c, float4 x) {
     dot = fmaf(c.x, x.x, dot);
     dot = fmaf(c.y, x.y, dot);
@@ -183,22 +190,14 @@ __device__ __forceinline__ void pair(const T* w, const T* up, const float* x, fl
 
 // Two 512-column down rows contain exactly 32 scale groups. Decode one
 // header per lane, then broadcast it to the original FP32 plane order.
-template<class T, int hits>
-__device__ __forceinline__ void down_pair(const T* w, const float* x, float* y,
+template<int hits>
+__device__ __forceinline__ void down_pair(const Q4* w, const float* x, float* y,
                                           const int (&order)[4], int count) {
     const int lane = threadIdx.x, g = lane % 8;
-    const T& b = w[lane / 8];
-    float gain;
-    [[maybe_unused]] float offset, codebook;
-    if constexpr (std::is_same_v<T, IQ4XS>) {
-        const int lo = (b.low[g / 2] >> (4 * (g & 1))) & 15;
-        gain = __half2float(b.d) * (lo + 16 * ((b.high >> (2 * g)) & 3) - 32);
-        codebook = float(__ldg(iq_grid.iq4 + lane % 16));
-    } else {
-        const auto* s = b.scales;
-        gain = __half2float(b.d) * (g < 4 ? s[g] & 63 : (s[g + 4] & 15) + 16 * (s[g - 4] >> 6));
-        offset = __half2float(b.m) * (g < 4 ? s[g + 4] & 63 : (s[g + 4] >> 4) + 16 * (s[g] >> 6));
-    }
+    const Q4& b = w[lane / 8];
+    const auto* s = b.scales;
+    const float gain = __half2float(b.d) * (g < 4 ? s[g] & 63 : (s[g + 4] & 15) + 16 * (s[g - 4] >> 6));
+    const float offset = __half2float(b.m) * (g < 4 ? s[g + 4] & 63 : (s[g + 4] >> 4) + 16 * (s[g] >> 6));
     float sums[hits][2] = {};
     #pragma unroll
     for (int p = 0; p < 16; ++p) {
@@ -208,13 +207,8 @@ __device__ __forceinline__ void down_pair(const T* w, const float* x, float* y,
             const int src = 16 * r + p;
             const auto* qs = w[src / 8].qs;
             const float scale = __shfl_sync(~0u, gain, src);
-            if constexpr (std::is_same_v<T, IQ4XS>) {
-                const int key = (qs[16 * (p % 8) + lane % 16] >> (4 * (lane / 16))) & 15;
-                value[r] = scale * __shfl_sync(~0u, codebook, key);
-            } else {
-                const int code = (qs[32 * (p % 8 / 2) + lane] >> (4 * (p & 1))) & 15;
-                value[r] = __fmul_rn(scale, float(code)) - __shfl_sync(~0u, offset, src);
-            }
+            const int code = (qs[32 * (p % 8 / 2) + lane] >> (4 * (p & 1))) & 15;
+            value[r] = __fmul_rn(scale, float(code)) - __shfl_sync(~0u, offset, src);
         }
         #pragma unroll
         for (int i = 0; i < hits; ++i) {
@@ -258,8 +252,8 @@ void verify(const unsigned char* w, const unsigned char* u, const float* x, floa
     auto dot = [&](auto hits) {
         constexpr int n = decltype(hits)::value;
         if constexpr (!pairs) apply<T,gate,n>(bank, up, x, y + row, order, count);
-        else if constexpr (std::is_same_v<T,IQ4XS> || std::is_same_v<T,Q4>)
-            down_pair<T,n>(bank, x, y + row, order, count);
+        else if constexpr (std::is_same_v<T,Q4>)
+            down_pair<n>(bank, x, y + row, order, count);
         else pair<T,gate,n,resident>(bank, up, x, y + row, order, count);
     };
     if (count == 1) dot(std::integral_constant<int,1>{});

@@ -3,9 +3,10 @@
 #include "execution/dflash.hpp"
 
 namespace ae::draft {
-DFlashCuda::DFlashCuda(const stq::Container& file,int ordinal,bool screen_head) {
+DFlashCuda::DFlashCuda(const stq::Container& file,int ordinal,bool screen_head,bool host_tables) {
     DFlash m(file);
     df::Source s{};
+    s.host_tables=host_tables;
     s.fc=m.tensor("fc.weight",{2048,10240},true);
     s.norm=m.tensor("hidden_norm.weight",{2048});
     s.final=m.tensor("norm.weight",{2048});

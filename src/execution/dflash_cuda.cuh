@@ -13,5 +13,6 @@ struct Source {
     int mask;
     float theta,eps;
     Layer layers[5];
+    bool host_tables=false;
 };
 }

@@ -84,7 +84,8 @@ struct QsaLane {
 struct QsaPrefill {
     float* scratch = nullptr;
     size_t bytes = 0;
-    bool late = false; // The caller permits join20 for this prefill layer.
+    bool late = false; // The caller permits compressed sparse prefill in this layer.
+    bool fast = false; // Use half tiles without the residual planes.
 };
 
 // Only guarded Qwen4 requests may opt into mixed-precision sparse prefill.

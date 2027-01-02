@@ -52,6 +52,21 @@ struct Block {
 };
 static_assert(sizeof(Block) == 5120);
 
+// Long late-layer prefill can borrow the retired score array in addition
+// to the recurrence scratch. Keep each four-token group contiguous.
+struct HalfBlock {
+    uint4 keys[strips][8], values[strips][8];
+};
+static_assert(sizeof(HalfBlock) == 4096);
+
+struct HalfCache {
+    HalfBlock *first, *second;
+    int split;
+    __device__ __forceinline__ HalfBlock& operator[](int id) const {
+        return id < split ? first[id] : second[id - split];
+    }
+};
+
 #if __CUDA_ARCH__ >= 800
 __device__ __forceinline__ unsigned pair(float a, float b) {
     unsigned x;
@@ -123,21 +138,32 @@ __device__ __forceinline__ void accumulate(uint4 a, unsigned low, uint2 b, uint2
 
 // Group t fills positions 2t, 2t+1, 2t+8 and 2t+9 of a 16-token product.
 // This layout makes both K and V^T contiguous reads per selected group.
-__global__ void pack(Block* packed, const float* keys, const float* values, const int* pages, int kv) {
+template<class KV, class Cache>
+__global__ void pack(Cache packed, const float* keys, const float* values, const int* pages, int kv) {
 #if __CUDA_ARCH__ >= 800
     const int g = blockIdx.x, d = threadIdx.x / 8, i = threadIdx.x % 8;
     const int base = slot(4 * g, pages) * stride + kv * dim + d * 16;
-    const auto* k = keys + base + (i / 4) * stride + (i % 4) * 2;
-    const auto* v = values + base + i;
-    encode(k[0], k[1], k[2 * stride], k[2 * stride + 1], k[8], k[9], k[2 * stride + 8], k[2 * stride + 9],
-           packed[g].keys[d][i], packed[g].key_low[d][i]);
-    encode(v[0], v[stride], v[8], v[stride + 8], v[2 * stride], v[3 * stride], v[2 * stride + 8], v[3 * stride + 8],
-           packed[g].values[d][i], packed[g].value_low[d][i]);
+    auto k = [&](int j) { return load_channel<KV>(keys, base + (i / 4) * stride + (i % 4) * 2 + j); };
+    auto v = [&](int j) { return load_channel<KV>(values, base + i + j); };
+    auto& dst = packed[g];
+    if constexpr (std::is_same_v<Cache, HalfCache>) {
+        auto two = [](float a, float b) { return pair(a * scale, b * scale); };
+        dst.keys[d][i] = {two(k(0), k(1)), two(k(2 * stride), k(2 * stride + 1)),
+                          two(k(8), k(9)), two(k(2 * stride + 8), k(2 * stride + 9))};
+        dst.values[d][i] = {two(v(0), v(stride)), two(v(8), v(stride + 8)),
+                            two(v(2 * stride), v(3 * stride)), two(v(2 * stride + 8), v(3 * stride + 8))};
+    } else {
+        encode(k(0), k(1), k(2 * stride), k(2 * stride + 1), k(8), k(9), k(2 * stride + 8), k(2 * stride + 9),
+               dst.keys[d][i], dst.key_low[d][i]);
+        encode(v(0), v(stride), v(8), v(stride + 8), v(2 * stride), v(3 * stride), v(2 * stride + 8), v(3 * stride + 8),
+               dst.values[d][i], dst.value_low[d][i]);
+    }
 #endif
 }
 
-__global__ __launch_bounds__(32 * warps, 2)
-void run(const Block* __restrict__ packed, const float* __restrict__ query, float* __restrict__ output,
+template<class KV, class Cache>
+__global__ __launch_bounds__(32 * warps, std::is_same_v<Cache, HalfCache> ? 3 : 2)
+void run(Cache packed, const float* __restrict__ query, float* __restrict__ output,
          const AE_GRID_CONSTANT QsaLane rows, int begin, int end, int kv, const Order* order) {
 #if __CUDA_ARCH__ >= 800
     const int row = begin + blockIdx.x * warps + threadIdx.x / 32;
@@ -145,29 +171,39 @@ void run(const Block* __restrict__ packed, const float* __restrict__ query, floa
     const int lane = threadIdx.x % 32, d = lane / 4, h = (lane % 4) * 2;
     const int first = row * queries + kv * heads;
     const float* q = query + first * 2 * dim;
-    const auto& selected = order[(row - begin) / 2];
+    constexpr bool plain = std::is_same_v<Cache, HalfCache>;
     const int shift = (row - begin) % 2 * 16;
     uint2 b[strips], b_low[strips];
     #pragma unroll
     for (int j = 0; j < strips; ++j) {
         const auto* src = q + d * 2 * dim + 16 * j + h;
         b[j] = {pair(src[0], src[1]), pair(src[8], src[9])};
-        b_low[j] = {residual(src[0], src[1]), residual(src[8], src[9])};
+        if constexpr (!plain) b_low[j] = {residual(src[0], src[1]), residual(src[8], src[9])};
     }
 
     float2 high = {-CUDART_INF_F, -CUDART_INF_F}, mass{};
     float4 acc[strips] = {};
     constexpr int width = 2, groups = width * 4;
+    int id = 0;
     for (int base = 0; base < qsa_selected; base += groups) {
-        const int offset = base + lane % groups;
-        const int id = (selected.ids[offset] >> shift) & 65535u;
+        // Chronological IDs already live in a contiguous array. One
+        // coalesced warp load supplies the next four 32-token products.
+        if constexpr (plain) {
+            if (!(base % 32)) id = rows.index.selected[row * qsa_selected + base + lane];
+        } else {
+            const auto& selected = order[(row - begin) / 2];
+            id = (selected.ids[base + lane % groups] >> shift) & 65535u;
+        }
+        const int first_id = plain ? base % 32 : 0;
         float4 score[width] = {};
         #pragma unroll
         for (int u = 0; u < width; ++u) {
-            const int g = __shfl_sync(0xffffffffu, id, 4 * u + lane / 8);
+            const auto& g = packed[__shfl_sync(0xffffffffu, id, first_id + 4 * u + lane / 8)];
             #pragma unroll
-            for (int j = 0; j < strips; ++j)
-                accumulate(packed[g].keys[j][lane % 8], packed[g].key_low[j][lane % 8], b[j], b_low[j], score[u]);
+            for (int j = 0; j < strips; ++j) {
+                if constexpr (plain) product(g.keys[j][lane % 8], b[j], score[u]);
+                else accumulate(g.keys[j][lane % 8], g.key_low[j][lane % 8], b[j], b_low[j], score[u]);
+            }
         }
         float2 peak = high;
         #pragma unroll
@@ -189,13 +225,14 @@ void run(const Block* __restrict__ packed, const float* __restrict__ query, floa
         int vg[width];
         #pragma unroll
         for (int u = 0; u < width; ++u) {
-            vg[u] = __shfl_sync(0xffffffffu, id, 4 * u + lane % 4);
+            vg[u] = __shfl_sync(0xffffffffu, id, first_id + 4 * u + lane % 4);
             const auto& s = score[u];
             const float x = __expf(s.x - high.x), y = __expf(s.y - high.y);
             const float z = __expf(s.z - high.x), w = __expf(s.w - high.y);
             mass.x += x + z; mass.y += y + w;
             p[u] = {transpose(pair(x * gain, y * gain)), transpose(pair(z * gain, w * gain))};
-            r[u] = {transpose(residual(x * gain, y * gain)), transpose(residual(z * gain, w * gain))};
+            if constexpr (!plain)
+                r[u] = {transpose(residual(x * gain, y * gain)), transpose(residual(z * gain, w * gain))};
         }
         // Fold just 32 positions inside HMMA. Let FP32 FMA update the
         // cross-tile state so repeated truncated accumulations do not drift.
@@ -205,7 +242,8 @@ void run(const Block* __restrict__ packed, const float* __restrict__ query, floa
             #pragma unroll
             for (int u = 0; u < width; ++u) {
                 const auto& g = packed[vg[u]];
-                accumulate(g.values[j][d], g.value_low[j][d], p[u], r[u], v);
+                if constexpr (plain) product(g.values[j][d], p[u], v);
+                else accumulate(g.values[j][d], g.value_low[j][d], p[u], r[u], v);
             }
             auto& sum = acc[j];
             sum.x = fmaf(sum.x, alpha.x, v.x); sum.y = fmaf(sum.y, alpha.y, v.y);
@@ -228,12 +266,11 @@ void run(const Block* __restrict__ packed, const float* __restrict__ query, floa
     const int context = rows.position + row + 1, tail = context % 4;
     for (int t = 0; t < tail; ++t) {
         const int token = slot(context - tail + t, rows.index.pages);
-        const auto* k = rows.keys + token * stride + kv * dim;
-        const auto* v = rows.values + token * stride + kv * dim;
+        const int offset = token * stride + kv * dim;
         float dot = 0;
         #pragma unroll 8
         for (int j = lane % 4; j < dim; j += 4)
-            dot = fmaf(q[d * 2 * dim + j], k[j], dot);
+            dot = fmaf(q[d * 2 * dim + j], load_channel<KV>(rows.keys, offset + j), dot);
         dot += __shfl_xor_sync(0xffffffffu, dot, 2);
         dot += __shfl_xor_sync(0xffffffffu, dot, 1);
         const float x = __shfl_sync(0xffffffffu, dot, h * 4) * (1.f / 16);
@@ -242,7 +279,8 @@ void run(const Block* __restrict__ packed, const float* __restrict__ query, floa
         const float2 b = rescale(high.y, mass.y, y, 1);
         #pragma unroll
         for (int j = 0; j < strips; ++j) {
-            const float lo = v[j * 16 + d], hi = v[j * 16 + d + 8];
+            const float lo = load_channel<KV>(rows.values, offset + j * 16 + d);
+            const float hi = load_channel<KV>(rows.values, offset + j * 16 + d + 8);
             auto& c = acc[j];
             c.x = fmaf(c.x, a.x, lo * a.y); c.y = fmaf(c.y, b.x, lo * b.y);
             c.z = fmaf(c.z, a.x, hi * a.y); c.w = fmaf(c.w, b.x, hi * b.y);
@@ -261,31 +299,49 @@ void run(const Block* __restrict__ packed, const float* __restrict__ query, floa
 #endif
 }
 
+template<class KV>
 bool try_launch(const float* query, float* out, const QsaLane& rows, QsaPrefill prefill,
                 int begin, int n, cudaStream_t stream) {
-    if (!prefill.late || rows.storage != KvStorage::f32) return false;
+    if (!prefill.late || (!prefill.fast && rows.storage != KvStorage::f32)) return false;
     const int groups = (rows.position + n) / 4, pairs = (n - begin + 1) / 2;
     // Each pair uses 16-bit logical IDs. Selection leaves the score arena
     // idle, and the caller lends a separate packed buffer for one KV head.
     const auto& index = rows.index;
     const size_t score_bytes = size_t((index.capacity + 3) / 4) * qsa_score_rows * sizeof(float);
     if (groups > 65536 || !prefill.scratch || !index.scores ||
-        reinterpret_cast<std::uintptr_t>(prefill.scratch) % alignof(Block) ||
-        groups * sizeof(Block) > prefill.bytes || pairs * sizeof(Order) > score_bytes)
+        reinterpret_cast<std::uintptr_t>(prefill.scratch) % alignof(Block))
         return false;
     cudaFuncAttributes attr{};
-    const auto status = cudaFuncGetAttributes(&attr, run);
+    const auto status = cudaFuncGetAttributes(&attr, run<KV, HalfCache>);
     if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
     if (attr.ptxVersion < 80) return false;
 
-    auto* packed = reinterpret_cast<Block*>(prefill.scratch);
-    auto* order = reinterpret_cast<Order*>(index.scores);
-    match<<<pairs, qsa_selected, 0, stream>>>(index.selected, order, begin, n);
     const int blocks = (n - begin + warps - 1) / warps;
-    for (int kv = 0; kv < kv_heads; ++kv) {
-        pack<<<groups, strips * 8, 0, stream>>>(packed, rows.keys, rows.values, index.pages, kv);
-        run<<<blocks, 32 * warps, 0, stream>>>(packed, query, out, rows, begin, n, kv, order);
+    const int split = int(score_bytes / sizeof(HalfBlock));
+    if (prefill.fast &&
+        !(reinterpret_cast<std::uintptr_t>(index.scores) % alignof(HalfBlock)) &&
+        groups <= split + int(prefill.bytes / sizeof(HalfBlock))) {
+        // The selector is complete. Neither the selected IDs nor the
+        // persistent FP32 bank is touched by the temporary conversion.
+        HalfCache cache{reinterpret_cast<HalfBlock*>(index.scores),
+                        reinterpret_cast<HalfBlock*>(prefill.scratch), split};
+        for (int kv = 0; kv < kv_heads; ++kv) {
+            pack<KV><<<groups, strips * 8, 0, stream>>>(cache, rows.keys, rows.values, index.pages, kv);
+            run<KV><<<blocks, 32 * warps, 0, stream>>>(cache, query, out, rows, begin, n, kv, nullptr);
+        }
+        return true;
     }
-    return true;
+    if constexpr (!std::is_same_v<KV, float>) return false;
+    else {
+        if (prefill.fast || groups * sizeof(Block) > prefill.bytes || pairs * sizeof(Order) > score_bytes) return false;
+        auto* packed = reinterpret_cast<Block*>(prefill.scratch);
+        auto* order = reinterpret_cast<Order*>(index.scores);
+        match<<<pairs, qsa_selected, 0, stream>>>(index.selected, order, begin, n);
+        for (int kv = 0; kv < kv_heads; ++kv) {
+            pack<KV><<<groups, strips * 8, 0, stream>>>(packed, rows.keys, rows.values, index.pages, kv);
+            run<KV><<<blocks, 32 * warps, 0, stream>>>(packed, query, out, rows, begin, n, kv, order);
+        }
+        return true;
+    }
 }
 } // namespace sparse_join

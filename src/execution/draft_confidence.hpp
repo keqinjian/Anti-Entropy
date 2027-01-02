@@ -134,8 +134,8 @@ struct DraftCost {
         if (prev.batches<4 || hit.samples<6 || next.batches<4) return true;
         const double marginal=next.recent_ms-prev.recent_ms;
         const double unit=yield.unit ? yield.unit : prev.recent_ms*prev.batches/(prev.batches+prev.accepted);
-        // A short prior favours keeping the existing policy on marginal calls.
-        const double gain=unit*(hit.hits+2)/(hit.samples+2);
+        // One hit and one miss as a neutral prior once we have a delivered-token price.
+        const double gain=unit*(hit.hits+(yield.unit ? 1 : 2))/(hit.samples+2);
         if (gain>=marginal || ++hit.vetoes%8==0) return true;
         ++next.skipped;
         return false;

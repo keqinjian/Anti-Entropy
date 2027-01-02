@@ -481,13 +481,13 @@ void test_sparse_prefix(bool mma) {
     constexpr size_t bytes=(start+n)/4*5120;
     Buffer packed(bytes);
     Stream s;
-    auto run=[&](bool late,size_t available) {
+    auto run=[&](bool late,size_t available,bool fast=false) {
         Data query(q), index_query(iq);
         check(cudaStreamSynchronize(nullptr));
         QsaIndex idx{index_query,ik,iqn,ikn,pools,tail,scores,selected.data<int>(),
                      capacity,nullptr,partial.data<float>()};
         QsaLane lane{keys,values,start,idx};
-        qsa_indexed(query,k,v,qn,kn,out,lane,n,s,{packed.data<float>(),available,late});
+        qsa_indexed(query,k,v,qn,kn,out,lane,n,s,{packed.data<float>(),available,late,fast});
         s.wait();
         return out.read();
     };
@@ -495,12 +495,22 @@ void test_sparse_prefix(bool mma) {
     if (run(true,bytes-1)!=strict) throw std::runtime_error("QSA used undersized scratch");
     auto reference=run(true,bytes);
     if ((reference!=strict)!=mma) throw std::runtime_error("QSA join20 dispatch");
+    // Half tiles straddle the retired score arena and the recurrence scratch.
+    constexpr size_t extra=(start+n)/4*4096-size_t(pitch)*qsa_score_rows*sizeof(float);
+    if (run(true,extra-1,true)!=strict) throw std::runtime_error("QSA half scratch overrun");
+    auto fast=run(true,extra,true);
+    if ((fast!=strict)!=mma) throw std::runtime_error("QSA half dispatch");
+    for (size_t i=0;i<fast.size();++i)
+        if (!(std::abs(fast[i]-strict[i])<0.001f)) throw std::runtime_error("QSA half tile mismatch");
     auto choices=ae::bench::read(selected.data<int>(),n*512,s);
     auto replace=[&](Data& x,int width) {
         Data suffix((n-cut)*width);
         check(cudaMemcpy(x+cut*width,suffix,suffix.bytes(),cudaMemcpyDeviceToDevice));
     };
     replace(q,8192); replace(k,512); replace(v,512); replace(iq,512); replace(ik,128);
+    auto suffix=run(true,extra,true);
+    if (std::memcmp(fast.data(),suffix.data(),cut*4096*sizeof(float)))
+        throw std::runtime_error("QSA half changed prefix");
     auto changed=run(true,bytes);
     auto ids=ae::bench::read(selected.data<int>(),n*512,s);
     if (std::memcmp(reference.data(),changed.data(),cut*4096*sizeof(float)) ||

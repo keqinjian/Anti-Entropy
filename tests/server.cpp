@@ -511,6 +511,14 @@ void draft_cost() {
           "variable trial exceeded budget or ignored measured cost");
 
     ae::draft::WindowSchedule windows;
+    ae::draft::BlockSchedule gate;
+    gate.sample(0,3);
+    check(!gate.promising(),"parallel probe on a failing native prefix");
+    for (int i=0;i<4;++i) gate.sample(3,3);
+    check(gate.promising(),"native recovery failed to reopen parallel proposals");
+    gate.start(0,false);
+    check(gate.promising(),"AR inherited a previous request's native history");
+
     ae::draft::BlockSchedule ar;
     using Backoff=ae::draft::WindowSchedule::Backoff;
     ar.fallback(24,4);

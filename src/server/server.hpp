@@ -41,6 +41,8 @@ struct Options {
     std::function<void(bool)> set_loaded;
     ModelFeatures features{"qwen4-35b-a3b",true,true,true};
     MatmulMode matmul=MatmulMode::strict;
+    int boost_prefix=qwen::default_boost_prefix;
+    bool fast_attention=false;
     CodecPolicy codec_policy=CodecPolicy::baseline;
     std::function<Completion(const Request&,const Callbacks&,int&)> run_replica;
     bool project_draft = false;

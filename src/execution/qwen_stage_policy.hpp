@@ -13,7 +13,7 @@ struct StagePolicy {
     PrefillSchedule schedule;
     cuda::verify_input::Plan input;
     bool slot_mma,iq_quartets,iq_down_strip,iq_reuse,q5_dp4a;
-    bool volta_decode,direct_slots,tiled_attention;
+    bool volta_decode,direct_slots,tiled_attention,fast_attention;
     int first_sparse_mma;
     enum class Tiles { off,volta,resident };
     Tiles tiles=Tiles::off;
@@ -22,7 +22,7 @@ struct StagePolicy {
     float continuation_floor;
 
     StagePolicy(const Assignment& a,const Request& r)
-        : schedule(prefill_schedule(r.matmul)),input(cuda::verify_input::plan(a.sm)) {
+        : schedule(prefill_schedule(r)),input(cuda::verify_input::plan(a.sm)) {
         const auto& m=a.memory;
         const auto mode=r.matmul;
         const bool whole=m.segment.begin==0 && m.segment.end==blocks;
@@ -40,10 +40,12 @@ struct StagePolicy {
         if (owner && mode==MatmulMode::guarded && r.window==4096 && m.q6x4)
             tiles=a.sm==70 && !m.mixed ? Tiles::volta : Tiles::resident;
 
-        // Protect the first two sparse layers. Boost compresses transient
-        // K/V reads only, never the saved cache.
-        tiled_attention=mode==MatmulMode::tiled && cuda::gdn_block_supported();
-        first_sparse_mma=tiled_attention ? schedule.half_start :
+        // Fast attention starts at the dense transition, at latest after
+        // two sparse layers. Both paths leave the persistent KV format intact.
+        fast_attention=r.fast_attention;
+        tiled_attention=(mode==MatmulMode::tiled || fast_attention) && cuda::gdn_block_supported();
+        first_sparse_mma=fast_attention ? std::min(8,schedule.half_start) :
+                         tiled_attention ? schedule.half_start :
                          mode==MatmulMode::guarded && a.sm>=80 ? 8 : blocks;
 
         carry_pairs=owner && a.sm==89 && a.graph && r.batch_verify;

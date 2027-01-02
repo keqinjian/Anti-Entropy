@@ -46,8 +46,17 @@ endif()
 
 add_library(ae_core STATIC
   src/core/resources.cpp
+  src/backends/cpu_attention_host.cpp
+  src/backends/cpu_attention_avx2.cpp
   src/backends/cpu_experts.cpp
   src/backends/cpu_experts_avx2.cpp
+  src/backends/gdn_host.cpp
+  src/backends/gdn_host_avx2.cpp
+  src/backends/cpu_qsa_index.cpp
+  src/backends/cpu_qsa_index_avx2.cpp
+  src/backends/cpu_ple.cpp
+  src/backends/cpu_projection.cpp
+  src/backends/cpu_projection_avx2.cpp
   src/codec/ple.cpp
   src/codec/k_lowbit.cpp
   src/flash/experts.cpp
@@ -62,21 +71,49 @@ add_library(ae_core STATIC
   src/model/qwen_text.cpp
   src/execution/sampling.cpp
   src/execution/engine_model.cpp
+  src/execution/engine.cpp
   src/planner/inspect.cpp)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_sources(ae_core PRIVATE src/core/cgroup_memory.cpp)
 endif()
+# Host references freeze their scalar arithmetic; GDN's SIMD candidate
+# keeps explicit FMAs and separate operations, not implicit contraction.
+set(_ae_host_reference_sources
+    src/backends/cpu_attention_host.cpp src/backends/cpu_attention_avx2.cpp tests/cpu_attention_host.cpp tools/gqa_host_bench.cpp
+    src/backends/gdn_host.cpp src/backends/gdn_host_avx2.cpp
+    src/backends/cpu_qsa_index.cpp src/backends/cpu_qsa_index_avx2.cpp
+    src/backends/cpu_ple.cpp tests/gdn_host.cpp tests/cpu_ple.cpp
+    tests/cpu_attention.cpp tests/cpu_qsa_index.cpp tests/hc_host.cpp
+    src/backends/cpu_projection.cpp src/backends/cpu_projection_avx2.cpp tests/cpu_projection.cpp)
+if(MSVC)
+  set_source_files_properties(${_ae_host_reference_sources} PROPERTIES COMPILE_OPTIONS "/fp:strict")
+else()
+  set_source_files_properties(${_ae_host_reference_sources} PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+endif()
+unset(_ae_host_reference_sources)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|amd64|x86_64|i.86")
   if(MSVC)
+    set_property(SOURCE src/backends/cpu_attention_avx2.cpp APPEND PROPERTY COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(src/backends/cpu_experts_avx2.cpp src/flash/matrix_avx2.cpp src/flash/matrix_int8_avx2.cpp
                                 PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    set_property(SOURCE src/backends/gdn_host_avx2.cpp src/backends/cpu_projection_avx2.cpp APPEND PROPERTY COMPILE_OPTIONS "/arch:AVX2")
   else()
+    set_property(SOURCE src/backends/cpu_attention_avx2.cpp APPEND PROPERTY COMPILE_OPTIONS "-mavx2;-mfma")
     set_source_files_properties(src/backends/cpu_experts_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+    set_property(SOURCE src/backends/gdn_host_avx2.cpp src/backends/cpu_projection_avx2.cpp APPEND PROPERTY COMPILE_OPTIONS "-mavx2;-mfma")
     set_source_files_properties(src/flash/matrix_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-ffp-contract=off")
     set_source_files_properties(src/flash/matrix_int8_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
   endif()
 endif()
 find_package(Threads REQUIRED)
+# This opt-in index kernel is independently reviewable; keep its source flags local.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|amd64|x86_64|i.86")
+  if(MSVC)
+    set_property(SOURCE src/backends/cpu_qsa_index_avx2.cpp APPEND PROPERTY COMPILE_OPTIONS "/arch:AVX2")
+  else()
+    set_property(SOURCE src/backends/cpu_qsa_index_avx2.cpp APPEND PROPERTY COMPILE_OPTIONS "-mavx2;-mfma")
+  endif()
+endif()
 target_link_libraries(ae_core PRIVATE Threads::Threads)
 add_library(AntiEntropy::core ALIAS ae_core)
 set_target_properties(ae_core PROPERTIES EXPORT_NAME core)
@@ -149,8 +186,7 @@ if(AE_CUDA)
     src/backends/qwen_ops.cu
     src/execution/qwen_mtp.cpp
     src/execution/qwen_weights.cpp
-    src/execution/qwen.cpp
-    src/execution/engine.cpp)
+    src/execution/qwen.cpp)
   add_subdirectory(src/bonsai)
   if(AE_DS41)
     add_subdirectory(src/deepseek)
@@ -199,6 +235,14 @@ endif()
 add_executable(ae apps/ae.cpp)
 target_link_libraries(ae PRIVATE ae_core)
 target_compile_definitions(ae PRIVATE AE_VERSION="${PROJECT_VERSION}")
+
+# Independent host calibration, without model weights or GPU enumeration.
+add_executable(ae_calibrate_cpu tools/calibrate_cpu.cpp)
+target_link_libraries(ae_calibrate_cpu PRIVATE ae_core Threads::Threads)
+if(NOT BUILD_TESTING)
+  set_target_properties(ae_calibrate_cpu PROPERTIES EXCLUDE_FROM_ALL TRUE)
+endif()
+
 if(WIN32 AND AE_CUDA)
   configure_file(cmake/ae-local.ps1.in ae-local.ps1 @ONLY)
   install(FILES "${CMAKE_CURRENT_BINARY_DIR}/ae-local.ps1" DESTINATION "${CMAKE_INSTALL_BINDIR}")
@@ -257,6 +301,10 @@ if(BUILD_TESTING)
   target_link_libraries(ae_stream_health_test PRIVATE ae_core Threads::Threads)
   add_test(NAME stream_health COMMAND ae_stream_health_test)
   set_tests_properties(stream_health PROPERTIES TIMEOUT 10)
+  add_executable(ae_workers_test tests/workers.cpp)
+  target_link_libraries(ae_workers_test PRIVATE ae_core Threads::Threads)
+  add_test(NAME workers COMMAND ae_workers_test)
+  set_tests_properties(workers PROPERTIES TIMEOUT 30)
   add_executable(ae_window_choice_test tests/window_choice.cpp)
   target_link_libraries(ae_window_choice_test PRIVATE ae_core)
   add_test(NAME window_choice COMMAND ae_window_choice_test)
@@ -274,6 +322,10 @@ if(BUILD_TESTING)
     add_test(NAME qwen4_compat_cli COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat_cli.py" --ae $<TARGET_FILE:ae>)
     set_tests_properties(qwen4_compat_cli PROPERTIES TIMEOUT 90)
+    add_test(NAME cpu_calibration COMMAND "${CMAKE_COMMAND}" -E env
+      "AE_CPU_CALIBRATE=$<TARGET_FILE:ae_calibrate_cpu>" "${Python3_EXECUTABLE}"
+      -m unittest discover -s "${CMAKE_CURRENT_SOURCE_DIR}/tests" -p test_calibrate_cpu.py)
+    set_tests_properties(cpu_calibration PROPERTIES TIMEOUT 120)
   endif()
   add_executable(ae_expert_policy_test tests/expert_policy.cpp)
   target_link_libraries(ae_expert_policy_test PRIVATE ae_core)
@@ -284,6 +336,32 @@ if(BUILD_TESTING)
   target_link_libraries(ae_transport_test PRIVATE ae_core)
   add_test(NAME transport COMMAND ae_transport_test)
   set_tests_properties(transport PROPERTIES TIMEOUT 10)
+  add_executable(ae_gdn_host_test tests/gdn_host.cpp)
+  target_link_libraries(ae_gdn_host_test PRIVATE ae_core Threads::Threads)
+  add_test(NAME gdn_host COMMAND ae_gdn_host_test)
+  set_tests_properties(gdn_host PROPERTIES TIMEOUT 60)
+  add_executable(ae_cpu_ple_test tests/cpu_ple.cpp)
+  target_link_libraries(ae_cpu_ple_test PRIVATE ae_core)
+  add_test(NAME cpu_ple COMMAND ae_cpu_ple_test)
+  add_executable(ae_cpu_attention_test tests/cpu_attention.cpp)
+  target_link_libraries(ae_cpu_attention_test PRIVATE ae_core)
+  add_test(NAME cpu_attention COMMAND ae_cpu_attention_test)
+  add_executable(ae_cpu_attention_host_test tests/cpu_attention_host.cpp)
+  target_link_libraries(ae_cpu_attention_host_test PRIVATE ae_core Threads::Threads)
+  add_test(NAME cpu_attention_host COMMAND ae_cpu_attention_host_test)
+  set_tests_properties(cpu_attention_host PROPERTIES TIMEOUT 120)
+  add_executable(ae_gqa_host_bench EXCLUDE_FROM_ALL tools/gqa_host_bench.cpp)
+  target_link_libraries(ae_gqa_host_bench PRIVATE ae_core Threads::Threads)
+  add_executable(ae_cpu_qsa_index_test tests/cpu_qsa_index.cpp)
+  target_link_libraries(ae_cpu_qsa_index_test PRIVATE ae_core Threads::Threads)
+  add_test(NAME cpu_qsa_index COMMAND ae_cpu_qsa_index_test)
+  add_executable(ae_hc_host_test tests/hc_host.cpp)
+  target_link_libraries(ae_hc_host_test PRIVATE ae_core)
+  add_test(NAME hc_host COMMAND ae_hc_host_test)
+  add_executable(ae_cpu_projection_test tests/cpu_projection.cpp)
+  target_link_libraries(ae_cpu_projection_test PRIVATE ae_core Threads::Threads)
+  add_test(NAME cpu_projection COMMAND ae_cpu_projection_test)
+  set_tests_properties(cpu_projection PROPERTIES TIMEOUT 60)
   add_executable(ae_flash_test tests/flash.cpp)
   target_link_libraries(ae_flash_test PRIVATE ae_core)
   add_test(NAME flash_formats COMMAND ae_flash_test)
@@ -293,6 +371,9 @@ if(BUILD_TESTING)
   add_executable(ae_flash_runtime_test tests/flash_runtime.cpp)
   target_link_libraries(ae_flash_runtime_test PRIVATE ae_core)
   add_test(NAME flash_runtime COMMAND ae_flash_runtime_test)
+  add_executable(ae_engine_cpu_test tests/engine_cpu.cpp)
+  target_link_libraries(ae_engine_cpu_test PRIVATE ae_core)
+  add_test(NAME engine_cpu COMMAND ae_engine_cpu_test "${CMAKE_CURRENT_BINARY_DIR}/engine_cpu_metadata.bin")
   add_executable(ae_flash_eval EXCLUDE_FROM_ALL tests/flash_eval.cpp)
   target_link_libraries(ae_flash_eval PRIVATE ae_core)
   if(AE_CUDA)

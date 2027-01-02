@@ -128,10 +128,12 @@ def checked_usage(usage, limit):
     return bool((usage.get("completion_tokens_details") or {}).get("reasoning_tokens"))
 
 
-def turn(port, headers, model, history, limit):
+def turn(port, headers, model, history, limit, *, sampling=None):
     body = dict(model=model, messages=history, temperature=0, max_tokens=limit, stream=True,
                 stream_options=dict(include_usage=True), reasoning_effort="off",
                 chat_template_kwargs=dict(enable_thinking=False))
+    if sampling:
+        body.update(sampling)
     chunks = []
     first = last = first_model = first_visible = finish = None
     usage = {}

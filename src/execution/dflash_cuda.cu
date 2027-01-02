@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <vector>
 #include <cstdlib>
+#include <cstring>
 
 namespace ae::draft {
 namespace df {
@@ -30,10 +31,9 @@ __device__ Scalar q8(const signed char* p,int i) {
     p+=34*(i/32);
     return __float2bfloat16(float(*reinterpret_cast<const half*>(p))*p[2+i%32]);
 }
-__global__ void expand(const signed char* p,Scalar* y,int n,bool quant) {
+__global__ void expand_q8(const signed char* p,Scalar* y,int n) {
     int i=blockIdx.x*blockDim.x+threadIdx.x;
-    if (i<n) y[i]=
-                  quant?q8(p,i):__float2bfloat16(bf(reinterpret_cast<const unsigned short*>(p)[i]));
+    if (i<n) y[i]=q8(p,i);
 }
 struct Window { const float* taps; int first,end,anchor; };
 __global__ void cast(const Window* window,Scalar* y,int n) {
@@ -119,27 +119,39 @@ __global__ void rotate(const Scalar* w,const Scalar* x,const Scalar* v,Scalar* y
         if constexpr(key) values[out+i]=v[in+i];
     }
     float inv=rsqrtf(reduce(sum)/D+eps);
+    // Store the four coefficients consumed by one lane together. This
+    // preserves the original FP32 dot product and its warp reduction.
+    __align__(8) Scalar coeff[4];
     for(int j=0;j<2;++j) {
         int i=lane+j*32;
         float sn,cs;
         sincosf(float(pos)*powf(theta,-i/64.f),&sn,&cs);
         float l=a[j]*inv*float(w[i]),r=a[j+2]*inv*float(w[i+64]);
-        y[out+i]=__float2bfloat16(l*cs-r*sn);
-        y[out+i+64]=__float2bfloat16(r*cs+l*sn);
+        coeff[j]=__float2bfloat16(l*cs-r*sn);
+        coeff[j+2]=__float2bfloat16(r*cs+l*sn);
     }
+    reinterpret_cast<uint2*>(y+out)[lane]=*reinterpret_cast<const uint2*>(coeff);
 }
 template<bool striped>
 __global__ void attend(const Scalar* q,const Scalar* keys,const Scalar* vals,Scalar* out,const Window* window) {
     int h=blockIdx.x%16,t=blockIdx.x/16,lane=threadIdx.x%32,warp=threadIdx.x/32;
     int end=window->end+t+1,start=max(window->first,end-2048),n=end-start;
-    q+=blockIdx.x*D;
+    const uint2 u=reinterpret_cast<const uint2*>(q+blockIdx.x*D)[lane];
+    const float4 query={bf(u.x),bf(u.x>>16),bf(u.y),bf(u.y>>16)};
     __shared__ float score[2048];
     __shared__ float partial[8];
     float mx=-CUDART_INF_F;
+    const int origin=start%ring;
+    keys+=(h/8)*D;
+    #pragma unroll 4
     for (int j=warp;j<n;j+=8) {
-        int off=((start+j)%ring)*K+(h/8)*D;
-        float p=0;
-        for (int k=lane;k<D;k+=32) p+=float(q[k])*float(keys[off+k]);
+        int slot=origin+j;
+        if (slot>=ring) slot-=ring;
+        const uint2 k=reinterpret_cast<const uint2*>(keys+slot*K)[lane];
+        float p=query.x*bf(k.x);
+        p+=query.y*bf(k.x>>16);
+        p+=query.z*bf(k.y);
+        p+=query.w*bf(k.y>>16);
         p=reduce(p)*0.08838834764831845f;
         if (!lane) score[j]=p;
         mx=fmaxf(mx,p);
@@ -293,6 +305,7 @@ struct DFlashCuda::State {
     float* index_scale=nullptr;
     float* residual=nullptr;
     signed char* embedding;
+    std::unique_ptr<cuda::Pinned> tables;
     Selection* selection;
     float* logits;
     void* scratch;
@@ -327,12 +340,13 @@ struct DFlashCuda::State {
         check(cublasCreate(&blas));
         mask=a.mask; eps=a.eps; theta=a.theta;
         // Reuse one conversion buffer. All subsequent windows use fixed addresses.
-        cuda::Buffer upload_buffer(V*K*2);
+        cuda::Buffer upload_buffer(5*H*H/32*34);
         auto temp=upload_buffer.data<signed char>();
         auto matrix=[&](Data p,int n,bool quant=false) {
+            if (!quant) return alloc(n,p);
             auto y=alloc(n);
-            check(cudaMemcpy(temp,p,quant?n/32*34:n*2,cudaMemcpyHostToDevice));
-            expand<<<(n+255)/256,256>>>(temp,y,n,quant);
+            check(cudaMemcpy(temp,p,n/32*34,cudaMemcpyHostToDevice));
+            expand_q8<<<(n+255)/256,256>>>(temp,y,n);
             return y;
         };
         head_scales=alloc<float>(V,a.scales);
@@ -351,8 +365,23 @@ struct DFlashCuda::State {
         query=alloc<signed char>(N*H);
         check(cudaMemset(query+7*H,0,H));
         query_scales=alloc<float>(7);
-        prev=matrix(a.previous,V*K);
-        next=matrix(a.next,V*K);
+        constexpr auto row_bytes=V*H/32*34, pair_bytes=V*K*2;
+        if (a.host_tables) {
+            tables=std::make_unique<cuda::Pinned>(row_bytes+2*pair_bytes);
+            auto data=tables->data();
+            std::memcpy(data,a.embed,row_bytes);
+            std::memcpy(data+row_bytes,a.previous,pair_bytes);
+            std::memcpy(data+row_bytes+pair_bytes,a.next,pair_bytes);
+            void* view;
+            check(cudaHostGetDevicePointer(&view,data,0));
+            embedding=static_cast<signed char*>(view);
+            prev=reinterpret_cast<Scalar*>(embedding+row_bytes);
+            next=prev+V*K;
+        } else {
+            embedding=alloc<signed char>(row_bytes,a.embed);
+            prev=matrix(a.previous,V*K);
+            next=matrix(a.next,V*K);
+        }
         selector=matrix(a.selector,H*K);
         fc=matrix(a.fc,H*H*5,true);
         norm=matrix(a.norm,H);final=matrix(a.final,H);
@@ -367,7 +396,6 @@ struct DFlashCuda::State {
                 alloc(ring*K),alloc(ring*K)};
         }
         window=alloc<Window>(1);
-        embedding=alloc<signed char>(V*H/32*34,a.embed);
         features=alloc(2048*5*H);ctx=alloc(2048*H);
         x=alloc(N*H);z=alloc(N*H);tmp=alloc(N*H);dyn=alloc(N*512);
         if (auto v=std::getenv("AE_DFLASH_FUSED"); v && *v=='1') residual=alloc<float>(N*H);

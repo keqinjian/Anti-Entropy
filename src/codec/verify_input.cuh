@@ -22,4 +22,6 @@ Plan trial_plan(int sm);
 // The original 2048-column Q8x4 bank and all FP32
 // input rows must be 16-byte aligned. False leaves every output untouched.
 bool project(Weights, const float* x, Outputs, int n, cudaStream_t, Plan);
+// Same QSA outputs with native Q6_K Q instead of tiled Q8x4.
+bool project_q6(Weights, const float* x, Outputs, int n, cudaStream_t);
 }

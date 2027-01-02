@@ -25,6 +25,7 @@ DraftFiles draft_files() {
         return value ? std::filesystem::path(value) : std::filesystem::path{};
     };
     DraftFiles files{path("AE_DFLASH_CUDA"),path("AE_DFLASH_PROBE"),path("AE_DFLASH_TAPS")};
+    if (auto v=std::getenv("AE_DFLASH_HOST_TABLES")) files.host_tables=*v=='1';
 #ifndef AE_DFLASH_CUDA
     if (files.device()) throw std::invalid_argument("rebuild with -DAE_DFLASH_CUDA=ON for DFlash2 CUDA");
 #endif
@@ -735,6 +736,8 @@ struct Runtime::Impl::Sequence {
         draft::Proposals proposals_for_request(out.prompt_tokens,digits,project,extend);
         auto& lookup=proposals_for_request.source;
         draft::BlockSchedule schedule;
+        draft::DraftYield yield;
+        draft::VerifyWidth prices;
         // Sample the native path before charging a parallel block.
         if (engine.drafter.enabled()) schedule.start(history.size(),config.mtp!=0);
         while (out.reason!="cancelled") {
@@ -822,11 +825,19 @@ struct Runtime::Impl::Sequence {
                 const auto width=std::min<size_t>(config.lookup,left-1);
                 auto guess=proposals_for_request.propose(history,width,config.mtp!=0,progressive,prepared);
                 // Accepted local predictions cost no extra model pass.
-                if (price && guess.empty())
-                    guess=prepared=engine.drafter.propose(session,schedule,history,left,true);
+                if (price && guess.empty() && schedule.promising()) {
+                    prepared=engine.drafter.propose(session,schedule,history,left,true);
+                    if (!prepared.empty()) {
+                        // The cold proposal has no steady-state price yet. Only
+                        // repeat eight rows if its first four rows survived.
+                        const int rows=prices.wide_ms ? yield.choose(engine.drafter.margins(),prices)
+                                                     : (prices.base && !prices.full ? 4 : 8);
+                        guess=prepared.first(rows-1);
+                    }
+                }
                 if (!guess.empty()) {
                     copied=true;
-                    if (out.draft_cost.yield.probes && guess.size()>2) guess=guess.first(2);
+                    if (prepared.empty() && out.draft_cost.yield.probes && guess.size()>2) guess=guess.first(2);
                     proposals=guess.size();
                     for (int id:guess) history.push_back(id);
                 }
@@ -868,7 +879,9 @@ struct Runtime::Impl::Sequence {
                     out.lookup_batches+=copied; // Mixed batches still issued a native draft.
                 }
                 const bool ids_only=device && !constrained && !visual && config.parallel==1;
-                auto predicted=session.step(history,rows,rows,{draws(rows,guarded),candidates,ids_only},nullptr,pool_end);
+                detail::Readout read{draws(rows,guarded),candidates,ids_only};
+                if (!prepared.empty()) engine.drafter.arm(read);
+                auto predicted=session.step(history,rows,rows,read,nullptr,pool_end);
                 if (predicted.screened) out.screened_rows+=rows;
                 auto choose=[&](int i) {
                     if (!candidates.empty()) {
@@ -888,6 +901,7 @@ struct Runtime::Impl::Sequence {
                     out.generated.push_back(id);
                     return id;
                 },[&](int id) { return engine.tokenizer.is_stop(id); });
+                if (!prepared.empty()) engine.drafter.accept(kept);
                 const auto hits=std::min(native,unsigned(matches));
                 out.accepted+=matches;
                 out.lookup_accepted+=matches-hits;
@@ -906,13 +920,19 @@ struct Runtime::Impl::Sequence {
                 // Even when all guesses were trimmed, MTP has consumed the
                 // first shifted pair. Do not append it again in accept().
                 session.accept(history,kept,drafted,progressive && copied);
-                if (!prepared.empty())
-                    schedule.observe(pos,matches,kept,price?ms(block_start):0);
-                else if (price && !copied) schedule.fallback(ms(block_start),kept);
+                if (price && !prepared.empty()) {
+                    const auto elapsed=ms(block_start);
+                    yield.observe(engine.drafter.margins(),matches,rows);
+                    prices.observe(rows,kept,schedule.batches ? elapsed : 0);
+                    schedule.observe(pos,matches,kept,elapsed,rows);
+                } else if (price && !copied) {
+                    schedule.fallback(ms(block_start),kept);
+                    schedule.sample(hits,issued);
+                }
                 if (timed) {
                     const double elapsed=ms(started);
                     if (drafted) out.draft_cost.record(issued,native,hits,elapsed,confidence);
-                    if (priced) out.draft_cost.yield.observe(copied,rows,kept,elapsed);
+                    if (priced || (third && drafted)) out.draft_cost.yield.observe(copied,rows,kept,elapsed);
                 }
                 if (copied) proposals_for_request.observe(history,std::span(out.generated).last(kept));
                 else if (use_history && !visual) depth.observe(unsigned(proposals),kept);
@@ -920,10 +940,12 @@ struct Runtime::Impl::Sequence {
         }
         if (schedule.batches)
             std::fprintf(stderr,"DFlash2 batches=%u proposed=%u accepted=%u committed=%u discarded=%u"
-                         " parallel_ms=%.3f native_tokens=%u native_ms=%.3f pauses=%u estimated_saved_ms=%.3f\n",
+                         " parallel_ms=%.3f native_tokens=%u native_ms=%.3f pauses=%u estimated_saved_ms=%.3f"
+                         " windows4=%u windows8=%u\n",
                          schedule.batches,schedule.proposed,schedule.accepted,schedule.committed,
                          schedule.proposed+schedule.batches-schedule.committed,schedule.parallel_ms,
-                         schedule.native_tokens,schedule.native_ms,schedule.pauses,schedule.saved_ms);
+                         schedule.native_tokens,schedule.native_ms,schedule.pauses,schedule.saved_ms,
+                         prices.counts[4],prices.counts[8]);
     }
 
     bool finish(const auto& cancelled,const auto& turn) {

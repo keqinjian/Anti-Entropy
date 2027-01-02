@@ -166,7 +166,7 @@ int main(int argc,char** argv) try {
                                     "[--sgemm] [--projection-cache] [--context N] [--prefix N ...] "
                                     "[--tails|--resume [--parallel N]] [--gate bitwise|strict] [--cpu-experts N] [--cores N] "
                                     "[--flash-draft DIR --flash-checkpoint-mib N] "
-                                    "[--vram-mib N --next-vram-mib N ... --ram-mib N --pinned-mib N] [--prefill-helper [--helper-vram-mib N ...] [--prefill-cut N ...]] [--gpu N ...] [--split N] [--matmul MODE] [--codec-policy POLICY] [--graph]");
+                                    "[--vram-mib N --next-vram-mib N ... --ram-mib N --pinned-mib N] [--prefill-helper [--helper-vram-mib N ...] [--prefill-cut N ...]] [--gpu N ...] [--split N] [--matmul MODE] [--boost-prefix N] [--boost-attention fast] [--codec-policy POLICY] [--graph]");
     bool sgemm=false,retain=false,tails=false,helper=false,resume=false,passed=true;
     unsigned parallel=1,context=0,cpu_experts=0,cores=4;
     bool graph=false,boost=false;
@@ -178,6 +178,8 @@ int main(int argc,char** argv) try {
     std::vector<uint64_t> extra_caps;
     std::vector<unsigned> cuts;
     std::string_view gate;
+    bool fast_attention=false;
+    int boost_prefix=qwen::default_boost_prefix;
     MatmulMode mode=MatmulMode::strict;
     CodecPolicy policy=CodecPolicy::baseline;
     codec::TransferMode transfer=codec::TransferMode::serial;
@@ -214,6 +216,14 @@ int main(int argc,char** argv) try {
         else if (opt=="--tails") tails=true;
         else if (opt=="--codec-policy" && i+1<argc) policy=parse_codec_policy(argv[++i]);
         else if (opt=="--handoff" && i+1<argc) transfer=codec::parse_transfer(argv[++i]);
+        else if (opt=="--boost-attention" && i+1<argc) {
+            if (std::string_view(argv[++i])!="fast") throw std::invalid_argument("expected --boost-attention fast");
+            fast_attention=true;
+        }
+        else if (opt=="--boost-prefix" && i+1<argc) {
+            const std::string_view value=argv[++i];
+            boost_prefix=value=="0" ? 0 : token_count(value);
+        }
         else if (opt=="--matmul" && i+1<argc) {
             const std::string_view name=argv[++i];
             boost=name=="boost";
@@ -276,6 +286,8 @@ int main(int argc,char** argv) try {
     req.split=split;
     req.sgemm=!next || sgemm;
     req.matmul=mode;
+    req.boost_prefix=boost_prefix;
+    req.fast_attention=fast_attention;
     req.codec_policy=policy;
     req.cpu_experts=cpu_experts;
     req.handoff=transfer;
