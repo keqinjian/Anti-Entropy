@@ -52,6 +52,8 @@ add_library(ae_core STATIC
   src/backends/cpu_experts_avx2.cpp
   src/backends/gdn_host.cpp
   src/backends/gdn_host_avx2.cpp
+  src/backends/cpu_qsa_index.cpp
+  src/backends/cpu_qsa_index_avx2.cpp
   src/backends/cpu_ple.cpp
   src/backends/cpu_projection.cpp
   src/backends/cpu_projection_avx2.cpp
@@ -79,6 +81,7 @@ endif()
 set(_ae_host_reference_sources
     src/backends/cpu_attention_host.cpp src/backends/cpu_attention_avx2.cpp tests/cpu_attention_host.cpp tools/gqa_host_bench.cpp
     src/backends/gdn_host.cpp src/backends/gdn_host_avx2.cpp
+    src/backends/cpu_qsa_index.cpp src/backends/cpu_qsa_index_avx2.cpp
     src/backends/cpu_ple.cpp tests/gdn_host.cpp tests/cpu_ple.cpp
     tests/cpu_attention.cpp tests/cpu_qsa_index.cpp tests/hc_host.cpp
     src/backends/cpu_projection.cpp src/backends/cpu_projection_avx2.cpp tests/cpu_projection.cpp)
@@ -103,6 +106,14 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|amd64|x86_64|i.86")
   endif()
 endif()
 find_package(Threads REQUIRED)
+# This opt-in index kernel is independently reviewable; keep its source flags local.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|amd64|x86_64|i.86")
+  if(MSVC)
+    set_property(SOURCE src/backends/cpu_qsa_index_avx2.cpp APPEND PROPERTY COMPILE_OPTIONS "/arch:AVX2")
+  else()
+    set_property(SOURCE src/backends/cpu_qsa_index_avx2.cpp APPEND PROPERTY COMPILE_OPTIONS "-mavx2;-mfma")
+  endif()
+endif()
 target_link_libraries(ae_core PRIVATE Threads::Threads)
 add_library(AntiEntropy::core ALIAS ae_core)
 set_target_properties(ae_core PROPERTIES EXPORT_NAME core)
