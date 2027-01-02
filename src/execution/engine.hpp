@@ -18,6 +18,7 @@ using Completion = qwen::Completion;
 using Callbacks = qwen::Callbacks;
 
 // Intrinsic draft-head support, before planning for the available memory.
+// Architecture metadata does not promise an executable backend in this build.
 bool has_native_draft(const Model&,const Request&);
 
 // A suggestion only. The caller opts in before planning, and keeps the
@@ -38,6 +39,7 @@ struct Duet {
 
 // Opt-in native selection. A set flag allows changing exactly that knob.
 // Capacity, devices, thread limits, sampling and numerical precision stay fixed.
+// Strategy selection requires the CUDA build; CPU CLI uses explicit settings.
 struct Tuning {
     bool window=true, mtp=true, lookup=true, sgemm=true, batch=true, slice=true;
 };
@@ -46,7 +48,9 @@ Request recommend(const Model&, const Host&, const Limits&, Request, Goal, Tunin
 Completion infer_once(const Model&, const Host&, const Limits&, const Request&, const Callbacks& = {});
 
 // Resolve the architecture once. Token production stays inside the native
-// implementation. The model catalog must outlive the engine.
+// implementation. An empty GPU grant selects the existing Flash Next CPU
+// backend; CPU-only builds reject nonempty grants and other architectures.
+// The model catalog must outlive the engine.
 class Engine {
     struct Impl;
     std::unique_ptr<Impl> impl_;

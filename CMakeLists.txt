@@ -62,6 +62,7 @@ add_library(ae_core STATIC
   src/model/qwen_text.cpp
   src/execution/sampling.cpp
   src/execution/engine_model.cpp
+  src/execution/engine.cpp
   src/planner/inspect.cpp)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_sources(ae_core PRIVATE src/core/cgroup_memory.cpp)
@@ -149,8 +150,7 @@ if(AE_CUDA)
     src/backends/qwen_ops.cu
     src/execution/qwen_mtp.cpp
     src/execution/qwen_weights.cpp
-    src/execution/qwen.cpp
-    src/execution/engine.cpp)
+    src/execution/qwen.cpp)
   add_subdirectory(src/bonsai)
   if(AE_DS41)
     add_subdirectory(src/deepseek)
@@ -199,6 +199,14 @@ endif()
 add_executable(ae apps/ae.cpp)
 target_link_libraries(ae PRIVATE ae_core)
 target_compile_definitions(ae PRIVATE AE_VERSION="${PROJECT_VERSION}")
+
+# Independent host calibration, without model weights or GPU enumeration.
+add_executable(ae_calibrate_cpu tools/calibrate_cpu.cpp)
+target_link_libraries(ae_calibrate_cpu PRIVATE ae_core Threads::Threads)
+if(NOT BUILD_TESTING)
+  set_target_properties(ae_calibrate_cpu PROPERTIES EXCLUDE_FROM_ALL TRUE)
+endif()
+
 if(WIN32 AND AE_CUDA)
   configure_file(cmake/ae-local.ps1.in ae-local.ps1 @ONLY)
   install(FILES "${CMAKE_CURRENT_BINARY_DIR}/ae-local.ps1" DESTINATION "${CMAKE_INSTALL_BINDIR}")
@@ -257,6 +265,10 @@ if(BUILD_TESTING)
   target_link_libraries(ae_stream_health_test PRIVATE ae_core Threads::Threads)
   add_test(NAME stream_health COMMAND ae_stream_health_test)
   set_tests_properties(stream_health PROPERTIES TIMEOUT 10)
+  add_executable(ae_workers_test tests/workers.cpp)
+  target_link_libraries(ae_workers_test PRIVATE ae_core Threads::Threads)
+  add_test(NAME workers COMMAND ae_workers_test)
+  set_tests_properties(workers PROPERTIES TIMEOUT 30)
   add_executable(ae_window_choice_test tests/window_choice.cpp)
   target_link_libraries(ae_window_choice_test PRIVATE ae_core)
   add_test(NAME window_choice COMMAND ae_window_choice_test)
@@ -274,6 +286,10 @@ if(BUILD_TESTING)
     add_test(NAME qwen4_compat_cli COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/compat_cli.py" --ae $<TARGET_FILE:ae>)
     set_tests_properties(qwen4_compat_cli PROPERTIES TIMEOUT 90)
+    add_test(NAME cpu_calibration COMMAND "${CMAKE_COMMAND}" -E env
+      "AE_CPU_CALIBRATE=$<TARGET_FILE:ae_calibrate_cpu>" "${Python3_EXECUTABLE}"
+      -m unittest discover -s "${CMAKE_CURRENT_SOURCE_DIR}/tests" -p test_calibrate_cpu.py)
+    set_tests_properties(cpu_calibration PROPERTIES TIMEOUT 120)
   endif()
   add_executable(ae_expert_policy_test tests/expert_policy.cpp)
   target_link_libraries(ae_expert_policy_test PRIVATE ae_core)
@@ -293,6 +309,9 @@ if(BUILD_TESTING)
   add_executable(ae_flash_runtime_test tests/flash_runtime.cpp)
   target_link_libraries(ae_flash_runtime_test PRIVATE ae_core)
   add_test(NAME flash_runtime COMMAND ae_flash_runtime_test)
+  add_executable(ae_engine_cpu_test tests/engine_cpu.cpp)
+  target_link_libraries(ae_engine_cpu_test PRIVATE ae_core)
+  add_test(NAME engine_cpu COMMAND ae_engine_cpu_test "${CMAKE_CURRENT_BINARY_DIR}/engine_cpu_metadata.bin")
   add_executable(ae_flash_eval EXCLUDE_FROM_ALL tests/flash_eval.cpp)
   target_link_libraries(ae_flash_eval PRIVATE ae_core)
   if(AE_CUDA)
