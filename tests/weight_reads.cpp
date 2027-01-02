@@ -195,16 +195,27 @@ void ple_reads(const fs::path& path,PleFormat format) {
     // first and last row, and colliding cache slots (0/64 and 1/65).
     const ae::RowIds ids{ple_rows-1,0,73,73,64,4095,8193,0,1,ple_rows-2,65,4095,3,2,0,ple_rows-1};
     constexpr size_t slots=64;
+    // Two disjoint eight-row runs, read backwards. The replacements at
+    // 8192 and 127 collide with the first and last row left by ids.
+    const ae::RowIds replacement{8199,8198,8197,8196,8195,8194,8193,8192,127,126,125,124,123,122,121,120};
+    ae::RowIds endpoints;
+    for (size_t h=0;h<endpoints.size();++h) endpoints[h]=h%2 ? ple_rows-1 : 0;
+    const std::array requests{ids,ids,replacement,endpoints};
     for (size_t mapping:std::array<size_t,2>{0,bytes}) {
         ae::PleTable table(model,slots,mapping);
         const auto mode=mapping ? "mapped read" : "file read";
-        for (size_t pass=0;pass<2;++pass) {
+        for (size_t pass=0;pass<requests.size();++pass) {
             ae::Tile tile;
             poison(tile);
-            table.read(ids,tile);
-            compare_ple(format,ids,tile,mode,pass);
+            const auto hits=table.stats.hits;
+            table.read(requests[pass],tile);
+            compare_ple(format,requests[pass],tile,mode,pass);
+            // Both endpoints must miss after the separate replacement
+            // call, then hit on the remaining repeated reads.
+            if (pass+1==requests.size())
+                check(table.stats.hits-hits==endpoints.size()-2);
         }
-        check(table.stats.rows==2*ids.size() && table.stats.hits>0);
+        check(table.stats.rows==requests.size()*ids.size() && table.stats.hits>0);
         check(table.stats.page_spans>0);
     }
 
