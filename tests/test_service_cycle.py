@@ -1,5 +1,6 @@
 """Exercise http.client framing without a listener, model or GPU."""
 from io import BytesIO
+import json
 import unittest
 from unittest.mock import Mock, patch
 
@@ -45,3 +46,21 @@ class ServiceCycle(unittest.TestCase):
             with self.api.response('stats') as stream:
                 self.assertEqual(stream.read(1), b'a')
             self.assertTrue(stream.closed)
+
+    def test_call_stream_uses_sse_line_endings(self):
+        for ending in (b'\n', b'\r\n', b'\r'):
+            for content in ('first line', '第一行\u2028第二行\u2029第三行\u0085第四行'):
+                with self.subTest(ending=ending, content=content):
+                    events = [
+                        {'choices': [{'delta': {'content': content}}]},
+                        {'choices': [{'delta': {}, 'finish_reason': 'stop'}]},
+                    ]
+                    frames = [b': comment',
+                              *(b'data: ' + json.dumps(event, ensure_ascii=False).encode() for event in events),
+                              b'data: [DONE]']
+                    data = (ending * 2).join(frames) + ending * 2
+                    sock = Mock()
+                    sock.makefile.return_value = response(data)
+                    with patch('socket.create_connection', return_value=sock):
+                        self.assertEqual(self.api.call('chat/completions', {'stream': True}), events)
+                        self.assertTrue(self.api.timings[None]['stream'])

@@ -178,14 +178,15 @@ class LocalService:
     def call(self, path, body=None, expected=200):
         start = time.perf_counter()
         with self.response(path, body, expected) as reply:
-            raw = reply.read().decode()
+            raw = reply.read()
             if path in ('chat/completions', 'responses'):
                 self.timings[reply.getheader('X-Request-Id')] = dict(
                     http_total_ms=1000*(time.perf_counter()-start), stream=bool(body.get('stream')))
             if body and body.get('stream'):
-                return [json.loads(s[6:]) for s in raw.splitlines()
-                        if s.startswith('data: ') and s[6:] != '[DONE]']
-            return json.loads(raw)
+                # SSE uses CR/LF framing, not Unicode line or paragraph separators.
+                return [json.loads(s[6:].decode()) for s in raw.splitlines()
+                        if s.startswith(b'data: ') and s[6:] != b'[DONE]']
+            return json.loads(raw.decode())
 
 
 def serve_command(args, *, port=0):
