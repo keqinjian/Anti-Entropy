@@ -23,4 +23,11 @@ Format format(std::string_view encoding);
 // Both kernels consume already validated geometry and channel bounds.
 void scalar(const View&,std::size_t first,std::size_t last);
 void avx2(const View&,std::size_t first,std::size_t last);
+// Explicit IQ3 experiment: reuse one small decoded weight row for a
+// group that exceeds the four-input direct tile. The 2 KiB bound covers
+// Qwen4's Down only; wider rows and smaller groups keep the original
+// path. No engine dispatcher chooses this experiment. Caller validates
+// the View (original IQ3 weights) and resolves AVX2/FMA before entry.
+inline constexpr std::size_t iq3_reuse_columns=512;
+void avx2_iq3_reuse(const View&,std::size_t first,std::size_t last);
 } // namespace ae::cpu::projection_detail

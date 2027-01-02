@@ -230,9 +230,9 @@ void reused(const View& v,std::size_t j,std::size_t row,const float* cache) {
 // ceiling independent of matrix/channel count. No persistent decoded weights.
 // At most one 8 KiB FP32 row per worker; wider rows did not benefit.
 constexpr std::size_t shared_columns=2048;
-template<Kind K>
+template<Kind K,std::size_t Columns=shared_columns>
 void shared(const View& v,std::size_t first,std::size_t last) {
-    alignas(32) float cache[shared_columns];
+    alignas(32) float cache[Columns];
     for (std::size_t j=first;j<last;++j) {
         tile<2,K,true>(v,j,j+1,0,cache);
         std::size_t row=2;
@@ -281,9 +281,17 @@ void avx2(const View& v,std::size_t first,std::size_t last) {
         case Kind::Other: return project<Kind::Other>(v,first,last);
     }
 }
+void avx2_iq3_reuse(const View& v,std::size_t first,std::size_t last) {
+    if (v.rows>4 && v.cols<=iq3_reuse_columns) {
+        if (v.format.kind==Kind::IQ3_S) return shared<Kind::IQ3_S,iq3_reuse_columns>(v,first,last);
+        if (v.format.kind==Kind::IQ3_XXS) return shared<Kind::IQ3_XXS,iq3_reuse_columns>(v,first,last);
+    }
+    return avx2(v,first,last);
+}
 } // namespace ae::cpu::projection_detail
 #else
 namespace ae::cpu::projection_detail {
 void avx2(const View& v,std::size_t first,std::size_t last) {scalar(v,first,last);}
+void avx2_iq3_reuse(const View& v,std::size_t first,std::size_t last) {scalar(v,first,last);}
 }
 #endif

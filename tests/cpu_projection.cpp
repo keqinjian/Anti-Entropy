@@ -1,5 +1,6 @@
 #include "backends/cpu_projection.hpp"
 #include "backends/cpu_projection.detail.hpp"
+#include "backends/cpu_features.hpp"
 
 #include <algorithm>
 #include <array>
@@ -141,6 +142,32 @@ void projections() {
     }
 }
 
+void iq3_experiment() {
+    if (!supports_avx2()) return; // Never enter an ISA-specific object on this host.
+    std::mt19937 rng(2031);
+    ae::Workers workers(4);
+    for (auto encoding:{"IQ3_S","IQ3_XXS"}) {
+        const auto fmt=projection_detail::format(encoding);
+        for (std::size_t cols:{256,512,2048,2560}) {
+            // Include odd output-channel tails, a strided destination, and a
+            // partial range (as when the weight reader slices a matrix).
+            constexpr std::size_t channels=11,stride=17;
+            Fixture f(encoding,cols,channels,rng);
+            for (std::size_t rows:{1,2,4,5,8,17,32}) {
+                std::vector<float> x(rows*cols), y(rows*stride,sentinel);
+                for (auto& v:x) v=float(int(rng()%257)-128)/16;
+                const View view{fmt,cols,channels,f.pitch,rows,stride,f.weights().bytes.data(),x.data(),y.data()};
+                workers.chunks(channels-2,[&](unsigned first,unsigned last) {
+                    projection_detail::avx2_iq3_reuse(view,first+1,last+1);
+                },{1,4});
+                for (std::size_t r=0;r<rows;++r) for (std::size_t j=0;j<stride;++j) {
+                    const float expected=(j>=1 && j<channels-1)?reference(f.row(j),x.data()+r*cols):sentinel;
+                    check(same(y[r*stride+j],expected),"IQ3 experiment changed reference bits or sentinel");
+                }
+            }
+        }
+    }
+}
 void invalid() {
     std::array<Byte,64> packed{};
     std::vector<float> x(4), y(4,sentinel);
@@ -178,7 +205,7 @@ void invalid() {
 } // namespace
 
 int main() {
-    try {projections();invalid();}
+    try {projections();iq3_experiment();invalid();}
     catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
-    std::cout<<"CPU projection scalar/dispatch, strided writes and validation passed\n";
+    std::cout<<"CPU projection scalar/dispatch, IQ3 row reuse, strided writes and validation passed\n";
 }
