@@ -131,6 +131,7 @@ Result Session::run(const qwen::Request& r,const Verification& v,const qwen::Cal
     }
     const int reused=resume.rows;
     completion.cached_tokens=reused;
+    completion.history_common_tokens=resume.common_tokens;
     const float* logits=nullptr;
     for (int i=reused;i<prompt;i+=window) {
         if (output.cancelled()) { stream.wait(); return result; }
