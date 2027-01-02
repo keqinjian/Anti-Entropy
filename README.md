@@ -30,7 +30,7 @@ C++20 / CUDA 本地推理引擎。可以混用不同型号的显卡，分别设�
 
 接入自己的客户端，在 Studio 打开 **运行 → API 接入**，创建密钥，复制推理地址和模型 ID。[DSH 接入指南](docs/server.md#deepseek-harness-与控制台)还会带你配置思考等级、验证第一条请求。
 
-首发模型为 **Qwen4 35B A3B**。首次打开 Studio，跟随「新手引导」一键下载或选择本地权重。默认使用 UD-Q6_K_XL。显存有限也可以试用 [UD-IQ3_XXS](docs/preview.md#iq3)，共 26.84 GiB，支持单卡单路和原生 MTP。顶部的「?」可以重新打开引导。
+首发模型为 **Qwen4 35B A3B**。首次打开 Studio，跟随「新手引导」一键下载或选择本地权重。默认使用 UD-Q6_K_XL；已核验为相同权重的镜像可自动测速切换，并支持续传。权重窗口的「自由下载」可查找双方公开模型，通过文件清单选择下载，不代表模型已适配逆熵。显存有限也可以试用 [UD-IQ3_XXS](docs/preview.md#iq3)，共 26.84 GiB，支持单卡单路和原生 MTP。顶部的「?」可以重新打开引导。
 
 手动下载时，请把 [Unsloth UD-Q6_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c/UD-Q6_K_XL) 的两片 GGUF 放在同一目录，共 48.63 GiB，已含 Q8_0 嵌入表。在「部署」页选择目录，或将目录拖到 `Install.cmd`。
 

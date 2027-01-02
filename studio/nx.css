@@ -1274,3 +1274,42 @@ html[data-fx="lite"] .spin { animation: spin .8s linear infinite !important }
 html[data-fx="lite"] .caret, html[data-fx="lite"] [data-tone="busy"] .led { animation: blink 1s steps(2) infinite !important }
 html[data-fx="lite"] .gpu:hover, html[data-fx="lite"] .p:hover::before { transform: none }
 #nx-fx[aria-pressed="false"] { color: var(--ink3) }
+
+/* Downloader: use the existing Studio panel/segmented controls in both modes. */
+.dl-custom { overflow-wrap: anywhere }
+#nx-modal-body:has(.dl-custom) { max-height: calc(92dvh - 68px) }
+.dl-custom .note, .dl-progress .small { margin-top: 6px }
+.dl-repo-entry, .dl-filter { gap: 6px; flex-wrap: wrap }
+.dl-repo-entry input, .dl-filter input { flex: 1 1 180px; min-width: 0; width: auto }
+.dl-file-list { border: 1px solid var(--line); background: var(--field); margin-top: 8px; max-height: 260px; overflow: auto }
+.dl-catalog-file { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 10px; padding: 10px }
+.dl-catalog-file label, .dl-catalog-file input[type=checkbox] { cursor: pointer }
+.dl-hash-details { margin-top: 3px; font-size: 12px; color: var(--ink2) }
+.dl-hash-details summary { cursor: pointer; width: fit-content }
+.dl-hash-details > div { margin-top: 4px; padding: 5px 7px; border: 1px solid var(--line) }
+.dl-hash-details .b { float: right }
+.dl-hash-details code { display: block; clear: both; white-space: normal; overflow-wrap: anywhere }
+.dl-catalog-file + .dl-catalog-file { border-top: 1px solid var(--line) }
+.dl-catalog-file:hover { background: var(--hover) }
+.dl-catalog-file input[type=checkbox] { width: auto; margin: 3px 0; accent-color: var(--ink) }
+.dl-catalog-file b { font-weight: 600 }
+.dl-file-info, .dl-probes { display: flex; flex-wrap: wrap; gap: 4px 12px }
+.dl-file-name { overflow-wrap: anywhere }
+.dl-origin-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin: 8px 0 }
+.dl-origin-grid > div { border: 1px solid var(--line); padding: 10px }
+.dl-origin-grid p { margin-top: 5px }
+.dl-origin-grid a { display: block; margin-top: 5px }
+.dl-probes span { border: 1px solid var(--line); padding: 4px 7px }
+.dl-search-results:not(:empty) { display: grid; gap: 4px; max-height: 230px; overflow: auto }
+.dl-search-results button { justify-content: start; white-space: normal; text-align: left }
+@media (max-width: 480px) {
+    .dl-origin-grid { grid-template-columns: 1fr }
+    .dl-catalog-file { padding: 9px 7px }
+}
+.dl-job-files { padding-left: 18px; max-height: 200px; overflow: auto; font: 12px/1.6 var(--f-mono) }
+.dl-search-results button { flex-wrap: wrap }
+/* Catalog actions remain reachable while a long file list is scrolled. */
+#nx-modal:has(.dl-custom) #nx-modal-body { max-height: calc(92dvh - 142px) }
+#nx-modal:has(.dl-custom) .nx-modal-actions { border-top: 1px solid var(--line); flex-wrap: wrap; padding: 10px 20px 12px }
+#nx-modal:has(.dl-custom) .nx-modal-actions:not(:has(button:not([hidden]))) { display: none }
+.ban:has(> button[data-model-download]) > div { overflow-wrap: anywhere }
