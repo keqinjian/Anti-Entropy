@@ -131,3 +131,100 @@ class Precision(unittest.TestCase):
         self.assertGreater(trial["ratios"]["complete"], 1.03)
         self.assertLess(trial["ratios"]["equal_output_estimate"], 1)
         self.assertIn("insufficient_speedup", trial["reasons"])
+
+    def test_duplicate_schedule_cannot_hide_failed_evidence(self):
+        def failed():
+            run = pair(8, ms=1500)
+            run[0]["requests"]["review"].update(ok=False, mismatch="wrong_answer")
+            return run
+
+        for first, second in ((pair(8, ms=1700), failed()),
+                              (failed(), pair(8, ms=1700)), (failed(), failed())):
+            with self.subTest(first=first[0]["requests"]["review"]["ok"],
+                              second=second[0]["requests"]["review"]["ok"]):
+                result = precision.select([pair(), first, second, pair(0, ms=1400)], ["8+fast", "0+fast"])
+                self.assertEqual((result["status"], result["selected"], result["options"]),
+                                 ("keep", precision.DEFAULT, []))
+                self.assertEqual(result["error"], "duplicate schedule: 8+fast")
+                self.assertIn(result["error"], result["trials"]["pair_2"]["reasons"])
+                failures = result["trials"]["8+fast"]["reasons"] + result["trials"]["pair_2"]["reasons"]
+                self.assertTrue(any("review (wrong_answer)" in reason for reason in failures))
+                # Keep diagnostics for a distinct valid alternative, but do
+                # not recommend it from an invalid comparison set either.
+                self.assertEqual(result["trials"]["0+fast"]["reasons"], [])
+                self.assertGreater(result["trials"]["0+fast"]["score"], 1)
+
+    def test_duplicate_default_or_unapproved_schedule_also_refused(self):
+        bad_default = pair()
+        bad_default[0]["requests"]["review"]["ok"] = False
+        bad_unapproved = pair(0)
+        del bad_unapproved[1]["devices"]
+        for reports, schedule in (([pair(), pair(8, ms=1700), bad_default], precision.DEFAULT),
+                                  ([pair(), bad_unapproved, pair(8, ms=1700), pair(0)], "0+fast"),
+                                  ([pair(), pair(0), pair(0), pair(8, ms=1700)], "0+fast")):
+            with self.subTest(schedule=schedule):
+                result = precision.select(reports, ["8+fast"])
+                self.assertEqual(result["status"], "keep")
+                self.assertEqual(result["error"], f"duplicate schedule: {schedule}")
+                self.assertEqual(result["trials"]["8+fast"]["reasons"], [])
+
+    def test_offline_cli_refuses_duplicate_failed_report(self):
+        good = pair(8, ms=1700)
+        failed = pair(8, ms=1500)
+        del failed[0]["requests"]["review"]
+        with TemporaryDirectory() as tmp:
+            args = ["--allow", "8+fast"]
+            for i, reports in enumerate([pair(), good, failed]):
+                args.append("--pair")
+                for j, report in enumerate(reports):
+                    path = Path(tmp) / f"pair-{i}-{j}.json"
+                    path.write_text(json.dumps(report), encoding="utf-8")
+                    args.append(str(path))
+            out = StringIO()
+            with redirect_stdout(out):
+                precision.main(args)
+            result = json.loads(out.getvalue())
+            self.assertEqual(result["status"], "keep")
+            self.assertEqual(result["error"], "duplicate schedule: 8+fast")
+            self.assertIn("invalid evidence: missing turn: review", result["trials"]["pair_2"]["reasons"])
+
+    def test_duplicate_quality_loss_is_visible_in_either_order(self):
+        good = pair(8, ms=1700)
+        lost = pair(8, ms=1500, lost=True)
+        lost[1]["requests"]["1"].update(finish="length", verdict="truncated")
+        for first, second in ((good, lost), (lost, good)):
+            with self.subTest(first=first[1]["requests"]["1"]["ok"]):
+                result = precision.select([pair(), first, second], ["8+fast"])
+                self.assertEqual(result["status"], "keep")
+                self.assertEqual(result["options"], [])
+                self.assertEqual(result["error"], "duplicate schedule: 8+fast")
+                self.assertIn(result["error"], result["trials"]["pair_2"]["reasons"])
+                losing = result["trials"]["pair_2" if first is good else "8+fast"]
+                self.assertEqual(losing["lost"], ["1"])
+                self.assertEqual(losing["new_truncations"], ["1"])
+                self.assertIn("loss_budget", losing["reasons"])
+                self.assertIn("new_truncation", losing["reasons"])
+
+    def test_explicit_default_allow_does_not_turn_control_into_trial(self):
+        allowed = [precision.DEFAULT, "8+fast"]
+        result = precision.select([pair(), pair(8, ms=1700)], allowed)
+        self.assertEqual(result["selected"], "8+fast")
+        self.assertEqual(list(result["trials"]), ["8+fast"])
+        result = precision.select([pair(), pair(8, ms=1700), pair()], allowed)
+        self.assertEqual((result["status"], result["selected"], result["options"]),
+                         ("keep", precision.DEFAULT, []))
+        self.assertEqual(result["error"], "duplicate schedule: 16+default")
+        self.assertEqual(result["trials"]["pair_2"]["reasons"], [result["error"]])
+
+    def test_duplicate_schedule_with_malformed_device_entry(self):
+        good = pair(8, ms=1700)
+        malformed = pair(8, ms=1500)
+        malformed[0]["devices"] = [None]
+        for first, second in ((good, malformed), (malformed, good)):
+            with self.subTest(first=first[0]["devices"]):
+                result = precision.select([pair(), first, second], ["8+fast"])
+                self.assertEqual(result["status"], "keep")
+                self.assertEqual(result["error"], "duplicate schedule: 8+fast")
+                self.assertIn(result["error"], result["trials"]["pair_2"]["reasons"])
+                invalid = result["trials"]["pair_2" if first is good else "8+fast"]
+                self.assertTrue(any(r.startswith("invalid evidence:") for r in invalid["reasons"]))
