@@ -6,6 +6,7 @@ import tempfile
 import unittest
 import zipfile
 from contextlib import redirect_stdout
+from http.client import IncompleteRead
 from pathlib import Path
 from unittest.mock import patch
 
@@ -16,7 +17,7 @@ class UpdateTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.old = Path(temp.name) / "旧版"
+        self.old = Path(temp.name) / "升级 目录" / "旧版 Studio"
         (self.old / ".local").mkdir(parents=True)
         (self.old / ".local/model.gguf").write_bytes(b"old")
         (self.old / "tools").mkdir()
@@ -90,6 +91,54 @@ class UpdateTest(unittest.TestCase):
         self.assertFalse(result["available"])
         self.assertNotIn(str(self.target), result["message"])
         self.assertEqual(self.urls, [update.API, self.base + update.SUMS, self.base + self.name, update.API])
+
+    def test_interrupted_download_can_retry_without_touching_old_install(self):
+        # A response may close early or fail on a later read. Neither case
+        # publishes a partial release or carries a partial ZIP into the retry.
+        class Interrupted(io.BytesIO):
+            def __init__(self, content, hard_error):
+                super().__init__(content[:len(content)//2])
+                self.hard_error = hard_error
+
+            def read(self, size=-1):
+                data = super().read(size)
+                if not data and self.hard_error:
+                    raise IncompleteRead(b"")
+                return data
+
+        config = self.old / ".local/deployments.json"
+        config.write_bytes(b'{"synthetic": true}\n')
+        def snapshot():
+            return {path.relative_to(self.old): path.read_bytes()
+                    for path in self.old.rglob("*") if path.is_file()}
+
+        baseline = snapshot()
+        original_fetch = self.fetch
+        for hard_error in (True, False):
+            def fetch(request, timeout):
+                response = original_fetch(request, timeout)
+                if request.full_url == self.base + self.name:
+                    with response:
+                        return Interrupted(response.getvalue(), hard_error)
+                return response
+
+            with self.subTest(hard_error=hard_error), patch.object(update, "urlopen", fetch), \
+                    patch.object(update, "_show") as show, redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(update.main(["--install", self.latest, "--json"]), 1)
+                self.assertIn("error", json.loads(out.getvalue()))
+                show.assert_not_called()
+            self.assertEqual(list(self.old.parent.iterdir()), [self.old])
+            self.assertEqual(snapshot(), baseline)
+        with patch.object(update, "_show") as show, redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(update.main(["--install", self.latest, "--json"]), 0)
+            show.assert_not_called()
+        result = json.loads(out.getvalue())
+        self.assertTrue(result["installed"])
+        self.assertEqual(result["folder"], str(self.target))
+        self.assertEqual((self.target / "bin/ae.exe").read_bytes(), b"new")
+        self.assertFalse((self.target / ".local/deployments.json").exists())
+        self.assertEqual(snapshot(), baseline)
+        self.assertEqual(self.urls, [update.API, self.base + update.SUMS, self.base + self.name] * 3)
 
     def test_existing_folder_preserved(self):
         self.target.mkdir()
@@ -252,3 +301,67 @@ class UpdateTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "唯一"):
             update.install()
         self.assertEqual(list(self.old.parent.iterdir()), [self.old])
+
+    def test_abandoned_staging_is_not_reused(self):
+        # A hard stop may leave a partial download or a fully extracted package
+        # in a private staging directory. Neither is the published sibling.
+        parent = self.old.parent
+        partial = parent / ".ae-update-partial"
+        partial.mkdir()
+        (partial / self.name).write_bytes(self.zip[:len(self.zip)//2])
+        complete = parent / ".ae-update-complete"
+        complete.mkdir()
+        (complete / self.name).write_bytes(self.zip)
+        with zipfile.ZipFile(io.BytesIO(self.zip)) as bundle:
+            bundle.extractall(complete)  # Only our in-memory synthetic fixture.
+        # A distinct but nonempty launcher demonstrates it is not republished.
+        (complete / "Anti-Entropy/Install.cmd").write_bytes(b"abandoned")
+        config = self.old / ".local/deployments.json"
+        config.write_bytes(b'{"synthetic": true}\n')
+
+        def snapshot(root):
+            return {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+        preserved = {path: snapshot(path) for path in (self.old, partial, complete)}
+        info = update.check()
+        self.assertTrue(info["available"])
+        self.assertFalse(info["installed"])
+        self.assertFalse(self.target.exists())
+        self.assertEqual({path: snapshot(path) for path in preserved}, preserved)
+        result = update.install(self.latest)
+        self.assertTrue(result["fresh"])
+        self.assertTrue(result["installed"])
+        self.assertEqual((self.target / "Install.cmd").read_bytes(), b"new")
+        self.assertFalse((self.target / ".local/deployments.json").exists())
+        self.assertEqual(snapshot(self.old), preserved[self.old])
+        # Do not require indefinite retention of abandoned staging: future
+        # explicit safe cleanup may remove it. If retained it must be unchanged.
+        for path in (partial, complete):
+            if path.exists():
+                self.assertEqual(snapshot(path), preserved[path])
+        self.assertLessEqual(set(parent.iterdir()), {self.old, self.target, partial, complete})
+        self.assertEqual(self.urls, [update.API, update.API, self.base + update.SUMS, self.base + self.name])
+
+    def test_late_target_directory_is_preserved_before_publication(self):
+        # Deterministically introduce a competing directory after the initial
+        # availability check but before the real final publication check.
+        extract = update._extract
+        old_config = self.old / ".local/deployments.json"
+        old_config.write_bytes(b'{"old": true}\n')
+        competing = self.target / ".local/deployments.json"
+
+        def introduce_target(archive, folder):
+            extract(archive, folder)
+            competing.parent.mkdir(parents=True)
+            competing.write_bytes(b'{"other": true}\n')
+
+        self.assertFalse(self.target.exists())
+        with patch.object(update, "_extract", side_effect=introduce_target):
+            with self.assertRaisesRegex(ValueError, "同名目录"):
+                update.install(self.latest)
+        self.assertEqual(competing.read_bytes(), b'{"other": true}\n')
+        self.assertEqual(set(self.target.rglob("*")), {competing.parent, competing})
+        self.assertEqual(old_config.read_bytes(), b'{"old": true}\n')
+        self.assertEqual((self.old / ".local/model.gguf").read_bytes(), b"old")
+        self.assertEqual(set(self.old.parent.iterdir()), {self.old, self.target})
+        self.assertEqual(self.urls, [update.API, self.base + update.SUMS, self.base + self.name])
