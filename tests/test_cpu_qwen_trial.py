@@ -1,0 +1,128 @@
+"""Optional CLI argument/refusal checks, no GPU or model weights.
+
+Build the explicitly opt-in tool first and set AE_CPU_QWEN_TRIAL to its path.
+"""
+import os
+import pathlib
+import subprocess
+import tempfile
+import unittest
+
+
+@unittest.skipUnless(os.environ.get("AE_CPU_QWEN_TRIAL"), "experimental CPU trial not built")
+class CpuQwenTrialTests(unittest.TestCase):
+    def run_trial(self, *args):
+        return subprocess.run(
+            [str(pathlib.Path(os.environ["AE_CPU_QWEN_TRIAL"]).resolve()), *args],
+            capture_output=True, text=True, encoding="utf-8", timeout=20,
+        )
+
+    def test_help_and_no_path(self):
+        result = self.run_trial("--help")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("EXPERIMENTAL", result.stdout)
+        self.assertIn("not validated on real 35B weights", result.stdout)
+        self.assertIn("--plan", result.stdout)
+        self.assertEqual(result.stderr, "")
+        for args in [(), ("--cores", "1", "--ram-mib", "1024", "--plan")]:
+            with self.subTest(args=args):
+                result = self.run_trial(*args)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("weights path", result.stderr)
+
+    def test_invalid_arguments_before_loading(self):
+        # The path doesn't exist. Every case must fail at argument parsing,
+        # not at model I/O or inference.
+        with tempfile.TemporaryDirectory() as root:
+            path = str(pathlib.Path(root) / "missing")
+            common = (path, "--cores", "1", "--ram-mib", "1024")
+            cases = [
+                ((path, "--plan"), "explicit grants"),
+                ((path, "--cores", "0", "--ram-mib", "1024", "--plan"), "invalid integer"),
+                ((path, "--cores", "4294967296", "--ram-mib", "1024", "--plan"), "invalid integer"),
+                ((path, "--cores", "1", "--ram-mib", "18446744073709551615", "--plan"), "invalid integer"),
+                ((*common, "--window", "16.5", "--plan"), "invalid integer"),
+                ((*common, "--window", "4097", "--plan"), "invalid integer"),
+                ((*common, "--context", "16", "--window", "17", "--plan"), "--window cannot exceed"),
+                ((*common, "--context", "8", "--window", "8", "--max-tokens", "9", "--plan"), "--max-tokens cannot exceed"),
+                ((*common, "--staging-mib", "1025", "--plan"), "--staging-mib exceeds"),
+                ((*common, "--input-mib", "0", "--plan"), "invalid integer"),
+                ((*common, "--input-mib", "1024", "--plan"), "invalid integer"),
+                ((*common, "--input-mib", "9", "--plan"), "--input-mib reserve exceeds"),
+                ((*common, "--core", "fast", "--plan"), "--core expects"),
+                ((*common, "--experts", "fast", "--plan"), "--experts expects"),
+                ((*common, "--experts", "fit", "--experts", "stream", "--plan"), "duplicate argument"),
+                ((*common, "--cores", "1", "--plan"), "duplicate argument"),
+                ((*common, "--plan", "--gpu", "0"), "unknown argument"),
+                ((*common, "--prompt"), "missing value"),
+                ((*common,), "exactly one"),
+                ((*common, "--prompt", "", "--plain"), "exactly one"),
+                ((*common, "--tokens", "1", "--prompt", "hello"), "exactly one"),
+                ((*common, "--tokens", "1,"), "invalid integer"),
+                ((*common, "--tokens", "248320"), "invalid integer"),
+                ((*common, "--tokens", "-1"), "invalid integer"),
+                ((*common, "--tokens", "1.5"), "invalid integer"),
+                ((*common, "--plain", "--tokens", "1"), "--plain applies"),
+                ((*common, "--plan", "--tokens", "1"), "--plan accepts no"),
+                ((*common, "--plan", "--prompt-file", "not-read"), "--plan accepts no"),
+                ((*common, "--prompt", "A", "--prompt-file", "not-read"), "exactly one"),
+                ((*common, "--tokens", "1", "--prompt-file", "not-read"), "exactly one"),
+                ((*common, "--prompt-file", ""), "exactly one"),
+                ((*common, "--plan", "--output-ids"), "--plan accepts no"),
+                ((*common, "--context", "2", "--window", "1", "--max-tokens", "1",
+                  "--tokens", "0,1"), "exceeds the context"),
+                ((*common, "--context", "1", "--window", "1", "--max-tokens", "1",
+                  "--prompt", "A"), "at least one input token"),
+            ]
+            for args, message in cases:
+                with self.subTest(args=args[1:]):
+                    result = self.run_trial(*args)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn(message, result.stderr)
+
+    def test_bounded_unicode_prompt_file(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = str(pathlib.Path(root) / "缺失的权重")
+            prompt = pathlib.Path(root) / "复习材料.txt"
+            common = (path, "--cores", "1", "--ram-mib", "1024")
+            for filename in [prompt, pathlib.Path(root)]:
+                result = self.run_trial(*common, "--prompt-file", str(filename))
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("regular file", result.stderr)
+
+            prompt.write_bytes(b"")
+            result = self.run_trial(*common, "--prompt-file", str(prompt))
+            self.assertIn("empty", result.stderr)
+            with prompt.open("wb") as handle:
+                handle.truncate(1024 * 1024 + 1)
+            result = self.run_trial(*common, "--prompt-file", str(prompt))
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("exceeds the planned text-byte budget", result.stderr)
+            self.assertEqual(result.stdout, "")
+            # Same bounded file allowed with an explicit larger input
+            # allowance, followed by the unrelated missing model refusal.
+            result = self.run_trial(*common, "--input-mib", "2", "--prompt-file", str(prompt))
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertNotIn("--prompt-file", result.stderr)
+
+            prompt.write_text("请把这句中文写成英文。", encoding="utf-8")
+            result = self.run_trial(*common, "--prompt-file", str(prompt), "--plain")
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertNotIn("--prompt-file", result.stderr)
+            self.assertEqual(result.stdout, "")
+
+    def test_missing_model_refuses_plan_and_run(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = str(pathlib.Path(root) / "缺失的权重")
+            for opts in [("--plan", "--experts", "stream"), ("--tokens", "0,1", "--output-ids", "--experts", "resident")]:
+                with self.subTest(opts=opts):
+                    result = self.run_trial(path, "--cores", "1", "--ram-mib", "1024", *opts)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertNotIn('"kind":"experimental_cpu_qwen_result"', result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

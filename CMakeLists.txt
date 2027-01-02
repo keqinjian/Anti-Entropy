@@ -53,6 +53,7 @@ add_library(ae_core STATIC
   src/backends/cpu_ple.cpp
   src/backends/cpu_projection.cpp
   src/backends/cpu_projection_avx2.cpp
+  src/backends/cpu_qwen_qsa.cpp
   src/codec/ple.cpp
   src/codec/k_lowbit.cpp
   src/flash/experts.cpp
@@ -64,8 +65,11 @@ add_library(ae_core STATIC
   src/flash/runtime.cpp
   src/model/container.cpp
   src/model/qwen4_profile.cpp
+  src/model/qwen4_cpu_weights.cpp
   src/model/qwen_text.cpp
   src/execution/sampling.cpp
+  src/execution/qwen_cpu_reader.cpp
+  src/execution/qwen_cpu_runtime.cpp
   src/execution/engine_model.cpp
   src/planner/inspect.cpp)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -77,7 +81,9 @@ set(_ae_host_reference_sources
     src/backends/gdn_host.cpp src/backends/gdn_host_avx2.cpp
     src/backends/cpu_ple.cpp tests/gdn_host.cpp tests/cpu_ple.cpp
     tests/cpu_attention.cpp tests/cpu_qsa_index.cpp tests/hc_host.cpp
-    src/backends/cpu_projection.cpp src/backends/cpu_projection_avx2.cpp tests/cpu_projection.cpp)
+    src/backends/cpu_projection.cpp src/backends/cpu_projection_avx2.cpp src/backends/cpu_qwen_qsa.cpp
+    src/execution/qwen_cpu_reader.cpp src/execution/qwen_cpu_runtime.cpp tests/qwen4_cpu_weights.cpp tests/cpu_projection.cpp tests/cpu_qwen_qsa.cpp
+    tests/qwen_cpu_forward.cpp tests/qwen_cpu_state.cpp tests/qwen_cpu_reader.cpp tests/qwen_cpu_request.cpp)
 if(MSVC)
   set_source_files_properties(${_ae_host_reference_sources} PROPERTIES COMPILE_OPTIONS "/fp:strict")
 else()
@@ -216,6 +222,10 @@ if(AE_DFLASH_CUDA)
   set_target_properties(ae_stq PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CUDA_RUNTIME_LIBRARY Static)
 endif()
 
+# Explicit research-only CPU Qwen4 runner; not installed or built by default.
+add_executable(ae_cpu_qwen_trial EXCLUDE_FROM_ALL tools/cpu_qwen_trial.cpp)
+target_link_libraries(ae_cpu_qwen_trial PRIVATE ae_core Threads::Threads)
+
 add_executable(ae apps/ae.cpp)
 target_link_libraries(ae PRIVATE ae_core)
 target_compile_definitions(ae PRIVATE AE_VERSION="${PROJECT_VERSION}")
@@ -320,10 +330,29 @@ if(BUILD_TESTING)
   add_executable(ae_hc_host_test tests/hc_host.cpp)
   target_link_libraries(ae_hc_host_test PRIVATE ae_core)
   add_test(NAME hc_host COMMAND ae_hc_host_test)
+  add_executable(ae_qwen4_cpu_weights_test tests/qwen4_cpu_weights.cpp)
+  target_link_libraries(ae_qwen4_cpu_weights_test PRIVATE ae_core)
+  add_test(NAME qwen4_cpu_weights COMMAND ae_qwen4_cpu_weights_test)
+  add_executable(ae_qwen_cpu_state_test tests/qwen_cpu_state.cpp)
+  target_link_libraries(ae_qwen_cpu_state_test PRIVATE ae_core)
+  add_test(NAME qwen_cpu_state COMMAND ae_qwen_cpu_state_test)
   add_executable(ae_cpu_projection_test tests/cpu_projection.cpp)
   target_link_libraries(ae_cpu_projection_test PRIVATE ae_core Threads::Threads)
   add_test(NAME cpu_projection COMMAND ae_cpu_projection_test)
-  set_tests_properties(cpu_projection PROPERTIES TIMEOUT 60)
+  add_executable(ae_cpu_qwen_qsa_test tests/cpu_qwen_qsa.cpp)
+  target_link_libraries(ae_cpu_qwen_qsa_test PRIVATE ae_core)
+  add_test(NAME cpu_qwen_qsa COMMAND ae_cpu_qwen_qsa_test)
+  add_executable(ae_qwen_cpu_forward_test tests/qwen_cpu_forward.cpp)
+  target_link_libraries(ae_qwen_cpu_forward_test PRIVATE ae_core Threads::Threads)
+  add_test(NAME qwen_cpu_forward COMMAND ae_qwen_cpu_forward_test)
+  add_executable(ae_qwen_cpu_reader_test tests/qwen_cpu_reader.cpp)
+  target_link_libraries(ae_qwen_cpu_reader_test PRIVATE ae_core Threads::Threads)
+  add_test(NAME qwen_cpu_reader COMMAND ae_qwen_cpu_reader_test "${CMAKE_CURRENT_BINARY_DIR}/qwen_cpu_reader_fixture.bin")
+  add_executable(ae_qwen_cpu_request_test tests/qwen_cpu_request.cpp)
+  target_link_libraries(ae_qwen_cpu_request_test PRIVATE ae_core Threads::Threads)
+  add_test(NAME qwen_cpu_request COMMAND ae_qwen_cpu_request_test)
+  set_tests_properties(qwen4_cpu_weights qwen_cpu_state cpu_projection cpu_qwen_qsa
+    qwen_cpu_forward qwen_cpu_reader qwen_cpu_request PROPERTIES TIMEOUT 120)
   add_executable(ae_flash_test tests/flash.cpp)
   target_link_libraries(ae_flash_test PRIVATE ae_core)
   add_test(NAME flash_formats COMMAND ae_flash_test)
