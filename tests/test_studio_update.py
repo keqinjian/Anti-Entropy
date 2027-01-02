@@ -2,6 +2,7 @@
 import hashlib
 import io
 import json
+import shutil
 import tempfile
 import unittest
 import zipfile
@@ -223,6 +224,63 @@ class UpdateTest(unittest.TestCase):
             update.install()
         self.assertFalse(self.target.exists())
         self.assertEqual(list(self.old.parent.iterdir()), [self.old])
+
+    def test_current_startup_missing_direct_module_is_not_published(self):
+        for module in ("studio_models", "doctor", "studio_window"):
+            path = f"tools/{module}.py"
+            with self.subTest(module=module):
+                self.package(split=True, missing=path)
+                try:
+                    with self.assertRaisesRegex(ValueError, "缺少启动文件"):
+                        update.install()
+                    self.assertFalse(self.target.exists())
+                    self.assertEqual(list(self.old.parent.iterdir()), [self.old])
+                finally:
+                    # Each omitted module is tested against a fresh destination,
+                    # even if a regression incorrectly published the package.
+                    if self.target.exists():
+                        shutil.rmtree(self.target)
+        self.package(split=True)
+        self.assertTrue(update.install()["fresh"])
+
+    def test_current_startup_missing_direct_module_is_not_reused(self):
+        self.package(split=True)
+        update.install()
+        for module in ("studio_presets", "studio_calibration", "studio_window"):
+            path = self.target / "tools" / f"{module}.py"
+            original = path.read_bytes()
+            for empty in (False, True):
+                with self.subTest(module=module, empty=empty):
+                    path.unlink()
+                    if empty:
+                        path.touch()
+                    for command in (update.check, update.install):
+                        with self.assertRaisesRegex(ValueError, "同名目录"):
+                            command()
+                    self.assertEqual((self.old / ".local/model.gguf").read_bytes(), b"old")
+                path.write_bytes(original)
+        self.assertTrue(update.check()["installed"])
+
+    def test_startup_check_keeps_legacy_optional_imports_and_never_executes(self):
+        update.install()
+        server = self.target / "tools/studio_server.py"
+        server.write_text("import studio_runtime as native\n"
+                          "def optional():\n    import studio_future_module\n"
+                          "raise AssertionError('replacement source must not execute')\n",
+                          encoding="utf-8")
+        self.assertTrue(update.check()["installed"])
+        server.write_text("if __package__:\n    from . import studio_runtime\n"
+                          "else:\n    import studio_runtime\n", encoding="utf-8")
+        self.assertTrue(update.check()["installed"])
+
+    def test_startup_check_rejects_truncated_or_oversized_source(self):
+        update.install()
+        server = self.target / "tools/studio_server.py"
+        for source in (b"from studio_runtime import", b"#" * (update.STARTUP_LIMIT + 1)):
+            with self.subTest(length=len(source)):
+                server.write_bytes(source)
+                with self.assertRaisesRegex(ValueError, "同名目录"):
+                    update.check()
 
     def test_split_layout_incomplete_prepared_directory_is_not_reused(self):
         self.package(split=True)
