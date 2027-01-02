@@ -1,6 +1,7 @@
 """Compare a native Qwen4 Strata pack and the corresponding GGUF in AE."""
 import argparse
 import json
+import math
 import os
 import re
 from pathlib import Path
@@ -8,10 +9,16 @@ import subprocess
 import threading
 import time
 
-from compare_engines import (GPU_HELP, MATMUL_MODES, compare_samples, comparison_device, elapsed,
-                             identity, prepare_review, review_options, review_result, sha)
-from gguf_files import model_files
-from local_service import check_benchmark_host
+if __package__:
+    from .compare_engines import (GPU_HELP, MATMUL_MODES, compare_samples, comparison_device, elapsed,
+                                  identity, prepare_review, review_options, review_result, sha)
+    from .gguf_files import model_files
+    from .local_service import check_benchmark_host
+else:
+    from compare_engines import (GPU_HELP, MATMUL_MODES, compare_samples, comparison_device, elapsed,
+                                 identity, prepare_review, review_options, review_result, sha)
+    from gguf_files import model_files
+    from local_service import check_benchmark_host
 
 clock = time.perf_counter
 
@@ -72,25 +79,53 @@ def single_request(p, ids, limit):
     received, stamps = [], []
     for line in p.stdout:
         now = clock()
-        if line.startswith("T "):
-            received.append(int(line.split()[1]))
+        fields = line.split()
+        if not fields:
+            continue
+        if fields[0] == "T":
+            try:
+                token = int(fields[1])
+            except (IndexError, ValueError) as exc:
+                raise RuntimeError("invalid Strata T event") from exc
+            if token < 0 or not line.endswith("\n"):
+                raise RuntimeError("invalid Strata T event")
+            received.append(token)
             stamps.append(now)
-        if line.startswith("ERR"):
+            if len(received) > limit:
+                raise RuntimeError("Strata exceeded the sampling limit")
+        elif fields[0].startswith("ERR"):
             raise RuntimeError(line[:160])
-        if line.startswith("DONE "):
+        elif fields[0] == "DONE":
             break
     else:
         raise RuntimeError("Strata exited without DONE")
-    fields = line.split()
-    sampled, n = map(int, fields[1:3])
-    accepted, offered, reused = map(int, fields[6:9])
-    if reused or n != len(ids) or sampled != len(received) or not received:
-        raise RuntimeError(f"unexpected prompt or stream ({len(received)} T events): {line}")
+    if len(fields) < 9 or not line.endswith("\n"):
+        raise RuntimeError("incomplete Strata DONE")
+    try:
+        sampled, n = map(int, fields[1:3])
+        prompt_ms, decode_ms = map(float, fields[3:5])
+        accepted, offered, reused = map(int, fields[6:9])
+    except ValueError as exc:
+        raise RuntimeError("invalid Strata DONE fields") from exc
+    finish = fields[5]
+    # The shared pipe comparison also uses this reader for Maya. Keep the
+    # known stop/limit aliases and any trailing DONE fields, not unknown finishes.
+    if finish not in ("stop", "eos", "eog", "length", "limit"):
+        raise RuntimeError("invalid Strata finish")
+    if reused != 0 or n != len(ids) or sampled != len(received) or not 0 < sampled <= limit:
+        raise RuntimeError("unexpected Strata prompt, reuse or output count")
+    if not 0 <= accepted <= offered:
+        raise RuntimeError("invalid Strata draft counts")
+    # DONE timings are internal milliseconds, distinct from wire timestamps.
+    # compare_qwen divides the internal prompt time to get a second rate.
+    if not (math.isfinite(prompt_ms) and prompt_ms > 0
+            and math.isfinite(n * 1000 / prompt_ms) and math.isfinite(decode_ms) and decode_ms >= 0):
+        raise RuntimeError("invalid Strata DONE timings")
     ttft = elapsed(begin, stamps[0])
     decode = elapsed(stamps[0], stamps[-1])
-    return received, dict(prompt_tokens=n, sampled_tokens=sampled, finish=fields[5],
-                ttft_ms=ttft, prefill_tps=n * 1000 / ttft,
-                decode_tps=(sampled - 1) * 1000 / decode if decode else None,
+    return received, dict(prompt_tokens=n, sampled_tokens=sampled, finish=finish,
+                ttft_ms=ttft, prefill_tps=n * 1000 / ttft if ttft > 0 else None,
+                decode_tps=(sampled - 1) * 1000 / decode if sampled > 1 and decode > 0 else None,
                 accepted=accepted, proposed=offered, request_ms=elapsed(begin, now),
                 output_ids_sha256=ids_hash(received), done=line.strip())
 
