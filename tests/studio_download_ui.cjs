@@ -97,6 +97,8 @@ async function check(browser, viewport) {
                     assertFixture(data.lookup_id==='fixture-token');
                     // Wrong/different results cannot reach the transfer.
                     assertFixture(data.source!=='auto' || data.paths.every(p=>p.startsWith('Q4/')));
+                    if (data.source==='auto' && window.dlRejectAutoPreview)
+                        return {comparison:{status:'different',reason:'fixture comparison mismatch'},files:[]};
                     if (data.parent.includes('slow')) await new Promise(resolve=>setTimeout(resolve,700));
                     const total=data.paths.reduce((n,p)=>n+(hf.files.find(f=>f.path===p)?.size||0),0);
                     return {folder:data.parent+'\\org\\Model',total,required:data.parent.includes('existing') && !window.dlCustomMissing ? 0 : total,
@@ -201,14 +203,20 @@ async function check(browser, viewport) {
     // Recommended downloads: default auto source, measured source and network ETA;
     // no false speed during verify; inspect the retained bytes on pause.
     assert.equal(await page.locator('[data-source=auto]').getAttribute('aria-pressed'),'true');
+    await page.locator('[data-source=modelscope]').press('Enter');
+    assert.equal(await page.evaluate(()=>document.activeElement?.matches('[data-source=modelscope]')),true);
+    await page.locator('[data-source=auto]').press('Space');
+    assert.equal(await page.evaluate(()=>document.activeElement?.matches('[data-source=auto]')),true);
     await page.waitForFunction(() => !$('dl-start').disabled);
-    await page.locator('#dl-start').click();
+    await page.locator('#dl-start').press('Enter');
     await page.locator('#dl-status').getByText('预计剩余 10 分钟').waitFor();
+    await page.waitForFunction(()=>document.activeElement.id==='dl-status');
     assert.match(await page.locator('#dl-status').innerText(), /当前来源：ModelScope/);
     assert.match(await page.locator('#dl-status').innerText(), /55\.0 MiB\/s/);
     assert.match(await page.locator('#dl-status').innerText(), /q6\.gguf/);
-    await page.locator('#dl-pause').click();
+    await page.locator('#dl-pause').press('Space');
     await page.locator('#dl-status').getByText(/本地已保留/).waitFor();
+    assert.equal(await page.evaluate(()=>document.activeElement.id),'dl-status');
     assert.match(await page.locator('#dl-status').innerText(), /28\.00 GiB/);
     // The normal ready path still offers deployment, and allows explicit re-verification.
     await page.evaluate(async()=>{dlState.fixed.status='ready';dlState.fixed.done=dlState.fixed.total;await nx.sync();});
@@ -275,25 +283,46 @@ async function check(browser, viewport) {
         {mode:'verify',parent:'D:\\existing',source:'huggingface',variant:'q6_k_xl'});
 
     // Ordinary model search -> choose exact repo -> no accidental all-model transfer.
-    await page.locator('#dl-other').click();
-    await page.locator('#mdl-repo').fill('Model');
-    await page.locator('#mdl-lookup').click();
-    await page.locator('#mdl-search-results button').click();
+    await page.locator('#dl-other').press('Enter');
+    assert.equal(await page.evaluate(()=>document.activeElement.id),'dl-other');
+    await page.locator('#dl-recommended').press('Space');
+    assert.equal(await page.evaluate(()=>document.activeElement.id),'dl-recommended');
+    await page.locator('#dl-other').press('Space');
+    assert.equal(await page.evaluate(()=>document.activeElement.id),'dl-other');
+    await page.locator('#mdl-repo').fill(' Model ');
+    await page.evaluate(()=>$('mdl-repo').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',isComposing:true,bubbles:true})));
+    assert.equal(await page.evaluate(()=>dlCalls.filter(d=>d.kind==='custom'&&d.mode==='search').length),0);
+    await page.locator('#mdl-repo').press('Enter');
+    await page.locator('#mdl-search-results button').waitFor();
+    assert.equal(await page.evaluate(()=>dlCalls.filter(d=>d.kind==='custom'&&d.mode==='search').at(-1).query),'Model');
+    await page.locator('#mdl-search-results button').press('Enter');
     await page.locator('#mdl-file-count').waitFor();
     await page.waitForFunction(() => $('mdl-file-count').textContent.includes('已选 0 项'));
+    assert.equal(await page.evaluate(()=>document.activeElement.id),'mdl-filter');
     assert.ok(await page.locator('#mdl-start').isDisabled());
-    await page.locator('#mdl-filter').fill('Q4');
-    await page.locator('#mdl-files input').first().check();
+    await page.locator('#mdl-filter').fill(' q4 ');
+    await page.locator('#mdl-files input').first().press('Space');
+    assert.equal(await page.evaluate(()=>document.activeElement.id),'mdl-file-0');
+    assert.ok(await page.locator('#mdl-files input').first().isChecked());
     assert.match(await page.locator('#mdl-shards').innerText(), /补选 1 个分片/);
-    await page.locator('#mdl-shards').click();
+    await page.locator('#mdl-shards').press('Enter');
+    assert.equal(await page.evaluate(()=>document.activeElement.id),'mdl-filter');
     assert.match(await page.locator('#mdl-file-count').innerText(), /已选 2 项/);
     assert.equal(await page.locator('[data-model-source=auto]').getAttribute('aria-pressed'),'true');
     await page.waitForFunction(() => !$('mdl-start').disabled);
     assert.match(await page.locator('#mdl-alignment').innerText(), /完全一致/);
     assert.match(await page.locator('#mdl-preview').innerText(), /4\.00 GiB/);
+    // A stricter server comparison may remove the selected automatic option.
+    await page.evaluate(()=>{window.dlRejectAutoPreview=true;});
+    await page.locator('[data-model-source=auto]').press('Enter');
+    await page.waitForFunction(()=>!$('mdl-source-auto'));
+    assert.equal(await page.evaluate(()=>document.activeElement.id),'mdl-source-huggingface');
+    assert.ok(await page.locator('#mdl-start').isDisabled());
+    await page.evaluate(()=>{window.dlRejectAutoPreview=false;});
 
     // A Git object ID is acceptable for an explicitly selected source, never a dual-site SHA-256 proof.
-    await page.locator('#mdl-none').click();
+    await page.locator('#mdl-none').press('Space');
+    assert.equal(await page.evaluate(()=>document.activeElement.id),'mdl-filter');
     await page.locator('#mdl-filter').fill('config.json');
     await page.locator('#mdl-all').click();
     assert.equal(await page.locator('[data-model-source=auto]').count(),0);
@@ -322,14 +351,29 @@ async function check(browser, viewport) {
     assert.ok(await page.locator('[data-model-source=huggingface]').isVisible());
     assert.ok(await page.locator('[data-model-source=modelscope]').isVisible());
     assert.equal(await page.evaluate(()=>dlCalls.some(d=>d.kind==='custom'&&d.mode==='start')),false);
-    await page.locator('[data-model-source=modelscope]').click();
+    await page.locator('[data-model-source=huggingface]').press('Enter');
+    assert.equal(await page.evaluate(()=>document.activeElement.id),'mdl-source-huggingface');
+    await page.locator('[data-model-source=modelscope]').press('Space');
+    assert.equal(await page.evaluate(()=>document.activeElement.id),'mdl-source-modelscope');
     await page.waitForFunction(() => !$('mdl-start').disabled);
+    assert.equal(await page.evaluate(()=>document.activeElement.id),'mdl-source-modelscope');
+    assert.equal(await page.locator('[data-model-source=modelscope]').getAttribute('aria-pressed'),'true');
+    const fit = await page.locator('#nx-modal').evaluate(el=>({dialog:el.scrollWidth<=el.clientWidth+1,
+        body:el.querySelector('#nx-modal-body').scrollWidth<=el.querySelector('#nx-modal-body').clientWidth+1}));
+    assert.deepEqual(fit,{dialog:true,body:true});
+
+    // Quoted, Unicode and space-containing directories are trimmed only at
+    // their outer boundary; the preview retains the exact local path.
+    await page.locator('#mdl-parent').fill('  "D:\\模型 目录"  ');
+    await page.waitForFunction(() => !$('mdl-start').disabled);
+    assert.equal(await page.evaluate(()=>dlCalls.filter(d=>d.kind==='custom'&&d.mode==='inspect').at(-1).parent),'D:\\模型 目录');
     // A complete local selection uses verify_selection. Missing files discovered
     // by that check must preserve selection and require an explicit later Start.
     await page.locator('#mdl-parent').fill('D:\\existing');
     await page.locator('#mdl-start').getByText('校验已有文件').waitFor();
-    await page.locator('#mdl-start').click();
+    await page.locator('#mdl-start').press('Enter');
     await page.locator('#mdl-error').getByText(/有文件缺失/).waitFor();
+    await page.waitForFunction(()=>document.activeElement.id==='mdl-error');
     assert.equal(await page.evaluate(()=>nx.state.download.custom.status),'idle');
     assert.equal(await page.evaluate(()=>dlCalls.filter(d=>d.kind==='custom'&&d.mode==='verify_selection').length),1);
     assert.equal(await page.evaluate(()=>dlCalls.filter(d=>d.kind==='custom'&&d.mode==='start').length),0);
@@ -350,8 +394,9 @@ async function check(browser, viewport) {
     assert.match(await page.locator('#mdl-error').innerText(),/连接中断/);
     await page.evaluate(async()=>{window.dlOffline=false;await nx.sync();});
     await page.waitForFunction(() => !!nx.state && !$('mdl-start').disabled);
-    await page.locator('#mdl-start').click();
+    await page.locator('#mdl-start').press('Enter');
     await page.locator('#mdl-job').getByText(/本地文件校验/).waitFor();
+    await page.waitForFunction(()=>document.activeElement.id==='mdl-job-status');
     assert.match(await page.locator('#mdl-job').innerText(), /不计入网络速度/);
     assert.match(await page.locator('#mdl-job').innerText(), /数据已全部保存，仍需完成完整性校验/);
     assert.match(await page.locator('#mdl-job').innerText(), /当前文件校验预计剩余 2 分钟/);
@@ -403,12 +448,14 @@ async function check(browser, viewport) {
     await page.locator('#nx-modal-close').click();
     // The custom download remains accessible independently of the fixed row.
     await page.locator('[data-model-download]').click();
-    await page.locator('#mdl-pause').click();
+    await page.locator('#mdl-pause').press('Space');
     await page.locator('#mdl-job').getByText(/本地已保留/).waitFor();
+    await page.waitForFunction(()=>document.activeElement.id==='mdl-job-status');
     assert.match(await page.locator('#mdl-job').innerText(), /校验已暂停/);
     assert.match(await page.locator('#mdl-job').innerText(), /保存进度不代表已通过完整性校验/);
-    await page.locator('#mdl-resume').click();
+    await page.locator('#mdl-resume').press('Enter');
     await page.locator('#mdl-job').getByText(/2 秒后重试/).waitFor();
+    await page.waitForFunction(()=>document.activeElement.id==='mdl-job-status');
     assert.deepEqual(await page.evaluate(()=>dlCalls.filter(d=>d.kind==='custom'&&d.mode==='resume')),
         [{job_id:'fixture-1',kind:'custom',mode:'resume'}]);
     // A fully verified custom job may be checked again without choosing a new manifest.
@@ -421,7 +468,13 @@ async function check(browser, viewport) {
     assert.deepEqual(await page.evaluate(()=>dlCalls.filter(d=>d.kind==='custom'&&['resume','verify'].includes(d.mode)).map(d=>[d.mode,d.job_id])),
         [['resume','fixture-1'],['verify','fixture-2']]);
     await page.locator('#mdl-pause').click();
-    await page.locator('#mdl-new').click();
+    await page.waitForFunction(()=>!$('mdl-new').hidden && !$('mdl-new').disabled);
+    await page.locator('#mdl-new').press('Enter');
+    assert.equal(await page.evaluate(()=>document.activeElement.id),'mdl-repo');
+    await page.locator('#mdl-existing').press('Space');
+    assert.equal(await page.evaluate(()=>document.activeElement.id),'mdl-job-status');
+    await page.locator('#mdl-new').press('Enter');
+    assert.equal(await page.evaluate(()=>document.activeElement.id),'mdl-repo');
     await page.locator('#mdl-repo').fill('org/Big');
     await page.locator('#mdl-lookup').click();
     await page.waitForFunction(() => $('mdl-file-count').textContent.includes('1025'));
@@ -438,7 +491,7 @@ async function check(browser, viewport) {
 
 chromium.launch({executablePath:process.env.CHROME_PATH,args:['--disable-gpu']}).then(async browser=>{
     try {
-        for (const viewport of [{width:1440,height:900},{width:390,height:844}]) await check(browser,viewport);
+        for (const viewport of [{width:1440,height:900},{width:390,height:844},{width:320,height:568}]) await check(browser,viewport);
         console.log('Studio downloader UI desktop/mobile passed');
     } finally { await browser.close(); }
 }).catch(e=>{console.error(e);process.exitCode=1;});

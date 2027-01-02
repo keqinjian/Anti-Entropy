@@ -30,6 +30,12 @@ const nxDownload = (() => {
         return null;
     }
     const selected = d => d.variants?.find(v => v.variant === variant) || d;
+    function handoffFocus(origin, target) {
+        if (!origin || !target || target.closest('[hidden]')) return;
+        const current = document.activeElement;
+        if (current === origin ? origin.disabled || origin.closest('[hidden]') :
+            !$('nx-modal').contains(current)) target.focus();
+    }
     let timer, revision = 0, phase, pending = false, enough = false, variant, retained, previewRequired,
         previewHint, offline = false;
 
@@ -149,7 +155,8 @@ const nxDownload = (() => {
         const d = selected(nx.state.download), reverify = mode === 'reverify', start = mode === 'start' || reverify;
         const readyHere = d.status === 'ready' && parent() === d.parent;
         if (start && (active(nx.state.download.custom) || (reverify ? !readyHere : !enough))) return;
-        const input = $('dl-parent');
+        const input = $('dl-parent'), control = $('dl-'+mode);
+        const focused = document.activeElement === control ? control : null;
         const source = start && d.sources ? (reverify ? d.source : $('dl-source').dataset.value) : undefined;
         const operation = reverify || mode === 'start' && previewRequired === 0 ? 'verify' : mode;
         pending = true;
@@ -167,6 +174,8 @@ const nxDownload = (() => {
             // today's bytes rather than the already-consumed zero-byte check.
             if (start && visible() && $('dl-parent') === input) phase = null;
             render(nx.state);
+            if (visible() && $('dl-parent') === input && nx.state)
+                handoffFocus(focused, $('dl-error').textContent ? $('dl-error') : $('dl-status').hidden ? input : $('dl-status'));
         }
     }
     function remaining(seconds) {
@@ -376,8 +385,8 @@ const nxDownload = (() => {
                 <div class="mono small faint" id="dl-folder" style="margin-top:6px"></div>
                 <div class="small" id="dl-room" aria-live="polite"></div>
             </div>
-            <div id="dl-status" class="small" hidden></div>
-            <div><div class="err small" id="dl-error" role="alert"></div>
+            <div id="dl-status" class="small" tabindex="-1" hidden></div>
+            <div><div class="err small" id="dl-error" role="alert" tabindex="-1"></div>
                 <div class="row"><span class="spacer"></span>
                     <button class="b" id="dl-pause" hidden>暂停</button>
                     <button class="b pri" id="dl-start" disabled>开始下载</button>
@@ -556,12 +565,17 @@ const nxDownload = (() => {
         const hint = !n ? '请勾选需要下载的文件。' : a.equal ?
             '所选文件的路径、大小与 SHA-256 在两站完全一致，可自动测速和切换来源。' :
             `${a.different ? a.different + ' 项文件的哈希、大小不同或缺失。' : ''}${a.unknown ? a.unknown + ' 项缺少可比的 SHA-256。' : ''}${c.autoRejected ? '管理端未确认镜像完全一致。' : ''}请选择一个能够提供所有所选文件的来源；不会跨站混用。${!knownSources.some(enabled) ? '若两站均不满足，请调整所选文件。' : ''}`;
+        const autoFocused = document.activeElement?.id === 'mdl-source-auto';
         write('mdl-alignment', html`<p class="note ${n ? (a.equal ? 'ok' : 'warn') : ''}">${hint}</p>`);
         write('mdl-sources', html`
-            ${a.equal ? html`<button type="button" data-model-source="auto" aria-pressed="${c.source === 'auto'}">${sourceNames.auto}</button>` : ''}
-            ${knownSources.map(k => html`<button type="button" data-model-source="${k}" aria-pressed="${c.source === k}" ${attr('disabled',!enabled(k))}>
+            ${a.equal ? html`<button id="mdl-source-auto" type="button" data-model-source="auto" aria-pressed="${c.source === 'auto'}">${sourceNames.auto}</button>` : ''}
+            ${knownSources.map(k => html`<button id="mdl-source-${k}" type="button" data-model-source="${k}" aria-pressed="${c.source === k}" ${attr('disabled',!enabled(k))}>
                 ${sourceName(k)} <small>${a.counts[k]}/${n} 可核验</small></button>`)}
         `);
+        // A rejected automatic comparison removes its focused button; take the
+        // user to an available manual choice instead of losing the keyboard cursor.
+        if (autoFocused && !a.equal)
+            ($('mdl-sources').querySelector('button:not([disabled])') || $('mdl-filter')).focus({preventScroll:true});
         write('mdl-source-details', knownSources.map(k=>{
             const origin = c.lookup.sources?.[k];
             const repo = c.lookup.repo?.split('/').map(encodeURIComponent).join('/');
@@ -628,6 +642,7 @@ const nxDownload = (() => {
         if (!sameDialog(c) || c.pending || !nx.state) return;
         const repo = c.node.value.trim();
         if (!repo) return;
+        const fromResult = $('mdl-search-results').contains(document.activeElement);
         c.pending = true;
         c.lookup = null;
         c.info = null;
@@ -660,11 +675,18 @@ const nxDownload = (() => {
             if (sameDialog(c)) write('mdl-lookup-status',html`<span class="err">${e.message}</span>`);
         } finally {
             c.pending = false;
-            if (sameDialog(c)) renderCustom(nx.state);
+            if (sameDialog(c)) {
+                renderCustom(nx.state);
+                // Selecting a result removes that focused button. Only hand
+                // focus onward if the user has not moved to another control.
+                if (fromResult && c.mode === 'new' && nx.state && !$('nx-modal').contains(document.activeElement))
+                    (c.lookup && c.entries.length ? $('mdl-filter') : c.node).focus();
+            }
         }
     }
     function newCustom(c, d) {
         if (!sameDialog(c) || active(d) || c.pending || !nx.state) return;
+        const focused = document.activeElement === $('mdl-new') ? $('mdl-new') : null;
         c.mode = 'new';
         c.lookup = null;
         c.source = null;
@@ -683,6 +705,7 @@ const nxDownload = (() => {
         write('mdl-preview','');
         write('mdl-folder','');
         renderCustom(nx.state);
+        handoffFocus(focused,c.node);
     }
     function renderCustom(s) {
         if (!customVisible() || !s?.download?.custom || !custom) return;
@@ -751,6 +774,7 @@ const nxDownload = (() => {
         if (!sameDialog(c) || c.pending || !nx.state) return;
         const control = $('mdl-'+mode);
         if (!control || control.hidden || control.disabled) return;
+        const focused = document.activeElement === control ? control : null;
         const args = mode === 'start' ? planArgs(c) : {job_id:nx.state.download.custom.job_id};
         const operation = mode === 'reverify' ? 'verify' : mode === 'start' && c.info.required === 0 ? 'verify_selection' : mode;
         let recheck = false;
@@ -769,6 +793,8 @@ const nxDownload = (() => {
             if (sameDialog(c)) {
                 if (recheck && c.mode === 'new' && nx.state) previewCustom(c);
                 drawFiles(c); drawSources(c); renderCustom(nx.state);
+                if (nx.state) handoffFocus(focused, $('mdl-error').textContent ? $('mdl-error') :
+                    c.mode === 'saved' ? $('mdl-job-status') : $('mdl-preview'));
             }
         }
     }
@@ -778,7 +804,7 @@ const nxDownload = (() => {
         offline = false;
         nx.modal({title:'自由下载模型',sec:'PENGUIN',wide:true,body:html`<div class="stack dl-custom">
             ${tabs(true)}
-            <div id="mdl-job" class="stack" hidden><div id="mdl-job-meta"></div><div id="mdl-job-status"></div></div>
+            <div id="mdl-job" class="stack" hidden><div id="mdl-job-meta"></div><div id="mdl-job-status" tabindex="-1"></div></div>
             <div id="mdl-form" class="stack">
                 <div>
                     <label for="mdl-repo" class="lab">公开模型仓库</label>
@@ -814,12 +840,12 @@ const nxDownload = (() => {
                             ${s.capabilities.pick_weights ? html`<button class="b sm ghost" id="mdl-browse">${ic('folder')} 换目录</button>` : ''}</div>
                         <input id="mdl-parent" class="mono" spellcheck="false" dir="auto">
                         <p class="small mono dl-file-name muted" id="mdl-folder"></p>
-                        <div class="small" id="mdl-preview" role="status"></div>
+                        <div class="small" id="mdl-preview" role="status" tabindex="-1"></div>
                     </div>
                 </div>
             </div>
             <div id="mdl-other-task"></div>
-            <div id="mdl-error" class="err small" role="alert"></div>
+            <div id="mdl-error" class="err small" role="alert" tabindex="-1"></div>
             <p class="note">尊重发布者许可与使用限制。自由下载不保证能在逆熵运行；只记录最近一项任务，新建时保留此前已下载的文件。</p>
         </div>`});
         write('nx-modal-actions',html`
@@ -835,7 +861,11 @@ const nxDownload = (() => {
         $('mdl-parent').value = d.parent || s.download.parent || '';
         $('dl-recommended').onclick = () => open(null, true);
         $('mdl-new').onclick = () => newCustom(c,nx.state?.download?.custom);
-        $('mdl-existing').onclick = () => { c.mode='saved'; clearTimeout(c.timer); ++c.previewVersion; renderCustom(nx.state); };
+        $('mdl-existing').onclick = event => {
+            const focused = document.activeElement === event.currentTarget ? event.currentTarget : null;
+            c.mode='saved'; clearTimeout(c.timer); ++c.previewVersion; renderCustom(nx.state);
+            handoffFocus(focused,$('mdl-job-status'));
+        };
         input.oninput = () => {
             c.lookup = null; c.info = null; c.paths.clear(); c.source = null;
             clearTimeout(c.timer); ++c.previewVersion;
@@ -864,8 +894,19 @@ const nxDownload = (() => {
             if (c.pending) return;
             if (addFiles(c,fileRows(c).filter(e=>knownSources.some(k=>supportedFile(e[k]))).map(e=>e.path))) changeFiles(c);
         };
-        $('mdl-shards').onclick = () => { if (!c.pending && addFiles(c,completeShards(c))) changeFiles(c); };
-        $('mdl-none').onclick = () => { if (!c.pending) { c.paths.clear(); changeFiles(c); } };
+        $('mdl-shards').onclick = event => {
+            const focused = document.activeElement === event.currentTarget;
+            if (!c.pending && addFiles(c,completeShards(c))) {
+                changeFiles(c);
+                if (focused && $('mdl-shards').hidden) $('mdl-filter').focus();
+            }
+        };
+        $('mdl-none').onclick = event => {
+            if (c.pending) return;
+            const focused = document.activeElement === event.currentTarget;
+            c.paths.clear(); changeFiles(c);
+            if (focused) $('mdl-filter').focus();
+        };
         $('mdl-sources').onclick = e => {
             const button = e.target.closest('[data-model-source]');
             if (!button || button.disabled || c.pending) return;
