@@ -2,6 +2,9 @@
 import io
 import json
 from pathlib import Path
+import subprocess
+import sys
+import textwrap
 import tempfile
 import threading
 from types import SimpleNamespace
@@ -238,6 +241,56 @@ class StudioKV(unittest.TestCase):
             svc.control("load")
         self.assertEqual(svc.plan, self.plan)
         self.assertTrue(svc.incarnation)
+
+    def test_tk_picker_runs_without_sibling_imports(self):
+        # Emulate only Tk, running the genuine picker script as isolated
+        # __main__ in a subprocess without requiring a display or tkinter.
+        harness = textwrap.dedent("""
+            import runpy
+            import sys
+            from types import SimpleNamespace
+
+            path, kind, selected = sys.argv[1:]
+            sys.argv = [path, kind]
+            actions = []
+            root = SimpleNamespace(withdraw=lambda: actions.append("withdraw"),
+                                   attributes=lambda *a: actions.append(a),
+                                   destroy=lambda: actions.append("destroy"))
+            def choose(expected):
+                def dialog(**kwargs):
+                    assert kind == expected and kwargs["parent"] is root
+                    if kind == "directory":
+                        assert kwargs["mustexist"] is True
+                    actions.append("dialog")
+                    return selected
+                return dialog
+            sys.modules["tkinter"] = SimpleNamespace(
+                Tk=lambda: root, filedialog=SimpleNamespace(
+                    askopenfilename=choose("file"), askdirectory=choose("directory")))
+            try:
+                runpy.run_path(path, run_name="__main__")
+            except SystemExit as exc:
+                assert exc.code in (None, 0), exc.code
+            assert actions == ["withdraw", ("-topmost", True), "dialog", "destroy"], actions
+            assert "device_inventory" not in sys.modules
+        """)
+        for kind, path in (("file", "C:/本地 模型/甲.gguf"), ("directory", "/tmp/分片 & RT"),
+                           ("file", ""), ("directory", "")):
+            with self.subTest(kind=kind, selected=path):
+                child = subprocess.run([sys.executable, "-I", "-S", "-c", harness,
+                                        native.__file__, kind, path],
+                                       cwd=self.root, capture_output=True, timeout=15)
+                self.assertEqual(child.returncode, 0, child.stderr.decode(errors="replace"))
+                self.assertEqual(json.loads(child.stdout), path)
+
+    def test_tk_picker_rejects_invalid_kind_in_actual_isolated_command(self):
+        for args in ([], ["invalid"]):
+            with self.subTest(args=args):
+                child = subprocess.run([sys.executable, "-I", "-S", native.__file__, *args],
+                                       cwd=self.root, capture_output=True, timeout=15)
+                self.assertEqual(child.returncode, 2, child.stderr.decode(errors="replace"))
+                self.assertIn("file|directory", child.stderr.decode())
+                self.assertEqual(child.stdout, b"")
 
     def test_windows_picker_without_tk_preserves_unicode_and_cancel(self):
         with patch.object(native, "TK_PICKER", False), patch.object(native, "PICKER", True), \
