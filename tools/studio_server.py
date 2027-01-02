@@ -20,7 +20,7 @@ if __package__:
     from . import device_inventory
     from .studio_plan import changed_layout
     from . import studio_runtime as native, studio_bunny as tuning, studio_presets as library
-    from . import doctor, studio_weights, studio_recommend, studio_calibration, studio_partition, studio_layout_trial
+    from . import doctor, studio_weights, studio_custom_download, studio_recommend, studio_calibration, studio_partition, studio_layout_trial
     from . import studio_benchmark, studio_observatory, studio_report_origin, studio_optimization, studio_update, studio_keys, studio_models
 else:
     import device_inventory
@@ -29,6 +29,7 @@ else:
     import studio_bunny as tuning
     import studio_presets as library
     import studio_weights
+    import studio_custom_download
     import studio_models
     import studio_recommend
     import studio_calibration
@@ -95,6 +96,7 @@ class Studio:
         self.bunny = EMPTY_BUNNY
         self.store = library.Presets(state)
         self.download = studio_weights.Download(state)
+        self.custom_download = studio_custom_download.CustomDownload(state)
         self.models = studio_models.Library(state)
         self.calibration = studio_calibration.Calibration(state, ae)
         self.observatory = studio_observatory.Observatory(state)
@@ -320,7 +322,7 @@ class Studio:
                         update=WINDOWS_UPDATE, update_running=self.update_running(), current_version=studio_update.ENGINE)
             state = dict(version=1, csrf=self.csrf, capabilities=caps, host=self.host, hardware=self.hardware,
                          community=self.observatory.status, optimization=self.optimizer.state(self),
-                         download=self.download.snapshot(), update=self.update_info,
+                         download=dict(self.download.snapshot(), custom=self.custom_download.snapshot()), update=self.update_info,
                          devices=self.display_devices(), config=self.config, plan=self.plan, trial_plan=self.trial_plan,
                          codec_baseline=self.codec_baseline, command=self.command if self.plan else None,
                          service=STOPPED, requests=[], recent=[], at_ms=None, token_sequence=None,
@@ -348,6 +350,35 @@ class Studio:
         state["prefill_advice"] = adviser.read(state) if adviser else None
         return state
 
+    @staticmethod
+    def download_running(download):
+        with download.lock:
+            return bool(download.worker and download.worker.is_alive())
+
+    def manage_download(self, data):
+        kind, mode = data.get("kind", "fixed"), data.get("mode")
+        if kind not in ("fixed", "custom"):
+            raise ValueError("未知下载类型。")
+        custom = kind == "custom"
+        job = self.custom_download if custom else self.download
+        other = self.download if custom else self.custom_download
+        # Metadata lookups and directory inspections cannot start downloads.
+        # Never hold the app lock over an external network request.
+        if mode in ("inspect", "lookup", "search"):
+            info = job.control(data)
+            if not custom and mode == "inspect":
+                if info.get("model_id") == native.FLASH:
+                    info["readiness"] = studio_recommend.flash_readiness(self.host, self.devices)
+                else:
+                    info["qwen4"] = studio_recommend.qwen4_readiness(self.host, self.devices, variant=info["variant"])
+            return info
+        with self.lock:
+            if self.closing:
+                raise Error("closing", "Studio 正在退出。")
+            if mode in ("start", "resume", "verify", "verify_selection") and self.download_running(other):
+                raise Error("busy", "已有另一项模型下载，请先暂停。")
+            return job.control(data)
+
     def manage_key(self, data):
         # A copied value must never pass through tasks, diagnostics or the state poll.
         with self.lock:
@@ -370,9 +401,8 @@ class Studio:
             if action == "shutdown":
                 if self.service:
                     raise Error("busy", "请先停止本次启动的服务，再关闭 Studio。")
-                with self.download.lock:
-                    if self.download.worker and self.download.worker.is_alive():
-                        raise Error("busy", "请先暂停下载，再关闭 Studio。")
+                if self.download_running(self.download) or self.download_running(self.custom_download):
+                    raise Error("busy", "请先暂停下载，再关闭 Studio。")
                 self.closing = True
                 return task_id
             self.begin(task_id, action, data)
@@ -1224,9 +1254,10 @@ class Studio:
             raise
 
     def close(self):
-        self.download.stop.set()
         with self.lock:
             self.closing = True
+            self.download.stop.set()
+            self.custom_download.stop.set()
             observer, svc, worker = self.observer, self.service, self.worker
         if observer:
             observer.cancel()
@@ -1332,19 +1363,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == API + "/api-key":
                 return self.send(200, self.server.app.manage_key(data))
             if self.path == API + "/download":
-                app = self.server.app
-                if data.get("mode") == "inspect":
-                    info = app.download.control(data)
-                    if info.get("model_id") == native.FLASH:
-                        info["readiness"] = studio_recommend.flash_readiness(app.host, app.devices)
-                    else:
-                        info["qwen4"] = studio_recommend.qwen4_readiness(app.host, app.devices, variant=info["variant"])
-                else:
-                    with app.lock:
-                        if app.closing:
-                            raise Error("closing", "Studio 正在退出。")
-                        info = app.download.control(data)
-                return self.send(200, info)
+                return self.send(200, self.server.app.manage_download(data))
             task_id = self.server.app.submit(data)
         except Exception as exc:
             err = problem(exc)
@@ -1399,9 +1418,8 @@ class Server(ThreadingHTTPServer):
             with app.lock:
                 working = app.task and app.task["status"] == "running"
                 status = "WORK" if working else "SERVING" if app.service else "IDLE"
-                with app.download.lock:
-                    if app.download.worker and app.download.worker.is_alive():
-                        status = "DOWNLOAD"
+                if app.download_running(app.download) or app.download_running(app.custom_download):
+                    status = "DOWNLOAD"
             if status != self.desktop_status:
                 print("STATUS " + status, flush=True)
                 self.desktop_status = status

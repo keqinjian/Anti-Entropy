@@ -194,6 +194,36 @@ class UpdateTest(unittest.TestCase):
         self.package(split=True)
         self.assertTrue(update.install()["fresh"])
 
+    def test_download_layout_requires_modules_only_for_new_startup(self):
+        # A pre-downloader release remains valid regardless of its preview tag.
+        for name in (*update.REQUIRED, *(f"tools/{m}.py" for m in update.SPLIT_STUDIO_MODULES)):
+            path = self.target / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"placeholder")
+        server = self.target / "tools/studio_server.py"
+        server.write_text("from studio_plan import native\n", encoding="utf-8")
+        (self.target / "tools/observation.py").write_text(f'ENGINE = "{self.latest}"\n', encoding="utf-8")
+        self.assertTrue(update._valid(self.target, self.latest))
+        server.write_text("from studio_plan import native\nimport studio_custom_download\n", encoding="utf-8")
+        for module in update.DOWNLOAD_STUDIO_MODULES:
+            (self.target / "tools" / f"{module}.py").write_bytes(b"placeholder")
+        self.assertTrue(update._valid(self.target, self.latest))
+        for module in update.DOWNLOAD_STUDIO_MODULES:
+            path = self.target / "tools" / f"{module}.py"
+            with self.subTest(module=module):
+                path.unlink()
+                self.assertFalse(update._valid(self.target, self.latest))
+                path.touch()
+                self.assertFalse(update._valid(self.target, self.latest))
+                path.write_bytes(b"placeholder")
+
+    def test_downloader_archive_missing_catalog_is_not_published(self):
+        self.package(split=True, missing="tools/studio_catalog.py")
+        with self.assertRaisesRegex(ValueError, "缺少启动文件"):
+            update.install()
+        self.assertFalse(self.target.exists())
+        self.assertEqual(list(self.old.parent.iterdir()), [self.old])
+
     def test_split_layout_incomplete_prepared_directory_is_not_reused(self):
         self.package(split=True)
         update.install()

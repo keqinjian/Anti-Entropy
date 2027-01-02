@@ -117,9 +117,9 @@ nx.register('theme', (() => {
                 <p>定下明暗，铺好底色，挑一个主色，一套完整的配色就成形了。每一次点选，整个工作台都会即时呈现。</p></div>
             <div class="th-act">
                 <span class="tag" data-tone="${previewing ? 'warn' : 'ok'}">${previewing ? '预览中 · 未保存' : nx.palette() === 'custom' ? '已应用' : '未改动'}</span>
-                <div class="row"><button class="b ghost" data-th="guide" ${attr('disabled', tour > 0)}>使用引导</button>
-                    <button class="b" data-th="revert" ${attr('disabled', !previewing)}>放弃修改</button>
-                    <button class="b pri" data-th="save">${ic('check')} 保存并应用</button></div></div>`;
+                <div class="row"><button class="b ghost" id="th-guide-restart" data-th="guide" ${attr('disabled', tour > 0)}>使用引导</button>
+                    <button class="b" id="th-revert" data-th="revert" ${attr('disabled', !previewing)}>放弃修改</button>
+                    <button class="b pri" id="th-save" data-th="save">${ic('check')} 保存并应用</button></div></div>`;
     }
     function guide(n) {
         if (tour !== n) return '';
@@ -129,8 +129,8 @@ nx.register('theme', (() => {
                 <span class="th-pips">${GUIDE.map((_, i) => html`<i class="${i < n ? 'on' : ''}"></i>`)}</span></div>
             <h3>${title}</h3><p>${text}</p>
             ${last ? html`<p class="th-guide-end">满意了就点右上角「保存并应用」。没有保存就离开，界面会回到原来的样子。</p>` : ''}
-            <div class="row"><button class="b sm ${last ? 'pri' : 'ink'}" data-th="${last ? 'done' : 'next'}">${last ? '开始定制' : '下一步'}</button>
-                ${last ? '' : html`<button class="b sm ghost" data-th="done">跳过引导</button>`}</div></div>`;
+            <div class="row"><button class="b sm ${last ? 'pri' : 'ink'}" id="th-guide-next" data-th="${last ? 'done' : 'next'}">${last ? '开始定制' : '下一步'}</button>
+                ${last ? '' : html`<button class="b sm ghost" id="th-guide-skip" data-th="done">跳过引导</button>`}</div></div>`;
     }
     function step(n, title, body, hint = '') {
         return html`<div class="th-step ${tour === n ? 'is-focus' : ''}"><span class="th-n">${n}</span>
@@ -143,17 +143,17 @@ nx.register('theme', (() => {
         return html`<div class="ph"><span class="pi">01</span><h2>定制</h2><span class="en">TAILOR</span>
                 <div class="tools"><span class="th-read" data-tone="${fixed.length ? 'busy' : 'ok'}">${ic('check')} 可读性达标${fixed.length ? ' · ' + fixed.join('，') : ''}</span></div></div>
             ${step(1, '明暗', html`<div class="seg">${[['light', '浅色'], ['dark', '深色']].map(([id, name]) =>
-                html`<button data-mode="${id}" aria-pressed="${pick.mode === id}">${name}</button>`)}</div>`)}
-            ${step(2, '底色调', html`<div class="th-tones">${TONES.map(([id, name]) => html`<button data-tone-pick="${id}" aria-pressed="${pick.tone === id}">
+                html`<button id="th-mode-${id}" data-mode="${id}" aria-pressed="${pick.mode === id}">${name}</button>`)}</div>`)}
+            ${step(2, '底色调', html`<div class="th-tones">${TONES.map(([id, name]) => html`<button id="th-tone-${id}" data-tone-pick="${id}" aria-pressed="${pick.tone === id}">
                 <span style="background:${mode[id].bg}"><i style="background:${mode[id].panel}"></i><i style="background:${mode[id].ink}"></i></span>${name}</button>`)}</div>`)}
-            ${step(3, '主色', html`<div class="th-accents">${ACCENTS.map(([c, name]) => html`<button data-accent="${c}" aria-pressed="${pick.accent === c}" title="${name}" aria-label="${name}">
+            ${step(3, '主色', html`<div class="th-accents">${ACCENTS.map(([c, name]) => html`<button id="th-accent-${c.slice(1)}" data-accent="${c}" aria-pressed="${pick.accent === c}" title="${name}" aria-label="${name}">
                     <i style="background:${c}"></i><span>${name}</span></button>`)}
-                <label class="th-own" aria-pressed="${!curated}" title="自选颜色"><input type="color" data-own value="${pick.accent}" aria-label="自选主色">
+                <label class="th-own" aria-pressed="${!curated}" title="自选颜色"><input id="th-own" type="color" data-own value="${pick.accent}" aria-label="自选主色">
                     <i style="background:${curated ? 'transparent' : pick.accent}"></i><span>自选</span></label></div>`)}
             ${step(4, '细节', html`<div class="th-fine">
                 <div><span class="th-sub">底色染色</span><div class="seg th-tint">${TINTS.map(([name], i) =>
-                    html`<button data-tint="${i}" aria-pressed="${(pick.tint || 0) === i}">${name}</button>`)}</div></div>
-                <div><span class="th-sub">辅助色</span><div class="th-partners">${list.map((c, i) => html`<button data-alt="${i}" aria-pressed="${alt === i}"
+                    html`<button id="th-tint-${i}" data-tint="${i}" aria-pressed="${(pick.tint || 0) === i}">${name}</button>`)}</div></div>
+                <div><span class="th-sub">辅助色</span><div class="th-partners">${list.map((c, i) => html`<button id="th-alt-${i}" data-alt="${i}" aria-pressed="${alt === i}"
                     title="${i ? '辅助色 ' + (i + 1) : '自动搭配'}" aria-label="${i ? '辅助色 ' + (i + 1) : '自动搭配'}"><i style="background:${c}"></i>${i ? '' : html`<span>自动</span>`}</button>`)}</div></div>
                 </div>`, '可选')}`;
     }
@@ -172,12 +172,21 @@ nx.register('theme', (() => {
     }
     function draw() {
         if (!root || !pick) return;
+        const focused = root.contains(document.activeElement);
         write(root.querySelector('#th-head'), head());
         const panel = root.querySelector('#th-tailor');
         panel.classList.toggle('th-tour', tour > 0);
         write(panel, tailor());
+        // write() retains the active control by ID. If a guide/revert action
+        // disappears or becomes disabled, move only that lost cursor.
+        if (focused && !root.contains(document.activeElement) && !root.hidden)
+            (root.querySelector(tour ? '#th-guide-next' : '[data-mode][aria-pressed="true"]') || root.querySelector('#th-save'))?.focus({preventScroll:true});
     }
 
+    function scrollGuide() {
+        const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches || document.documentElement.dataset.fx === 'lite';
+        root.querySelector('.th-guide')?.scrollIntoView({block:'nearest', behavior:reduce ? 'auto' : 'smooth'});
+    }
     function mount(node) {
         root = node;
         root.innerHTML = esc(html`<div class="g"><section class="p dark c12 th-head" id="th-head"></section>
@@ -200,9 +209,9 @@ nx.register('theme', (() => {
             if (d.accent) { pick = {...pick, accent:d.accent, alt:0}; preview(); }
             if (d.tint) { pick = {...pick, tint:Number(d.tint)}; preview(); }
             if (d.alt) { pick = {...pick, alt:Number(d.alt)}; preview(); }
-            if (d.th === 'next') { tour = Math.min(GUIDE.length, tour + 1); draw(); root.querySelector('.th-guide')?.scrollIntoView({block:'nearest', behavior:'smooth'}); }
+            if (d.th === 'next') { tour = Math.min(GUIDE.length, tour + 1); draw(); scrollGuide(); }
             if (d.th === 'done') endTour();
-            if (d.th === 'guide') { tour = 1; draw(); root.querySelector('.th-guide')?.scrollIntoView({block:'nearest', behavior:'smooth'}); }
+            if (d.th === 'guide') { tour = 1; draw(); scrollGuide(); }
             if (d.th === 'save') save();
             if (d.th === 'revert') { leave(); enter(); }
         });

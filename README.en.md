@@ -30,7 +30,7 @@ If your build includes **`Update.cmd`**, double-click it to update. You can also
 
 To connect a client, open **运行 → API 接入** in Studio. Create a local key and copy the inference URL and model ID. The [DeepSeek Harness guide](docs/server.md#deepseek-harness-与控制台) walks you through reasoning levels and your first request.
 
-Start with **Qwen4 35B A3B**. On first launch, use the setup guide to download weights or select an existing directory. The default is UD-Q6_K_XL. For smaller VRAM budgets, [UD-IQ3_XXS](docs/preview.md#iq3) is a 26.84 GiB download with native MTP on a single GPU and one stream. The **?** button reopens the guide.
+Start with **Qwen4 35B A3B**. On first launch, use the setup guide to download weights or select an existing directory. The default is UD-Q6_K_XL. Known identical mirrors are ranked automatically and transfers can resume across them; manual source selection remains available. The free-form downloader also searches public Hugging Face and ModelScope repositories and saves explicitly selected, verified files without implying engine compatibility. For smaller VRAM budgets, [UD-IQ3_XXS](docs/preview.md#iq3) is a 26.84 GiB download with native MTP on a single GPU and one stream. The **?** button reopens the guide.
 
 For a manual download, put both [Unsloth UD-Q6_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c/UD-Q6_K_XL) GGUF shards in one directory. Together they occupy 48.63 GiB, including the Q8_0 embedding table. Select the directory under **Deploy** (部署) or drag it onto `Install.cmd`.
 

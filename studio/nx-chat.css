@@ -15,11 +15,9 @@
 #rt-main .chat {
     --inset: max(18px, (100% - 1000px) / 2);
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: auto minmax(126px, 1fr) auto;
+    grid-template-rows: min-content minmax(126px, 1fr) min-content;
     height: auto;
-    min-height: 410px;
-    height: max(410px, 100dvh - 274px);
-    overflow: auto;
+    min-height: max(410px, 100dvh - 274px);
 }
 #rt-main .ph { padding: 12px 18px; border-bottom: 1px solid var(--line) }
 #rt-topic .check { margin: 0; gap: 7px; font-size: 12px }
@@ -27,6 +25,7 @@
 #rt-topic .check span + span { border-left: 1px solid var(--line2); padding-left: 7px }
 #rt-thread {
     padding: 14px var(--inset);
+    contain: size;
     grid-template-columns: minmax(0, 1fr);
     gap: 26px;
     scroll-behavior: auto;
@@ -72,7 +71,7 @@
 }
 @media (max-width: 900px) {
     html:has(#v-runtime:not([hidden])) { --rt-bar-top: calc(var(--top-h) + 74px) }
-    #rt-main .chat { --inset: 12px; height: max(416px, 100dvh - 368px) }
+    #rt-main .chat { --inset: 12px; min-height: max(416px, 100dvh - 368px) }
     #rt-main .ph { padding: 9px 12px; gap: 6px }
     #rt-svc { grid-template-columns: auto minmax(0, 1fr); gap: 8px; padding: 10px 12px }
     #rt-svc .controls { grid-column: 1 / -1; max-width: none; gap: 4px }

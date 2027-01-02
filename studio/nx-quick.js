@@ -7,7 +7,7 @@ const nxQuick = (() => {
     const modes = {auto:'自动部署', custom:'指定资源', pro:'专业配置'};
     let mode = 'auto', choice, restored = false, lastSaved, dismissed;
     const professional = () => nx.view === 'deploy' && mode === 'pro';
-    const signature = nxDeploy.setupKey;
+    const signature = nxDeploy.draftKey;
     function restore(s) {
         if (restored || window.nxDemo?.active) return;
         restored = true;
@@ -85,6 +85,7 @@ const nxQuick = (() => {
     }
     function automatic(s) {
         const {weights, item, display:c, checked:verified} = target(s);
+        const stale = nxOpt.inventoryIssue(s);
         const cards = c.gpus.map(g => {
             const d = s.devices.find(d => d.gpu === g.gpu);
             if (d) return {device:d, label:'GPU '+g.gpu, fill:fmt.pct(g.vram_mib * 2**20,d.vram_bytes)};
@@ -101,7 +102,7 @@ const nxQuick = (() => {
                     '选择已有 GGUF，或准备模型权重。Studio 会检查分片、预览预算并启动本机服务。'}</div>
                 ${select(s,weights)}
                 <div class="nq-metrics">
-                    <span>${verified ? '已选显卡' : '预计使用'}<b>${cards.map(b => fmt.gpu(b.device)).join(' + ') || '未检测到显卡'}</b></span>
+                    <span>${stale ? '上次探测 · 预计选卡' : verified ? '已选显卡' : '预计使用'}<b>${cards.map(b => fmt.gpu(b.device)).join(' + ') || '未检测到显卡'}</b></span>
                     <span>CPU 上限<b>${c.cores} 核</b></span>
                     <span>内存上限<b>${fmt.mem(c.ram_mib*2**20)}</b></span>
                     ${weights ? html`<span>上下文 / 输出<b>${fmt.tokens(c.context)} / ${fmt.tokens(c.max_tokens)}</b></span>` : ''}
@@ -110,7 +111,7 @@ const nxQuick = (() => {
                 ${weights ? actions(s,false) : button('custom','先指定资源','deploy','sm ghost')}
                 ${feedback()}
             </div>
-            <div class="nq-graphic">${cards.length ? nxHw.stack(cards) : ''}<span>${s.devices.length} GPU 可见　/　${cards.length} 已选 · 显存限额</span></div>
+            <div class="nq-graphic">${cards.length ? nxHw.stack(cards) : ''}<span>${s.devices.length} GPU ${stale ? '上次探测' : '可见'}　/　${cards.length} 已选 · 显存限额</span></div>
         </section>`;
     }
     function render(s) {
@@ -155,6 +156,8 @@ const nxQuick = (() => {
         const b = e.target.closest('[data-q],[data-mode]');
         if (!b || !(root.contains(b) || b.closest('#nq-dock')) || !nx.state || lock()) return;
         const action = b.dataset.q;
+        if (['start','launch','preview'].includes(action) && nxOpt.inventoryIssue(nx.state))
+            return nx.notice(nxOpt.inventoryIssue(nx.state));
         if (b.dataset.mode) return show(b.dataset.mode);
         if (action in modes) return show(action);
         if (action === 'library') return nxModels.open();

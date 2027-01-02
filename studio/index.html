@@ -106,7 +106,7 @@
   <div class="nx-tools">
     <button id="nx-help" class="nx-iconbtn" title="新手引导" aria-label="新手引导" aria-controls="nx-guide" aria-expanded="false" hidden><b>?</b><span>新手引导</span></button>
     <button id="nx-link" class="nx-link" data-tone="muted" aria-haspopup="dialog"><i class="led"></i><span id="nx-link-text">正在连接</span></button>
-    <button id="nx-cmd" class="nx-iconbtn" title="指令面板 · Ctrl K" aria-label="指令面板"><svg class="ic" aria-hidden="true"><use href="#n-command"/></svg><kbd>Ctrl K</kbd></button>
+    <button id="nx-cmd" class="nx-iconbtn" aria-haspopup="dialog" title="指令面板 · Ctrl K" aria-label="指令面板"><svg class="ic" aria-hidden="true"><use href="#n-command"/></svg><kbd>Ctrl K</kbd></button>
     <button id="nx-fx" class="nx-iconbtn" aria-pressed="true"><svg class="ic" aria-hidden="true"><use href="#n-fx"/></svg><span id="nx-fx-label">完整</span></button>
     <button id="nx-palette" class="nx-iconbtn" title="配色" aria-label="配色" aria-haspopup="dialog"><svg class="ic" aria-hidden="true"><use href="#n-palette"/></svg></button>
     <button id="nx-refresh" class="nx-iconbtn" title="刷新状态" aria-label="刷新状态"><svg class="ic" aria-hidden="true"><use href="#n-refresh"/></svg></button>
@@ -143,8 +143,8 @@
 </dialog>
 
 <dialog id="nx-cmdk" aria-label="指令面板">
-  <div class="nx-cmdk-input"><span>&gt;</span><input id="nx-cmdk-q" placeholder="输入指令或页面名称" autocomplete="off" spellcheck="false" aria-controls="nx-cmdk-list"></div>
-  <ul id="nx-cmdk-list" role="listbox"></ul>
+  <div class="nx-cmdk-input"><span>&gt;</span><input id="nx-cmdk-q" role="combobox" aria-label="输入指令或页面名称" aria-autocomplete="list" aria-expanded="false" aria-controls="nx-cmdk-list" placeholder="输入指令或页面名称" autocomplete="off" spellcheck="false"></div>
+  <ul id="nx-cmdk-list" role="listbox" aria-label="可用指令"></ul>
   <div class="nx-cmdk-foot"><kbd>↑↓</kbd> 选择 <kbd>Enter</kbd> 执行 <kbd>Esc</kbd> 关闭</div>
 </dialog>
 </body>
