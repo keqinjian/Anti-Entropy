@@ -6,7 +6,9 @@ first visible non-whitespace content. Legacy first/last still track nonempty
 content. Decode is a usage-based estimate (completion tokens minus one) over
 the first-to-last content arrival span, not a per-token trace. Multiple tokens
 or events may arrive together. One observed content arrival, reasoning-bearing
-or tool-bearing responses have no comparable rate.
+or tool-bearing responses have no comparable rate. Failed or length-limited
+turns retain their observed evidence but never contribute comparative speed
+or a follow-up history.
 """
 import argparse
 import ast
@@ -91,6 +93,29 @@ def arrival_lines(response, start):
         yield pending, elapsed
 
 
+def checked_usage(usage, limit):
+    if not isinstance(usage, dict):
+        raise RuntimeError("invalid usage")
+    for key in ("completion_tokens", "prompt_tokens", "total_tokens"):
+        value = usage.get(key)
+        if type(value) is not int or value < 0:
+            raise RuntimeError(f"{key} must be a nonnegative integer")
+    tokens, prompt = usage["completion_tokens"], usage["prompt_tokens"]
+    if tokens > limit or usage["total_tokens"] != prompt + tokens:
+        raise RuntimeError("usage exceeds output limit or token totals disagree")
+    for key, field, cap in (("prompt_tokens_details", "cached_tokens", prompt),
+                            ("completion_tokens_details", "reasoning_tokens", tokens)):
+        details = usage.get(key)
+        if details is None:
+            continue
+        if not isinstance(details, dict):
+            raise RuntimeError(f"invalid {key}")
+        value = details.get(field, 0)
+        if type(value) is not int or not 0 <= value <= cap:
+            raise RuntimeError(f"invalid {field} count")
+    return bool((usage.get("completion_tokens_details") or {}).get("reasoning_tokens"))
+
+
 def turn(port, headers, model, history, limit):
     body = dict(model=model, messages=history, temperature=0, max_tokens=limit, stream=True,
                 stream_options=dict(include_usage=True), reasoning_effort="off",
@@ -100,59 +125,104 @@ def turn(port, headers, model, history, limit):
     usage = {}
     reasoning = tools = False
     start = perf_counter()
-    with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=180)) as conn:
-        conn.request("POST", "/v1/chat/completions", json.dumps(body), headers)
-        response = conn.getresponse()
-        if response.status != 200:
-            raise RuntimeError(f"chat/completions HTTP {response.status}")
-        for line, elapsed in arrival_lines(response, start):
-            if not line.startswith(b"data:"):
-                continue
-            data = line[5:].strip()
-            if data == b"[DONE]":
-                break
-            event = json.loads(data)
-            if "error" in event:
-                raise RuntimeError("server reported a stream error")
-            usage = event.get("usage") or usage
-            for choice in event.get("choices", []):
-                finish = choice.get("finish_reason") or finish
-                delta = choice.get("delta") or {}
-                thought = bool(delta.get("reasoning_content") or delta.get("reasoning"))
-                call = bool(delta.get("tool_calls") or delta.get("function_call"))
-                reasoning |= thought
-                tools |= call
-                content = delta.get("content")
-                if not (content or thought or call):
-                    continue  # Role, finish and usage events do not deliver model output.
-                if first_model is None:
-                    first_model = elapsed
-                if content:
-                    last = elapsed
-                    if first is None:
-                        first = elapsed
-                    if first_visible is None and content.strip():
-                        first_visible = elapsed
-                    chunks.append(content)
-        else:
-            raise EOFError("missing SSE terminator")
+    error = None
+    try:
+        with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=180)) as conn:
+            conn.request("POST", "/v1/chat/completions", json.dumps(body), headers)
+            response = conn.getresponse()
+            if response.status != 200:
+                raise RuntimeError(f"chat/completions HTTP {response.status}")
+            for line, elapsed in arrival_lines(response, start):
+                if not line.startswith(b"data:"):
+                    continue
+                data = line[5:].strip()
+                if data == b"[DONE]":
+                    break
+                event = json.loads(data)
+                if not isinstance(event, dict):
+                    raise RuntimeError("invalid stream event")
+                if "error" in event:
+                    raise RuntimeError("server reported a stream error")
+                if event.get("usage") is not None:
+                    reported = event["usage"]
+                    json.dumps(reported, ensure_ascii=False, allow_nan=False).encode()
+                    if usage and usage != reported:
+                        raise RuntimeError("conflicting usage")
+                    usage = reported
+                    reasoning |= checked_usage(usage, limit)
+                choices = event.get("choices", [])
+                if not isinstance(choices, list) or len(choices) > 1:
+                    raise RuntimeError("expected at most one stream choice")
+                for choice in choices:
+                    if (not isinstance(choice, dict) or type(choice.get("index")) is not int
+                            or choice["index"] != 0):
+                        raise RuntimeError("invalid stream choice index")
+                    prior_finish = finish
+                    terminal = choice.get("finish_reason")
+                    if terminal is not None:
+                        if not isinstance(terminal, str) or not terminal:
+                            raise RuntimeError("invalid finish reason")
+                        if finish is not None and terminal != finish:
+                            raise RuntimeError("conflicting finish reasons")
+                        finish = terminal
+                    delta = choice.get("delta")
+                    if delta is None:
+                        delta = {}
+                    if not isinstance(delta, dict):
+                        raise RuntimeError("invalid stream delta")
+                    content = delta.get("content")
+                    if content is not None and not isinstance(content, str):
+                        raise RuntimeError("invalid content delta")
+                    thought = bool(delta.get("reasoning_content") or delta.get("reasoning"))
+                    call = bool(delta.get("tool_calls") or delta.get("function_call"))
+                    if prior_finish is not None and (content or thought or call):
+                        raise RuntimeError("model output after finish")
+                    reasoning |= thought
+                    tools |= call
+                    if not (content or thought or call):
+                        continue  # Role, finish and usage events do not deliver model output.
+                    if first_model is None:
+                        first_model = elapsed
+                    if content:
+                        content.encode()  # Reject malformed escaped Unicode before retaining text.
+                        last = elapsed
+                        if first is None:
+                            first = elapsed
+                        if first_visible is None and content.strip():
+                            first_visible = elapsed
+                        chunks.append(content)
+            else:
+                raise EOFError("missing SSE terminator")
+    except (http.client.HTTPException, OSError, EOFError, RuntimeError, ValueError, TypeError, AttributeError) as exc:
+        if limit == 1:
+            raise
+        error = str(exc) if isinstance(exc, (EOFError, RuntimeError)) else type(exc).__name__
     wall = perf_counter() - start
+    if error is None:
+        if not usage:
+            error = "missing usage"
+        elif finish not in ("stop", "length", "tool_calls", "function_call"):
+            error = "missing or unexpected finish reason"
+        elif first_model is not None and usage["completion_tokens"] == 0:
+            error = "model output with zero completion_tokens"
+        elif first_model is None and finish == "stop" and usage["completion_tokens"] == 0:
+            error = "missing model output"
+        elif finish != "length" and tools != (finish in ("tool_calls", "function_call")):
+            error = "finish reason disagrees with tool output"
     if limit == 1:
+        if error:
+            raise RuntimeError(error)
         return
-    if first_model is None or not finish or not isinstance(usage, dict) or "completion_tokens" not in usage:
-        raise RuntimeError("missing model output, finish reason or usage")
-    tokens = usage["completion_tokens"]
-    if type(tokens) is not int or tokens < 0:
-        raise RuntimeError("completion_tokens must be a nonnegative integer")
-    reasoning |= bool((usage.get("completion_tokens_details") or {}).get("reasoning_tokens"))
-    tools |= finish in ("tool_calls", "function_call")
-    rate = ((tokens-1)/(last-first) if first_visible is not None and last > first and tokens > 1
-            and not (reasoning or tools) else None)
+    status = ("failed" if error else "truncated" if finish == "length" else "tool" if tools
+              else "no_visible" if first_visible is None else "completed")
+    tokens = usage.get("completion_tokens", 0) if isinstance(usage, dict) else 0
+    rate = ((tokens-1)/(last-first) if status == "completed" and finish == "stop"
+            and first_visible is not None and last > first and tokens > 1 and not (reasoning or tools) else None)
     text = "".join(chunks)
-    if first_visible is not None and not tools:
+    if status == "completed" and finish == "stop" and first_visible is not None:
         history.append(dict(role="assistant", content=text))
     return dict(first=first, last=last, first_model=first_model, first_visible=first_visible,
-                wall=wall, usage=usage, finish=finish, decode_tps=rate,
+                wall=wall, usage=usage, finish=finish, status=status, error=error, decode_tps=rate,
                 sha=hashlib.sha256(text.encode()).hexdigest(), nchars=len(text))
 
 
@@ -196,22 +266,28 @@ def main():
             rows.append(row)
             rate = row["decode_tps"]
             visible = row["first_visible"]
-            print(name, "model", round(1000*row["first_model"]), "ms",
+            model_time = row["first_model"]
+            print(name, "model", round(1000*model_time) if model_time is not None else "n/a", "ms",
                   "visible", round(1000*visible) if visible is not None else "n/a", "ms",
-                  round(rate, 1) if rate else "n/a", "tok/s", row["finish"], row["check"], flush=True)
+                  round(rate, 1) if rate else "n/a", "tok/s", row["status"], row["finish"], row["check"], flush=True)
             if not has_answer:
                 # No visible answer, or an unhandled tool call: do not invent
                 # an assistant turn simply to continue a multi-turn benchmark.
                 break
     speed = None
-    if rows and all(r["decode_tps"] for r in rows):
+    skipped = sum(map(len, tasks))-len(rows)
+    if rows and not skipped and all(r["decode_tps"] for r in rows):
         speed = sum(r["usage"]["completion_tokens"]-1 for r in rows)/sum(r["last"]-r["first"] for r in rows)
-    summary = dict(decode_tps=speed, wall_s=sum(r["wall"] for r in rows))
+    summary = dict(decode_tps=speed, wall_s=sum(r["wall"] for r in rows), skipped=skipped,
+                   **{status: sum(r["status"] == status for r in rows)
+                      for status in ("completed", "truncated", "tool", "no_visible", "failed")})
     scenario = hashlib.sha256(json.dumps(tasks).encode()).hexdigest()
     result = dict(label=args.label, model=args.model, suite=args.suite, scenario=scenario, summary=summary, records=rows)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf8")
     print(summary)
+    if summary["failed"]:
+        raise SystemExit(2)
 
 
 if __name__ == "__main__":
