@@ -112,3 +112,6 @@ some cases regress. Shared virtual CPU scheduling can amplify the benefit
 of reducing worker barriers. Retain the original path and validate on
 physical desktop/server hosts and real model routes before runtime
 integration.
+
+For local source-labelled route replay and matched-distribution synthetic
+fixtures, see [route-only replay](README-routed-expert-replay.md).
