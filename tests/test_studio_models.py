@@ -132,3 +132,166 @@ class LibraryTests(unittest.TestCase):
             finally:
                 resume.set()
             self.assertFalse(self.wait()["roots"])
+
+    def test_superseded_scan_does_not_inspect_removed_models(self):
+        old = self.folder
+        for i in range(8):
+            (old / f"old{i}.gguf").write_bytes(GGUF)
+        new = self.root / "new"
+        new.mkdir()
+        first = new / "latest.gguf"
+        first.write_bytes(GGUF)
+        started, resume = Event(), Event()
+        calls = []
+        check = models.doctor.weights_check
+
+        def record(path):
+            calls.append(path)
+            if path.parent == old and not started.is_set():
+                started.set()
+                if not resume.wait(10):
+                    raise AssertionError("test did not release the blocked model check")
+            return check(path)
+
+        with patch.object(models.doctor, "weights_check", side_effect=record):
+            self.library.control(dict(mode="add", path=str(old)))
+            try:
+                self.assertTrue(started.wait(5))
+                # Two edits while the first GGUF metadata check is active.
+                # The worker may finish this one check, but the other seven
+                # old models are no longer part of the requested inventory.
+                self.library.control(dict(mode="remove", previous=str(old)))
+                self.library.control(dict(mode="add", path=str(new)))
+                self.assertTrue(self.library.snapshot(IDLE)["scanning"])
+            finally:
+                resume.set()
+            item, = self.wait()["items"]
+        self.assertEqual(item["weights"], str(first))
+        self.assertTrue(item["ready"])
+        self.assertEqual([p.parent for p in calls], [old, new])
+
+    def test_superseded_walk_does_not_keep_enumerating_removed_directory(self):
+        old = self.folder
+        for i in range(8):
+            (old / f"old{i}.gguf").write_bytes(GGUF)
+        new = self.root / "new"
+        new.mkdir()
+        first = new / "latest.gguf"
+        first.write_bytes(GGUF)
+        started, resume = Event(), Event()
+        visited = []
+        closed = Event()
+        scandir = models.os.scandir
+
+        class BlockingDirectory:
+            def __init__(self):
+                self.entries = scandir(old)
+
+            def __enter__(self):
+                self.entries.__enter__()
+                return self.iterate()
+
+            def __exit__(self, *args):
+                try:
+                    return self.entries.__exit__(*args)
+                finally:
+                    closed.set()
+
+            def iterate(self):
+                for entry in self.entries:
+                    visited.append(entry.name)
+                    if len(visited) == 1:
+                        started.set()
+                        if not resume.wait(10):
+                            raise AssertionError("test did not release the blocked directory walk")
+                    yield entry
+
+        def blocking_scandir(path):
+            return BlockingDirectory() if path == old else scandir(path)
+
+        with patch.object(models.os, "scandir", side_effect=blocking_scandir):
+            self.library.control(dict(mode="add", path=str(old)))
+            try:
+                self.assertTrue(started.wait(5))
+                self.library.control(dict(mode="remove", previous=str(old)))
+                self.library.control(dict(mode="add", path=str(new)))
+                self.assertTrue(self.library.snapshot(IDLE)["scanning"])
+            finally:
+                resume.set()
+            item, = self.wait()["items"]
+        self.assertEqual(item["weights"], str(first))
+        self.assertTrue(item["ready"])
+        self.assertEqual(len(visited), 1)
+        self.assertTrue(closed.is_set())
+
+    def test_clearing_initial_input_during_final_check_clears_inventory(self):
+        first = self.folder / "initial.gguf"
+        first.write_bytes(GGUF)
+        started, resume = Event(), Event()
+        check = models.doctor.weights_check
+
+        def blocked(path):
+            started.set()
+            if not resume.wait(10):
+                raise AssertionError("test did not release the final model check")
+            return check(path)
+
+        with patch.object(models.doctor, "weights_check", side_effect=blocked):
+            self.library.open(str(first))
+            try:
+                self.assertTrue(started.wait(5))
+                self.library.open(None)
+                self.assertTrue(self.library.snapshot(IDLE)["scanning"])
+            finally:
+                resume.set()
+            self.assertEqual(self.wait()["items"], [])
+
+    def test_new_revision_cannot_publish_old_already_computed_view(self):
+        first = self.folder / "old.gguf"
+        first.write_bytes(GGUF)
+        ready, resume, second_started, second_resume = (Event() for _ in range(4))
+        scan = models.inventory
+
+        def gate(paths, *args):
+            if paths:
+                result = scan(paths, *args)
+                ready.set()
+                if not resume.wait(10):
+                    raise AssertionError("test did not release old publication")
+                return result
+            second_started.set()
+            if not second_resume.wait(10):
+                raise AssertionError("test did not release new scan")
+            return scan(paths, *args)
+
+        with patch.object(models, "inventory", side_effect=gate):
+            self.library.control(dict(mode="add", path=str(self.folder)))
+            try:
+                self.assertTrue(ready.wait(5))
+                self.library.control(dict(mode="remove", previous=str(self.folder)))
+                resume.set()
+                self.assertTrue(second_started.wait(5))
+                view = self.library.snapshot(IDLE)
+                self.assertTrue(view["scanning"])
+                self.assertEqual((view["roots"], view["items"]), ([], []))
+            finally:
+                resume.set()
+                second_resume.set()
+            self.assertEqual(self.wait()["items"], [])
+        self.assertIsNone(self.library.worker)
+
+    def test_failed_current_scan_publishes_error_and_next_scan_recovers(self):
+        first = self.folder / "model.gguf"
+        first.write_bytes(GGUF)
+        with patch.object(models, "inventory", side_effect=RuntimeError("fixture")):
+            self.library.control(dict(mode="add", path=str(self.folder)))
+            if worker := self.library.worker:
+                worker.join(3)
+            view = self.library.snapshot(IDLE)
+            self.assertFalse(view["scanning"])
+            self.assertIn("扫描未完成", view["issue"])
+            self.assertIsNone(self.library.worker)
+        self.library.control(dict(mode="scan"))
+        item, = self.wait()["items"]
+        self.assertEqual(item["weights"], str(first))
+        self.assertTrue(item["ready"])
