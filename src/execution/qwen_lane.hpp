@@ -11,7 +11,7 @@ enum class Boundary { generation, document };
 struct StageLane {
     cuda::Buffer state,prefix,prior,parked;
     Context layout;
-    cuda::Graph graph,verify[max_verify_rows],drafts[2][3]; // depth variant, committed pairs
+    cuda::Graph graph,verify[max_verify_rows],drafts[3][3]; // distance from max depth, committed pairs
     cuda::Graph device_only;
     std::unique_ptr<Mtp> mtp;
     uint64_t qsa_interval_rows=0;

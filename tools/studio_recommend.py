@@ -485,6 +485,10 @@ def recommend(host, devices, config, *, calibration=None, baseline=None, variant
                    ram_mib=min(base["ram_mib"], 26 * 1024), goal="decode",
                    inference=dict(model_id=native.QWEN, mtp="0", lookup=0))
     if iq3:
+        # Use the same history contract for all three quotes. Otherwise a
+        # 256K FP32 quote can evict the experts the caller planned to keep.
+        if config.get("kv_format") == "adaptive":
+            balanced["kv_format"] = economy["kv_format"] = "adaptive"
         # Keep the full GPU grant even in economy. Q6 bank sizes and host
         # direct-read costs are not valid for the mixed IQ3 expert layout.
         label = f"IQ3_XXS · 单卡 GPU {primary['gpu']}。"
@@ -536,8 +540,6 @@ def preview_iq3(offer, balanced, mode, preview, *, pin_limit=0):
             if not chosen:
                 options.update(mtp="engine", lookup=None)
                 chosen = preview(dict(cfg, inference=options))
-            if _regression(base, chosen.plan):
-                chosen = balanced
     else:
         chosen = balanced or preview(cfg)
     plan = chosen.plan
@@ -546,7 +548,7 @@ def preview_iq3(offer, balanced, mode, preview, *, pin_limit=0):
     cold = ceil(plan.get("host_weights", 0) / (1 << 20))
     if mode and pin_limit and cold and plan.get("matmul") == mode and not bunny_placement.resident(plan):
         target = cold + 512
-        budget = min(pin_limit, cfg["ram_mib"], target)
+        budget = min(pin_limit, cfg["ram_mib"])
         if budget >= max(512, cold):
             direct = _optional(dict(cfg, pinned_mib=budget, codec_policy="mapped",
                                     inference=dict(options, mtp="auto", lookup=0)), preview)
@@ -559,6 +561,13 @@ def preview_iq3(offer, balanced, mode, preview, *, pin_limit=0):
             room = min(cfg["ram_mib"], _pin_room(getattr(chosen, "host", {})))
             if target + 256 <= room:
                 offer = dict(offer, pin_offer=dict(ram_mib=cfg["ram_mib"], pinned_mib=target))
+    # A resident single-step baseline can hide the faster streamed pair.
+    # Keep the original fallback until the engine confirms GPU-side pulls.
+    if base and chosen is not balanced and _regression(base, plan):
+        pair = (not base.get("mtp_max") and plan.get("mtp_max") and plan.get("graph")
+                and plan.get("mapped_expert_bytes") and not plan.get("ssd_backing_bytes"))
+        if not pair:
+            chosen, plan = balanced, base
     note = f"IQ3_XXS · 单卡 GPU {chosen.config['gpus'][0]['gpu']}。" + _summary(plan)
     if plan.get("mapped_expert_bytes"):
         note += f'GPU 直读 {plan["mapped_expert_bytes"] / GIB:.2f} GiB 压缩专家，关闭原文查找。'

@@ -520,7 +520,7 @@ class Studio:
             lookup = base.get("qwen_lookup_limit", 15 if "lookup15" in self.features else 8)
         self.caps = dict(self.caps, model_id=model_id, **trials,
                          variant=base.get("variant") if qwen else None,
-                         kv_formats=["f32"] if iq3 else self.kv_formats(model_id),
+                         kv_formats=self.kv_formats(model_id),
                          qwen_stream_boost=stream_boost,
                          layout_trial=bool(q6 and "--stage-cut" in self.features
                                            and studio_partition.eligible(self.config, self.plan)),

@@ -48,7 +48,7 @@ struct StagePolicy {
 
         carry_pairs=owner && a.sm==89 && a.graph && r.batch_verify;
         draft_from_input=owner && r.mtp && r.sgemm && (mode==MatmulMode::progressive || guarded_prefill(mode));
-        const bool overlap=m.ampere_overlap(a.sm,r);
+        const bool overlap=m.overlap_verify(a.sm,r);
         progressive=r.adaptive_mtp && a.graph && !r.replay && whole &&
                     (overlap || (resident && (a.sm==89 || volta_decode)) ||
                      m.volta_stream(a.sm,mode,"AE_VOLTA_STREAM_MTP"));

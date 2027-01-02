@@ -431,6 +431,17 @@ struct Runtime::Impl::Sequence {
         if (cache && saved.document<=lease.matched) row.document=unsigned(saved.document);
         if (cache && lease.document) row.rewind_from=detail::Boundary::document;
         if (cache && lease.rewind) row.rewind=std::span(history).first(lease.matched);
+        // This lease owns both the private KV and its host snapshots. Failure
+        // invalidates the entire set through HistoryCommit.
+        saved.marks.retain(end);
+        const auto slots=cache?plan.summary.document_slots:0;
+        const auto targets=saved.marks.updates(unsigned(end),out.prompt_tokens,config.window,slots,saved.prompt.size());
+        auto mark=[&](size_t pos) {
+            for (unsigned i=0;i<slots;++i) if (targets.positions[i]==pos) {
+                session.document_mark(i,false);
+                saved.marks.positions[i]=unsigned(pos);
+            }
+        };
         detail::PromptCursor cursor{history,config.prefill_slice+1};
         const bool ahead=plan.summary.ple_mapping_bytes && !plan.summary.expert_h2d &&
                          (config.parallel==1 || session.interleaves());
@@ -486,6 +497,7 @@ struct Runtime::Impl::Sequence {
             if (cancelled()) return; // The last progress callback may have cancelled.
             if (cache) {
                 session.finish_prompt(row);
+                mark(end);
                 save();
                 saved.logits.assign(head.logits.begin(),head.logits.end());
             }
@@ -626,6 +638,14 @@ struct Runtime::Impl::Sequence {
                     initial=false;
                     if (!end) session.reset();
                     else if (end==saved.prompt.size()) session.prefix(true);
+                    else if (plan.summary.document_slots) {
+                        const auto& marks=saved.marks.positions;
+                        const auto it=std::find(marks.begin(),marks.end(),end);
+                        if (it!=marks.end()) {
+                            session.document_mark(unsigned(it-marks.begin()),true);
+                            out.document_prefix.restored_tokens=unsigned(end);
+                        }
+                    }
                 }
                 // Complete a split at its original boundary. No intermediate
                 // document checkpoint or extra cut when a writer arrives.
@@ -645,6 +665,13 @@ struct Runtime::Impl::Sequence {
                 }
                 const unsigned remaining=unsigned(history.size()-end);
                 unsigned limit=session.prefill_limit(tile,remaining,unsigned(end));
+                // A layer sweep may span multiple tiles. Stop at the nearest
+                // requested boundary so every layer has the same cursor.
+                if (end) mark(end);
+                for (unsigned i=0;i<slots;++i) {
+                    const auto at=targets.positions[i];
+                    if (at>end) limit=std::min(limit,at-unsigned(end));
+                }
                 // Yield per layer. With an active writer cap a reader turn
                 // at two ordinary full-depth slices of arithmetic.
                 if (pooled_pair && writer) limit=std::min(limit,2u*blocks*tile);
@@ -693,6 +720,10 @@ struct Runtime::Impl::Sequence {
         if (draws.ranked) candidates.resize(verify_rows(config));
         DraftDepth depth;
         const bool progressive=session.progressive_draft();
+        const bool third=plan.summary.mtp>config.mtp && device && !constrained && !visual && !project &&
+                         (r.sampling.temperature==0 || r.sampling.top_k==1);
+        const bool priced=config.mtp_cost && progressive && config.parallel==1 && !constrained &&
+                          !visual && !project && !engine.drafter.enabled();
         const bool use_history=config.adaptive_mtp && !progressive;
         const bool extend=detail::extend_pair(config) && plan.stages.size()==1 && plan.stages.front().graph &&
             plan.summary.resident==blocks && !config.replay && (progressive || !config.adaptive_mtp) &&
@@ -784,7 +815,7 @@ struct Runtime::Impl::Sequence {
                 out.generated.push_back(row.id);
                 continue;
             }
-            const auto limit=use_history?depth.next():config.mtp;
+            const auto limit=use_history ? depth.next() : third ? plan.summary.mtp : config.mtp;
             size_t proposals=visual?0:std::min<size_t>(limit,left-1);
             bool copied=false;
             if (!visual && config.lookup) {
@@ -795,6 +826,7 @@ struct Runtime::Impl::Sequence {
                     guess=prepared=engine.drafter.propose(session,schedule,history,left,true);
                 if (!guess.empty()) {
                     copied=true;
+                    if (out.draft_cost.yield.probes && guess.size()>2) guess=guess.first(2);
                     proposals=guess.size();
                     for (int id:guess) history.push_back(id);
                 }
@@ -808,9 +840,10 @@ struct Runtime::Impl::Sequence {
                 if (cache) session.checkpoint(row,unsigned(pos));
                 draft::PrefixConfidence confidence;
                 unsigned issued=0,native=0;
-                const auto started=drafted && config.adaptive_mtp ? Clock::now() : Clock::time_point{};
+                const bool timed=(drafted && config.adaptive_mtp) || (copied && priced);
+                const auto started=timed ? Clock::now() : Clock::time_point{};
                 if (drafted) {
-                    auto* cost=config.mtp_cost ? &out.draft_cost : nullptr;
+                    auto* cost=config.mtp_cost || third ? &out.draft_cost : nullptr;
                     if (cost && !progressive && proposals==2 && !cost->extend(1,confidence)) proposals=1;
                     history.resize(pos+1+proposals);
                     auto length=session.draft(std::span(history).last(proposals),history[pos],std::span(history).first(pos),cost);
@@ -819,7 +852,7 @@ struct Runtime::Impl::Sequence {
                     confidence=length.confidence;
                     proposals=native=length.retained;
                     history.resize(pos+1+proposals);
-                    if (extend && native==2) {
+                    if (extend && native==2 && !out.draft_cost.comparing) {
                         auto width=std::min<size_t>(config.lookup,left-1);
                         auto suffix=draft::DraftContinuation::propose(lookup,history,out.prompt_tokens,width,confidence.score);
                         for (int id:suffix) history.push_back(id);
@@ -876,8 +909,11 @@ struct Runtime::Impl::Sequence {
                 if (!prepared.empty())
                     schedule.observe(pos,matches,kept,price?ms(block_start):0);
                 else if (price && !copied) schedule.fallback(ms(block_start),kept);
-                if (drafted && config.adaptive_mtp)
-                    out.draft_cost.record(issued,native,hits,ms(started),confidence);
+                if (timed) {
+                    const double elapsed=ms(started);
+                    if (drafted) out.draft_cost.record(issued,native,hits,elapsed,confidence);
+                    if (priced) out.draft_cost.yield.observe(copied,rows,kept,elapsed);
+                }
                 if (copied) proposals_for_request.observe(history,std::span(out.generated).last(kept));
                 else if (use_history && !visual) depth.observe(unsigned(proposals),kept);
             });
@@ -910,7 +946,7 @@ struct Runtime::Impl::Sequence {
                 saved.checkpoint=row.checkpoint;
                 saved.document=row.document;
             }
-            out.document_prefix.retained_tokens=unsigned(saved.document);
+            out.document_prefix.retained_tokens=std::max(unsigned(saved.document),saved.marks.latest());
             return true;
         }
         return false;

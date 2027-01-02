@@ -167,12 +167,13 @@ public:
 
     // Ages are relative to the phase transition. The directory shares
     // neither a CPU pointer nor a model-sized copy of the weight bytes.
-    void export_rows(codec::PullMap map) const {
+    void export_rows(codec::PullMap map,unsigned keep_begin=0,unsigned keep_end=0) const {
         for (int slot=0;slot<int(list_.size());++slot) map.keys[slot]=list_[slot].key;
         for (int k=begin_*256;k<(begin_+depth_)*256;++k) {
             const auto& u=uses_[k];
             int age=int(std::min<uint64_t>(ticks_[k/256]-u.last,1u<<24));
-            map.shadow[k]=-1;
+            if (!keep_end || unsigned(map.shadow[k])-keep_begin>=keep_end-keep_begin)
+                map.shadow[k]=-1;
             map.entries[k]={index_[k],-age,u.frequency,u.bonus-float(age)};
         }
         map.state->rows=0;

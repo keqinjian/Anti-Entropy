@@ -239,6 +239,24 @@ class StudioManagerTest(unittest.TestCase):
         self.act("start", config=old, error="preview_required")
         self.service.assert_not_called()
 
+    def test_iq3_kv_is_manual_and_survives_local_restore(self):
+        self.preview.return_value = dict(FP32, variant="iq3_xxs")
+        self.act("plan", config=dict(self.config, kv_format="f32"))
+        self.assertEqual(self.app.caps["kv_formats"], ["f32", "adaptive"])
+        self.assertEqual(self.app.config["kv_format"], "f32")
+        self.assertFalse(self.app.caps["bunny"])
+
+        self.preview.return_value = dict(FP32, variant="iq3_xxs", kv_format="prefix8", kv_prefix_tokens=2048,
+                                         kv_i8_layers=10, kv_bytes=448 << 20)
+        self.act("plan", config=self.config)
+        cmd = self.preview.call_args.args[0]
+        self.assertEqual(cmd[cmd.index("--kv-format") + 1], "adaptive")
+        self.app.preset("save_config", dict(name="IQ3", config=self.app.config))
+        restored, _ = self.app.store.load("IQ3", [GPU])
+        self.assertEqual(restored["kv_format"], "adaptive")
+        self.probe.return_value = ([GPU], "--kv-format f32")
+        self.act("plan", config=restored, error="unsupported_kv")
+
     def test_v2_trial_activation_and_recovery(self):
         self.act("plan", config=self.config)
         self.assertFalse(self.app.caps["bunny_named"])

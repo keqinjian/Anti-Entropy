@@ -42,6 +42,51 @@ __device__ unsigned index_down(PullMap map,int base,int* tags) {
     return hits;
 }
 
+// The primary directory already marks this batch's hits. Rank a moving
+// window of loan slots with the same priorities, keeping hit sources live
+// until the gather. Only the first warp participates.
+__device__ unsigned ranked_exchanges(PullMap map,int* tags,int base,int per_layer,int rows,
+                                     int epoch,unsigned& loads) {
+    static_assert(PullMap::routes*PullMap::max_rows<=32);
+    auto& s=*map.state;
+    const int lane=threadIdx.x, head=s.hand;
+    const int id=lane<8*rows?s.pending[lane]:-1;
+    const int key=base+id;
+    const int x=id>=0?map.shadow[key]:-1;
+    const bool hit=unsigned(x)<unsigned(s.limit) && tags[x]==key;
+    const unsigned cold=__ballot_sync(0xffffffff,id>=0 && !hit);
+    const auto swaps=__popc(__ballot_sync(0xffffffff,hit));
+    loads=swaps+__popc(cold);
+    __shared__ int order[32];
+    if (cold) {
+        const int index=(head+lane)%s.limit,tag=tags[index];
+        float score=-1.e20f;
+        if (tag>=0 && map.shadow[tag]==index) {
+            const auto e=map.entries[tag];
+            // All current hits were promoted above. Protect their sources.
+            if (unsigned(tag-base)<unsigned(per_layer) && e.last>epoch) score=1.e20f;
+            else if (e.slot<0) score=e.priority;
+        }
+        int rank=0;
+        #pragma unroll
+        for (int i=0;i<32;++i) {
+            const float other=__shfl_sync(0xffffffff,score,i);
+            rank+=other<score || (other==score && i<lane);
+        }
+        order[rank]=index;
+    }
+    __syncwarp();
+    if (!lane && cold) s.hand=s.limit+(head+32)%s.limit;
+    if (id>=0) {
+        const int slot=hit?x:order[__popc(cold&((1u<<lane)-1))];
+        const int old=s.exchange[lane];
+        tags[slot]=old;
+        if (old>=0) map.shadow[old]=slot;
+        s.exchange[lane]=hit?slot:~slot;
+    }
+    return swaps;
+}
+
 // Eight warps sample disjoint victims. Entries selected earlier in this
 // batch and all current hits are protected. At most 24 of 32 can be busy.
 template<bool gates>
@@ -98,13 +143,21 @@ __global__ void lookup(PullMap map,int capacity,int base,int per_layer,const int
         }
         __syncthreads();
     }
-    if (!threadIdx.x) {
-        unsigned loads=0;
-        for (int i=0;i<8*rows;++i) loads+=map.state->pending[i]>=0;
-        auto& c=map.state->counters;
-        auto* tags=map.keys+capacity;
-        const unsigned swaps=loads && map.state->limit?
-            exchanges(*map.state,map.shadow,tags+map.state->down_slots,base,8*rows):0;
+    if (j) return;
+    auto& s=*map.state;
+    auto* tags=map.keys+capacity;
+    const int head=s.hand;
+    unsigned loads=0,swaps=0;
+    // One FIFO pass populates all tags. Only rank a full bank on a cold read.
+    if (payload && s.limit>=32 && head>=s.limit) {
+        swaps=ranked_exchanges(map,tags+s.down_slots,base,per_layer,rows,epoch,loads);
+    } else if (!lane) {
+        for (int i=0;i<8*rows;++i) loads+=s.pending[i]>=0;
+        if (loads && s.limit) swaps=exchanges(s,map.shadow,tags+s.down_slots,base,8*rows);
+        if (payload && s.limit>=32 && s.hand<head) s.hand+=s.limit;
+    }
+    if (!lane) {
+        auto& c=s.counters;
         c.swaps+=swaps;
         c.loads+=loads-swaps;
         if constexpr (!gates) {
@@ -121,27 +174,38 @@ __global__ void lookup(PullMap map,int capacity,int base,int per_layer,const int
     }
 }
 
+__device__ int loan_words(LoanLayout l,int p) {
+    const unsigned bytes=p==0?l.up:p==1?l.down-l.up:l.bytes-l.down;
+    return int(bytes/sizeof(uint4));
+}
+
 __device__ uint4* loan_address(const PullBank& bank,int x,int p) {
     const unsigned id=x>=0?x:~x;
+    const auto l=bank.loan;
+    const unsigned start=p==0?0:p==1?l.up:l.down;
     if (id<bank.work_slots)
-        return static_cast<uint4*>(bank.work)+(id*3+p)*(bank.span/sizeof(uint4));
+        return static_cast<uint4*>(bank.work)+(size_t(id)*l.bytes+start)/sizeof(uint4);
     const unsigned loan=id-bank.work_slots;
     auto end=(loan%bank.planes+1)*bank.plane_bytes;
-    auto offset=end-((loan/bank.planes+1)*3-p)*bank.span;
+    auto offset=end-size_t(loan/bank.planes+1)*l.bytes+start;
     return static_cast<uint4*>(bank.reserve)+offset/sizeof(uint4);
 }
 
 // The host owns the directory for file and pageable sources. Preserve all
 // victims on the DMA stream before any cold projections overwrite them.
-__global__ void evict(PullBank bank,SlotMoves moves) {
+template<bool restore>
+__global__ void move_slots(PullBank bank,SlotMoves moves) {
     const int slot=moves.dst[blockIdx.y], x=moves.exchange[blockIdx.y];
-    const int p=blockIdx.z, count=int(bank.span/sizeof(uint4));
-    auto* dst=static_cast<uint4*>(bank.memory)+(size_t(p)*bank.capacity+slot)*count;
+    const int p=blockIdx.z, count=loan_words(bank.loan,p);
+    auto* dst=static_cast<uint4*>(bank.memory)+(size_t(p)*bank.capacity+slot)*(bank.span/sizeof(uint4));
     auto* spare=loan_address(bank,x,p);
     for (int i=blockIdx.x*blockDim.x+threadIdx.x;i<count;i+=blockDim.x*gridDim.x) {
-        const auto prior=dst[i];
-        if (x>=0) dst[i]=spare[i];
-        spare[i]=prior;
+        if constexpr (restore) dst[i]=spare[i];
+        else {
+            const auto prior=dst[i];
+            if (x>=0) dst[i]=spare[i];
+            spare[i]=prior;
+        }
     }
 }
 
@@ -164,11 +228,11 @@ __global__ void gather_packed(PullMap map,int base,PullBank bank) {
         return;
     }
     // The displaced layer can be wider than the incoming projection.
-    // Preserve its full device stride, but never read host-side padding.
+    // Preserve this projection's widest payload, never host-side padding.
     const int x=map.state->exchange[blockIdx.y];
     auto* spare=loan_address(bank,x,p);
     if (x>=0) src=spare;
-    for (int i=first;i<int(bank.span/sizeof(uint4));i+=step) {
+    for (int i=first;i<loan_words(bank.loan,p);i+=step) {
         const auto prior=dst[i];
         if (i<width) dst[i]=src[i];
         spare[i]=prior;
@@ -338,7 +402,12 @@ void finish_gates(PullMap map,const GateTask* task,int* slots,float* gate,float*
 }
 
 void move_experts(PullBank bank,SlotMoves moves,int count,cudaStream_t stream) {
-    evict<<<dim3(24,count,3),256,0,stream>>>(bank,moves);
+    move_slots<false><<<dim3(24,count,3),256,0,stream>>>(bank,moves);
+    cuda::check(cudaGetLastError());
+}
+
+void restore_experts(PullBank bank,SlotMoves moves,int count,cudaStream_t stream) {
+    move_slots<true><<<dim3(24,count,3),256,0,stream>>>(bank,moves);
     cuda::check(cudaGetLastError());
 }
 

@@ -106,6 +106,8 @@ python tools/stq_launch.py ae_stq.exe "D:\Models\model.basalt" 1024 16384 --serv
 | `prefill` | 单卡从 4096 行开始，多卡从 1024 行开始，按显存和锁页预算降窗 | 512 |
 | `throughput` | 1024 行，优先多路合批 | 256 |
 
+Qwen4 的 `--mtp auto` 以 `--plan` 和服务报告的 `mtp_max` 为上限。SM86 或 SM120 单卡单路、Boost（guarded）、混合 IQ 全驻留且启用 CUDA 图时，若查找上限至少为 3、窗口至少为 8，可借用已有的四行验证空间。贪心纯文本生成按前两枚草稿的联合分数分组（0.80 至 0.95，或不低于 0.95），分别比较两步和三步每个提交词元的实测耗时。低于 0.80 沿用原策略。固定深度、成本调优档与拒绝回放保持原策略。
+
 Bonsai 2B 从 128 行开始，27B 从 512 行开始。带 NextN 的 27B 在单路 `balanced` 和 `decode` 下优先尝试 `--mtp auto --lookup 7`，不够放则尝试无草稿。多路使用主干合批。Bonsai 全系列使用原生三值投影。显式给定的窗口、切片、草稿和查找深度优先。可单独用 `--mtp 0`、`--lookup 0`、`--no-batch-decode` 和 `--no-sgemm` 关闭相应路径。普通 `reload` 沿用选定参数并重核预算。用 `--bunny-state` 启动时，重新加载还会读取该目录的活动方案。
 
 <a id="qwen-math"></a>

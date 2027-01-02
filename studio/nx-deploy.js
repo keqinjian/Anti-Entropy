@@ -521,7 +521,8 @@ const nxDeploy = (() => {
                     <button class="b sm" type="button" data-compare-pin>${grant ? '恢复原锁页上限' : '预览直读方案'}</button>
                 </div>` : ''}
                 <div class="dp-offer-grid">${rows.map(r => offerCard(r, r === preferred))}</div>
-                <p class="note">各方案按单路和 FP32 历史核算。${flash ? 'Flash Next 为实验性支持；本次比较仅是预算预览，不代表实测速度。' : ''}${rows.some(r => r.ok && nxOpt.mixed(r.config)) ?
+                <p class="note">${rows.some(r => r.ok && r.config.kv_format === 'adaptive') ?
+                    '已保留自适应 KV，历史精度按可用显存分配。' : '各方案按单路和 FP32 历史核算。'}${flash ? 'Flash Next 为实验性支持，速度请以实测为准。' : ''}${rows.some(r => r.ok && nxOpt.mixed(r.config)) ?
                     'Boost 使用混合精度预填，回答可能变化。' : ''}填入会替换表单里的高级设置，重新预览后才能启动。</p>`,
                 actions:[{label:'保留原设置'}, ...(preset ? [{label:'按原上限比较', run:() => unchanged() ? recommend() : retry()}] : [])]});
             $('nx-modal-body').onclick = event => {
@@ -947,6 +948,7 @@ const nxDeploy = (() => {
             plan.expert_cache_slots && ['专家缓存槽', fmt.num(plan.expert_cache_slots)],
             plan.projection_cache_bytes > 0 && ['投影缓存', fmt.mem(plan.projection_cache_bytes)],
             plan.mapped_expert_bytes > 0 && ['映射专家', fmt.mem(plan.mapped_expert_bytes)],
+            !replicas && plan.document_slots > 0 && ['回改快照', `${plan.document_slots} 份 · 主存 ${fmt.mem(plan.document_bytes)}`],
             plan.state_and_work_bytes > 0 && ['状态与工作区', fmt.mem(plan.state_and_work_bytes)],
             fmt.finite(plan.peak_pinned_bytes ?? plan.pinned_bytes) && ['锁页峰值', fmt.mem(plan.peak_pinned_bytes ?? plan.pinned_bytes)],
             ['每卡预留', fmt.mem(c.reserve_mib * 2**20)],
@@ -965,7 +967,10 @@ const nxDeploy = (() => {
                     <span class="tag">${strategy}</span></div>
                 <div class="row" id="dp-vram-summary" style="align-items:flex-end;gap:14px;margin-top:10px">
                     <span class="num xl">${fmt.gib(plan.vram_bytes)}<small>GiB</small></span>
-                    <span class="small muted" style="padding-bottom:10px">计划显存<br>限额合计 ${fmt.gib(limits)} GiB</span></div>
+                    <span class="small muted" style="padding-bottom:10px">计划显存<br>${!replicas && c.gpus.length === 1 &&
+                        plan.effective_vram_bytes > 0 && plan.effective_vram_bytes + 2**20 < limits
+                        ? `可用 ${fmt.gib(plan.effective_vram_bytes)} / 限额 ${fmt.gib(limits)} GiB`
+                        : `限额合计 ${fmt.gib(limits)} GiB`}</span></div>
                 ${layerMap(plan, s)}
                 <div class="lab" style="margin-top:18px">设备拓扑 · TOPOLOGY</div>
                 <div class="dp-topo">${topology(s, c, plan)}</div>
@@ -1046,7 +1051,7 @@ const nxDeploy = (() => {
                 <button type="button" class="b sm" data-opt="stage-auto" ${attr('disabled', busy)}>恢复自动分层</button>
             </div></div></div>` : '');
         write(root.querySelector('#dp-host'), `${s.host.physical_cores ?? '—'} 核 · 可用 ${fmt.gib(s.host.available_bytes)} GiB`);
-        const kvs = iq3 ? ['f32'] : caps.kv_formats || ['f32'], kvReason = nxOpt.kvIssue(c, id, caps), adaptive = c.kv_format === 'adaptive';
+        const kvs = caps.kv_formats || ['f32'], kvReason = nxOpt.kvIssue(c, id, caps), adaptive = c.kv_format === 'adaptive';
         root.querySelector('#dp-kv-wrap').hidden = kvs.length < 2 && !adaptive;
         write(root.querySelector('#dp-kv'), [...new Set(['f32', ...kvs, ...(adaptive ? ['adaptive'] : [])])].map(k => html`<option value="${k}" ${attr('disabled', k === 'adaptive' && !!kvReason && !adaptive)}>${
             k === 'f32' ? 'FP32 · 默认' : '允许自适应 KV · 实验'}</option>`));

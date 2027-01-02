@@ -4,6 +4,8 @@
 // to the corresponding Gate warps using the exhausted activation panel.
 namespace iq_gate {
 
+#include "codec/routed_iq_frag.cuh"
+
 template<int pairs,class Token>
 __device__ __forceinline__ void finish(float2* panel,const float2 (&sum)[pairs],Token token,
                                        float* y,const int* ids,int count,int row) {
@@ -113,6 +115,9 @@ __global__ __launch_bounds__(256,2) void pair(const Bank* gate,const Bank* up,
     __shared__ int4 codes[limbs][N][16];
     __shared__ Factors<N,8> factors;
     constexpr bool staged=std::is_same_v<Bank,IQ3P>;
+    constexpr bool direct=(__CUDA_ARCH__==1200 || __CUDA_ARCH__==860) &&
+                          (std::is_same_v<Bank,IQ3S> || std::is_same_v<Bank,IQ3XXS>);
+    __shared__ std::conditional_t<direct,Fragments<Bank>,int> strip;
     IQWarpTile* tiles=nullptr;
     Operand* operand=nullptr;
     if constexpr (predecoded) {
@@ -127,7 +132,11 @@ __global__ __launch_bounds__(256,2) void pair(const Bank* gate,const Bank* up,
     const int row=8*(4*blockIdx.x+warp%4);
     float acc[N/16][4]={};
     auto tile=[&](auto height) {
-        joint_product<2048,decltype(height)::value,staged>(w,row*2,x,scales,order,count,
+        if constexpr (direct) {
+            static_assert(sizeof(strip)+sizeof(codes)+sizeof(factors)<=48*1024);
+            strip.template product<decltype(height)::value>(w+row*8,x,scales,order,count,
+                                                            codes,acc,factors.x);
+        } else joint_product<2048,decltype(height)::value,staged>(w,row*2,x,scales,order,count,
                                                           codes,acc,nullptr,&factors,tiles,operand);
     };
     if (N==32 && count<=8) tile(std::integral_constant<int,8>{});

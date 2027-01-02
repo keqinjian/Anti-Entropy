@@ -45,6 +45,15 @@ DUPLICATE = {**HIGH, "requested_vram_mib": 8704}
 
 
 class BudgetBreakpointsTest(unittest.TestCase):
+    def test_native_grants(self):
+        item = deepcopy(MID)
+        for key in ("effective_vram_bytes", "effective_ram_bytes"):
+            item["plan"][key] = item.pop(key)
+        self.assertEqual(scan.scan([LOW, item]), scan.scan([LOW, MID]))
+        item["effective_vram_bytes"] = 8448 * MIB
+        with self.assertRaisesRegex(ValueError, "disagrees"):
+            scan.scan([LOW, item])
+
     def test_effective_budget_order_and_observed_changes(self):
         result = scan.scan([HIGH, LOW, MID])
         rows = result["observations"]

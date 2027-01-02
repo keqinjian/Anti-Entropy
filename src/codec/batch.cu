@@ -329,6 +329,26 @@ __device__ __forceinline__ void tile(const T* w, const float* x, float* y,
     }
 }
 
+// Coalesce a short projection into one read per Q8 row. Each warp
+// replays the same reduction for one token, avoiding a padded fourth dot.
+template<int K, int Channels>
+__global__ void short_q8(const Q8* w, const float* x, float* y, int rows) {
+    constexpr int width = Channels * (K / 32) * sizeof(Q8) / sizeof(int4);
+    __shared__ int4 cache[width];
+    const int lane = threadIdx.x, warp = threadIdx.y;
+    const auto* src = reinterpret_cast<const int4*>(w) + blockIdx.x * width;
+    for (int i = warp * 32 + lane; i < width; i += 32 * blockDim.y) cache[i] = src[i];
+    __syncthreads();
+    const int token = warp / Channels, j = warp % Channels;
+    const auto* b = reinterpret_cast<const Q8*>(cache) + j * (K / 32);
+    float sum = 0;
+    #pragma unroll 8
+    for (int i = lane; i < K; i += 32)
+        sum = fmaf(value(b, i), x[token * K + i], sum);
+    sum = warp_sum(sum);
+    if (!lane) y[token * rows + blockIdx.x * Channels + j] = sum;
+}
+
 // Tile across tokens as well as output channels. Qwen4's 8192 -> 260
 // projection otherwise launches just 17 blocks for a verification batch.
 template<int M, int N>
@@ -536,8 +556,8 @@ void multiply(Encoding type, const void* weights, const float* x, float* y,
             // Eight native blocks per channel. Fixed K lets short MTP
             // projections fold every activation offset at compile time.
             if (!offsets && cols == 2048 && rows >= 8192 && rows < 65536 &&
-                rows % (2 * warps) == 0 && (n == 2 || n == 3)) {
-                auto kernel = n == 2 ? small_dense<2,T,true> : small_dense<3,T,true>;
+                rows % (2 * warps) == 0 && n >= 2 && n <= 4) {
+                auto kernel = n == 2 ? small_dense<2,T,true> : n == 3 ? small_dense<3,T,true> : small_dense<4,T,true>;
                 kernel<<<rows / (2 * warps),dim3(32,warps),0,stream>>>(w,x,y,cols,rows,8);
                 return;
             }
@@ -552,7 +572,7 @@ void multiply(Encoding type, const void* weights, const float* x, float* y,
         }
         if (!offsets && n <= 4 && rows % 2 == 0 && cols % 32 == 0 &&
             (!q6 || (cols == 2048 && rows >= 65536) ||
-             (cols == 4096 && rows == 2048 && (n == 2 || n == 3)))) {
+             (cols == 4096 && rows == 2048 && n >= 2))) {
             if (n == 2) return launch_small<2>(w, x, y, cols, rows, stream);
             if (n == 3) return launch_small<3>(w, x, y, cols, rows, stream);
             return launch_small<4>(w, x, y, cols, rows, stream);
@@ -631,36 +651,50 @@ __global__ void k_panel(const Q5* w,Q5Panel* panel) {
     }
 }
 
+// Reuse each activation across adjacent channels as well as draft rows.
 // Keep the original affine codes, K order and FP32 accumulation. A binary16
 // scale times a six-bit gain and a five-bit code fits the FP32 significand.
 template<int N>
 __global__ void k_verify(const Q5Panel* __restrict__ w,const float* __restrict__ x,
                          float* __restrict__ y,int rows) {
-    const int lane=threadIdx.x,row=blockIdx.x*blockDim.y+threadIdx.y;
-    float sums[N]={};
-    #pragma unroll 2
+    const int lane=threadIdx.x, row=(blockIdx.x*blockDim.y+threadIdx.y)*2;
+    float sums[N][2]={};
+    #pragma unroll 1
     for (int b=0;b<8;++b) {
-        const auto& block=w[row*8+b];
-        const unsigned lo=block.lo[lane],hi=block.hi[lane];
+        unsigned lo[2],hi[2];
+        #pragma unroll
+        for (int j=0;j<2;++j) {
+            const auto& t=w[(row+j)*8+b];
+            lo[j]=t.lo[lane]; hi[j]=t.hi[lane];
+        }
         #pragma unroll
         for (int p=0;p<8;++p) {
-            const float2 f=block.factors[p];
-            const unsigned code=((lo>>(p*4))&15)+16*((hi>>p)&1);
-            const float weight=fmaf(float(code),f.x,f.y);
+            float v[N];
             #pragma unroll
-            for (int i=0;i<N;++i) sums[i]=fmaf(x[i*2048+b*256+32*p+lane],weight,sums[i]);
+            for (int i=0;i<N;++i) v[i]=x[i*2048+b*256+32*p+lane];
+            #pragma unroll
+            for (int j=0;j<2;++j) {
+                const float2 f=w[(row+j)*8+b].factors[p];
+                const unsigned code=((lo[j]>>(p*4))&15)+16*((hi[j]>>p)&1);
+                const float weight=fmaf(float(code),f.x,f.y);
+                #pragma unroll
+                for (int i=0;i<N;++i) sums[i][j]=fmaf(v[i],weight,sums[i][j]);
+            }
         }
     }
     #pragma unroll
     for (int i=0;i<N;++i) {
-        const float value=warp_sum(sums[i]);
-        if (!lane) y[i*rows+row]=value;
+        #pragma unroll
+        for (int j=0;j<2;++j) {
+            const float value=warp_sum(sums[i][j]);
+            if (!lane) y[i*rows+row+j]=value;
+        }
     }
 }
 } // namespace
 
 void verify_q6_output(const void* w,const float* x,float* y,int n,cudaStream_t stream) {
-    auto kernel=n==2 ? q6_output<2> : q6_output<3>;
+    auto kernel=n==2 ? q6_output<2> : n==3 ? q6_output<3> : q6_output<4>;
     kernel<<<2048/warps,dim3(32,warps),0,stream>>>(static_cast<const Q6*>(w),x,y);
 }
 
@@ -669,8 +703,8 @@ void cache_q5(const void* w,void* dst,int rows,cudaStream_t stream) {
 }
 
 void verify_q5(const void* panel,const float* x,float* y,int rows,int n,cudaStream_t stream) {
-    auto kernel=n==3 ? k_verify<3> : n==2 ? k_verify<2> : k_verify<1>;
-    kernel<<<rows/4,dim3(32,4),0,stream>>>(static_cast<const Q5Panel*>(panel),x,y,rows);
+    auto kernel=n==4 ? k_verify<4> : n==3 ? k_verify<3> : n==2 ? k_verify<2> : k_verify<1>;
+    kernel<<<rows/8,dim3(32,4),0,stream>>>(static_cast<const Q5Panel*>(panel),x,y,rows);
 }
 
 void pack_q8_tiles(void* weights, int count, cudaStream_t stream) {
@@ -779,6 +813,15 @@ void joint_router(const void* router, const void* gate, const float* x, float* s
                   float* shared_score, int n, cudaStream_t stream) {
     joint_scores<<<257, dim3(32, n), 0, stream>>>(static_cast<const float*>(router),
         static_cast<const float*>(gate), x, scores, shared_score);
+}
+
+void verify_q8(const void* weights, const float* x, float* y,
+               int cols, int rows, int n, cudaStream_t stream) {
+    const auto* w = static_cast<const Q8*>(weights);
+    if (cols == 2048)
+        short_q8<2048, 1><<<rows, dim3(32, n), 0, stream>>>(w, x, y, rows);
+    else
+        short_q8<512, 2><<<rows / 2, dim3(32, 2 * n), 0, stream>>>(w, x, y, rows);
 }
 
 void matmul(Encoding type, const void* weights, const float* x, float* y,

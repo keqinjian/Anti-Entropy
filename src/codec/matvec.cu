@@ -205,7 +205,8 @@ __device__ __forceinline__ void mix_gates(float (&gate)[4 * N], const float* nor
 // A warp shares each up weight across N requests and each activation
 // across the four gates. Lane j*N+t gets the gate for request t after
 // reduction. Shuffle values in channel order to preserve the FP32 FMAs.
-template<int N, HcInput layout = HcInput::normal>
+// Three packed tokens use four shuffle slots but only three dot products.
+template<int N, HcInput layout = HcInput::normal, int active = N>
 __global__ void hc_mix(const Q8* up, const float* normal, const float* low, float* x,
                        int pitch, int n) {
     if constexpr (layout == HcInput::tiled) {
@@ -215,8 +216,6 @@ __global__ void hc_mix(const Q8* up, const float* normal, const float* low, floa
         x += first * 2048;
         n = min(N, n - first);
     }
-    // Three packed tokens use four shuffle slots but only three dot products.
-    constexpr int active = layout == HcInput::packed && N == 4 ? 3 : N;
     if constexpr (layout == HcInput::packed) n = active;
     constexpr bool short_up = layout == HcInput::packed && (N == 2 || N == 4);
     const int row = blockIdx.x * warps + threadIdx.y, lane = threadIdx.x;
@@ -262,6 +261,36 @@ __global__ void verify_output(const Q8x4* __restrict__ w, const float4* __restri
     constexpr int cached = N == 4 ? 3 : N;
     __shared__ float4 cache[cached * 1024];
     verify_channels<N, 4096, 16, cached>(w, input, y, 2048, cache);
+}
+
+// Each pair of rows is read once, then shared by all verification tokens.
+// Preserve the GGUF row pitch and the original 32-lane reduction.
+template<int N>
+__global__ void shared_pair(const Q8* gate, const Q8* up, const float* x, float* hidden) {
+    constexpr int vectors = 2 * 64 * sizeof(Q8) / sizeof(int4);
+    __shared__ int4 g[vectors], u[vectors];
+    const int lane = threadIdx.x, warp = threadIdx.y;
+    const auto* left = reinterpret_cast<const int4*>(gate) + blockIdx.x * vectors;
+    const auto* right = reinterpret_cast<const int4*>(up) + blockIdx.x * vectors;
+    for (int i = 32 * warp + lane; i < vectors; i += 64 * N) {
+        g[i] = left[i];
+        u[i] = right[i];
+    }
+    __syncthreads();
+    const int token = warp / 2, side = warp % 2;
+    const auto* a = reinterpret_cast<const Q8*>(g) + side * 64;
+    const auto* b = reinterpret_cast<const Q8*>(u) + side * 64;
+    float l = 0, r = 0;
+    #pragma unroll 8
+    for (int j = 0; j < 64; ++j) {
+        const int i = j * 32 + lane;
+        const float v = x[token * 2048 + i];
+        l = fmaf(value(a, i), v, l);
+        r = fmaf(value(b, i), v, r);
+    }
+    l = warp_sum(l);
+    r = warp_sum(r);
+    if (!lane) hidden[token * 512 + 2 * blockIdx.x + side] = l * sigmoid(l) * r;
 }
 
 __global__ void shared_swiglu(const Q8* gate, const Q8* up, const float* x, float* hidden) {
@@ -491,11 +520,11 @@ void mix_q8_packed(const void* down, const void* up, const float* normal, float*
                    float* x, int rows, cudaStream_t stream, int n, int candidate, const void* panel, float* packed) {
     const bool short_hc = rows == 260 && (n == 2 || n == 3);
     const bool split_k = candidate == hc_candidate::split8 && (short_hc || (n == 8 && rows == 260));
-    if (short_hc && panel && packed && candidate == hc_candidate::automatic) {
+    if (rows == 260 && n >= 2 && n <= 4 && panel && packed && candidate == hc_candidate::automatic) {
         const auto* bank = static_cast<const hc_verify::Stripe*>(panel);
-        auto project = n == 2 ? hc_verify::down<2> : hc_verify::down<3>;
+        auto project = n == 2 ? hc_verify::down<2> : n == 3 ? hc_verify::down<3> : hc_verify::down<4>;
         project<<<rows, dim3(32, n + 1), 0, stream>>>(bank, reinterpret_cast<const float4*>(normal), low, packed);
-        auto mix = n == 2 ? hc_verify::up<2> : hc_verify::up<3>;
+        auto mix = n == 2 ? hc_verify::up<2> : n == 3 ? hc_verify::up<3> : hc_verify::up<4>;
         mix<<<2048 / warps, dim3(32, warps), 0, stream>>>(
             bank + hc_verify::down_rows, normal, reinterpret_cast<const float4*>(packed), x);
         return;
@@ -521,8 +550,8 @@ void mix_q8_packed(const void* down, const void* up, const float* normal, float*
         auto project = short_hc && candidate == hc_candidate::unrolled ? hc_low<true, 16> : hc_low<true>;
         project<<<rows, 32 * warps, 0, stream>>>(static_cast<const Q8*>(down), normal, low, n, up);
     }
-    auto launch = n == 2 ? hc_mix<2, HcInput::packed> : n == 3 ? hc_mix<4, HcInput::packed>
-                                                              : hc_mix<8, HcInput::packed>;
+    auto launch = n == 2 ? hc_mix<2, HcInput::packed> : n == 3 ? hc_mix<4, HcInput::packed, 3>
+                : n == 4 ? hc_mix<4, HcInput::packed> : hc_mix<8, HcInput::packed>;
     launch<<<2048 / warps, dim3(32, warps), 0, stream>>>(
         static_cast<const Q8*>(up), normal, low, x, rows, n);
 }
@@ -537,6 +566,12 @@ bool verify_q8_output(const void* weights, const float* x, float* y, cudaStream_
 
 void gate_up_q8(const void* gate, const void* up, const float* x, float* hidden,
                 cudaStream_t stream, int n) {
+    if (n >= 2 && n <= 4) {
+        auto kernel = n == 2 ? shared_pair<2> : n == 3 ? shared_pair<3> : shared_pair<4>;
+        kernel<<<256, dim3(32, 2 * n), 0, stream>>>(
+            static_cast<const Q8*>(gate), static_cast<const Q8*>(up), x, hidden);
+        return;
+    }
     shared_swiglu<<<dim3(512 / warps, n), dim3(32, warps), 0, stream>>>(
         static_cast<const Q8*>(gate), static_cast<const Q8*>(up), x, hidden);
 }

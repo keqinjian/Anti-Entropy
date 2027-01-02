@@ -119,11 +119,24 @@ __device__ __forceinline__ float accumulate4(float dot, float4 c, float4 x) {
     return fmaf(c.w, x.w, dot);
 }
 
-template<class T, bool gate, int hits>
+#if __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 860
+#include "codec/routed_iq_verify.cuh"
+#endif
+
+template<class T, bool gate, int hits, bool resident>
 __device__ __forceinline__ void pair(const T* w, const T* up, const float* x, float* y,
                                      const int (&order)[4], int count) {
     constexpr int cols = gate ? 2048 : 512, rows = gate ? 512 : 2048;
     const int lane = threadIdx.x;
+#if __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 860
+    [[maybe_unused]] uint2 headers;
+    if constexpr (resident) {
+        const int offset = 16 * threadIdx.y;
+        auto& stripe = VerifyStripe::storage();
+        stripe.fetch(w - offset, up - offset);
+        headers = stripe.header();
+    }
+#endif
     float a[hits][2] = {};
     [[maybe_unused]] float b[hits][2] = {};
     #pragma unroll 1
@@ -135,8 +148,17 @@ __device__ __forceinline__ void pair(const T* w, const T* up, const float* x, fl
             #pragma unroll
             for (int r = 0; r < 2; ++r) {
                 const int k = j + r * (cols / 256);
-                g[r] = quartet(w[k], h);
-                if constexpr (gate) u[r] = quartet(up[k], h);
+#if __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 860
+                if constexpr (resident) {
+                    const auto& stripe = VerifyStripe::storage();
+                    g[r] = stripe.read(0,k,h,headers);
+                    u[r] = stripe.read(1,k,h,headers);
+                } else
+#endif
+                {
+                    g[r] = quartet(w[k], h);
+                    if constexpr (gate) u[r] = quartet(up[k], h);
+                }
             }
             #pragma unroll
             for (int i = 0; i < hits; ++i) {
@@ -209,16 +231,25 @@ __device__ __forceinline__ void down_pair(const T* w, const float* x, float* y,
     }
 }
 
-template<class T, bool gate, bool pairs>
-__global__ void verify(const unsigned char* w, const unsigned char* u, const float* x, float* y,
-                       const Routes* top, const int* slots, int stride, bool join) {
+// The four-hit path sets register usage even for a single hit. Keep six
+// 128-thread blocks resident per SM for paired Gate + Up. IQ3_S needs
+// room for the sign and high-bit gathers and spills at six blocks.
+template<class T, bool gate, bool pairs, bool resident = false>
+__global__
+#if __CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 890
+__launch_bounds__(gate && pairs ? 128 : 0, gate && pairs ? (std::is_same_v<T, IQ3S> ? 5 : 6) : 0)
+#elif __CUDA_ARCH__ == 1200
+__launch_bounds__(resident ? 128 : 0, resident ? 5 : 0)
+#endif
+void verify(const unsigned char* w, const unsigned char* u, const float* x, float* y,
+            const Routes* top, const int* slots, int stride, bool join) {
     int expert, order[4];
-    const int count = join ? window_order(top, expert, order)
+    const int count = !resident && join ? window_order(top, expert, order)
                            : direct_order(top, expert, order, blockIdx.y & ~31u);
     if (!count) return;
     // The one-row cache uploads eight slots in rank order. Batches use
     // the reverse map indexed by the original expert id.
-    const int slot = slots ? slots[gridDim.y == 8 ? blockIdx.y : expert] : expert;
+    const int slot = !resident && slots ? slots[gridDim.y == 8 ? blockIdx.y : expert] : expert;
     if (slot < 0) return;
     const int row = (pairs ? 2 : 1) * (blockIdx.x * blockDim.y + threadIdx.y);
     const size_t offset = size_t(slot) * stride + row * (gate ? 8 : 2) * sizeof(T);
@@ -229,7 +260,7 @@ __global__ void verify(const unsigned char* w, const unsigned char* u, const flo
         if constexpr (!pairs) apply<T,gate,n>(bank, up, x, y + row, order, count);
         else if constexpr (std::is_same_v<T,IQ4XS> || std::is_same_v<T,Q4>)
             down_pair<T,n>(bank, x, y + row, order, count);
-        else pair<T,gate,n>(bank, up, x, y + row, order, count);
+        else pair<T,gate,n,resident>(bank, up, x, y + row, order, count);
     };
     if (count == 1) dot(std::integral_constant<int,1>{});
     else if (count == 2) dot(std::integral_constant<int,2>{});
@@ -327,6 +358,9 @@ void direct_iq(Encoding type, const void* weights, const void* up, const float* 
         constexpr bool gate = decltype(fused)::value;
         const int stride = slot_bytes ? slot_bytes : 4096 * int(sizeof(T));
         auto kernel = quartets ? iq::verify<T,gate,true> : iq::verify<T,gate,false>;
+        if constexpr (gate && std::is_same_v<T,detail::IQ3S>)
+            if (quartets && n>=2 && n<=4 && !slots && !slot_bytes)
+                kernel = iq::verify<T,true,true,true>;
         const int channels = quartets ? 8 : 4;
         const dim3 grid((gate ? 512 : 2048) / channels, 8 * n);
         kernel<<<grid, dim3(32,4), 0, stream>>>(

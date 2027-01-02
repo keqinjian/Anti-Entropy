@@ -17,6 +17,8 @@ struct SweepSpace {
     unsigned pitch=512; // physical words per token in one K or V bank
     // Reserve the exact prefix permanently. Reclaim only regular tail rows.
     size_t extra=0;
+    size_t projection_bytes=expert_bytes;
+    size_t loan_bytes=3*projection_bytes;
     constexpr size_t bytes() const { return (size_t(capacity)*pitch+extra)*sizeof(float); }
 
     // A residual row need not span an integral number of KV rows. Round
@@ -27,15 +29,18 @@ struct SweepSpace {
     }
 
     // Whole slots in the decode view precede the retractable K/V tail.
-    static constexpr unsigned loans(unsigned capacity,unsigned end,unsigned work=0,unsigned planes=plane_count({}),
-                                    unsigned words=512,size_t span=expert_bytes) {
-        const auto count=work+free_bytes(capacity,end,words)/(3*span)*planes;
+    static constexpr unsigned loan_count(size_t free,unsigned planes,unsigned work,size_t stride) {
+        const auto count=work+free/stride*planes;
         // In the worst case every requested expert needs a different slot.
         return count>=codec::PullMap::routes*codec::PullMap::max_rows ?
             unsigned(std::min<size_t>(count,blocks*256)):0;
     }
+    static constexpr unsigned loans(unsigned capacity,unsigned end,unsigned work=0,unsigned planes=plane_count({}),
+                                    unsigned words=512,size_t span=expert_bytes) {
+        return loan_count(free_bytes(capacity,end,words),planes,work,3*span);
+    }
     constexpr unsigned lend(unsigned end,unsigned work) const {
-        return loans(capacity,end,work,planes,pitch);
+        return loan_count(free_bytes(capacity,end,pitch),planes,work,loan_bytes);
     }
     constexpr unsigned tail(unsigned end,unsigned tile) const {
         return unsigned(free_bytes(capacity,end,pitch)/(tile*row))*planes;
@@ -49,15 +54,35 @@ struct SweepSpace {
         const auto per_bank=((rows-1)/tile+2)/3;
         return 256+unsigned((per_bank*row*tile+expert_bytes-1)/expert_bytes);
     }
-    unsigned limit(unsigned start,unsigned remaining,unsigned tile) const {
-        const unsigned banks=3*unsigned((slots-256)*expert_bytes/(tile*row));
+    constexpr unsigned whole(unsigned end,unsigned tile) const {
+        return 1+tail(end,tile)+3*unsigned((slots-256)*projection_bytes/(tile*row));
+    }
+
+    // One pitched copy scatters a tile across equally spaced K/V planes.
+    // This needs backing for every tile because the workspace stages each
+    // transfer. Prefer direct views whenever they can hold the same sweep.
+    constexpr unsigned stripes(unsigned end,unsigned tile,unsigned count) const {
+        if (count<=whole(end,tile)) return 0;
+        const auto free=free_bytes(capacity,end,pitch);
+        for (unsigned parts=2;parts<=planes && tile%parts==0;parts*=2) {
+            const auto piece=tile*row/parts;
+            if ((planes/parts)*(free/piece)>=count) return parts;
+        }
+        return 0;
+    }
+    constexpr size_t stripe_offset(unsigned i,unsigned tile,unsigned parts) const {
+        const unsigned groups=planes/parts;
+        return ((i%groups*parts+1)*bytes()-(i/groups+1)*(tile*row/parts))/sizeof(float);
+    }
+
+    unsigned limit(unsigned start,unsigned remaining,unsigned tile,bool split=false) const {
         // End of live KV increases with sweep size. Find the last full
         // tile that fits without changing the requested arithmetic shape.
         unsigned lo=1, hi=(remaining+tile-1)/tile;
         while (lo<hi) {
             const unsigned mid=(lo+hi+1)/2;
             const unsigned end=start+std::min(mid*tile,remaining);
-            if (mid-1<=banks+tail(end,tile)) lo=mid;
+            if (mid<=whole(end,tile) || (split && stripes(end,tile,mid))) lo=mid;
             else hi=mid-1;
         }
         return lo*tile;

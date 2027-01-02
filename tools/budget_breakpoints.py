@@ -68,6 +68,13 @@ def fixed_settings(args):
 
 
 def plan_point(point):
+    if isinstance(point, dict) and isinstance(point.get("plan"), dict):
+        point = point.copy()
+        for key in ("effective_vram_bytes", "effective_ram_bytes"):
+            if key in point["plan"]:
+                value = natural(point["plan"][key], key, 1)
+                if point.setdefault(key, value) != value:
+                    raise ValueError(f"{key} disagrees with native plan")
     if (not isinstance(point, dict) or point.get("format") != POINT_FORMAT
             or set(point) != {"format", "identity", "fixed_args", "requested_vram_mib",
                               "effective_vram_bytes", "effective_ram_bytes", "plan"}):

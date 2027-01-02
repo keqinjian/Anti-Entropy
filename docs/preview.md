@@ -70,7 +70,7 @@
 
 「一键下载」中切换到 **UD-IQ3_XXS**。两片共 26.84 GiB，包含 40 层主干、原生 MTP 和 10.73 GiB 的 IQ4_NL 分层嵌入表。可从 [Hugging Face](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda/UD-IQ3_XXS) 或 [ModelScope](https://modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF) 获取。ModelScope 对应版本为 `4f337fc72572913dbcadce9390076d255c6586e0`。与 Q6 分目录存放。
 
-选择一张显卡、一路会话和 FP32 KV。先比较「速度优先」与「均衡」。低锁页预算使用普通上传，授权足够且需要分层时可由 GPU 直接读取主存中的压缩专家。直读时用自动 MTP、关闭原文查找。Studio 支持硬件标定、预算预览和推荐。Q6 的调优方案、观测站标准分数与 IQ3 分开。
+选择一张显卡、一路会话，先比较「速度优先」与「均衡」。历史缓存默认使用 FP32。长文挤占专家空间时，可在「历史精度」选择自适应，再用自己的任务核对答案与速度。低锁页预算使用普通上传，额度足够时 GPU 可以直接读取主存中的压缩专家。直读时用自动 MTP、关闭原文查找。Studio 支持硬件标定、预算预览和推荐。Q6 的调优方案、观测站标准分数与 IQ3 分开。
 
 命令行可将下列 `--plan` 去掉启动服务。按实际显卡编号和可用内存修改额度。
 

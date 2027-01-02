@@ -3,6 +3,30 @@
 #include <stdexcept>
 
 namespace {
+void pull_window_choice() {
+    using namespace ae::qwen;
+    Plan base{};
+    base.window=1024;
+    base.mapped_weights=1;
+    base.graph=true;
+    base.kv_prefix8=true;
+    base.document_slots=4;
+    base.expert_cache_bytes=500;
+    base.expert_full_bytes=40*10;
+    Plan wide=base;
+    wide.window=4096;
+    wide.expert_cache_bytes=400;
+    wide.expert_work_bytes=90;
+    if (!prefer_pull_window(base,wide)) throw std::runtime_error("missed reclaimable workspace");
+    auto reject=[&](const Plan& p) {
+        if (prefer_pull_window(base,p)) throw std::runtime_error("unpriced window regression");
+    };
+    auto trial=wide; --trial.expert_work_bytes; reject(trial);
+    trial=wide; trial.kv_prefix8=false; reject(trial);
+    trial=wide; --trial.document_slots; reject(trial);
+    trial=wide; trial.graph=false; reject(trial);
+}
+
 void prompt_window_choice() {
     using namespace ae::qwen;
     Request r;
@@ -78,6 +102,7 @@ void prompt_window_choice() {
 }
 
 int main() try {
+    pull_window_choice();
     prompt_window_choice();
     return 0;
 } catch (const std::exception& e) {

@@ -592,6 +592,9 @@ class StudioTest(unittest.TestCase):
         opts = dict(model_id=studio_runtime.QWEN, mtp="auto", lookup=15)
         cfg = dict(self.cfg, inference=opts)
         plan = dict(model_id=studio_runtime.QWEN, mtp_max=2, adaptive_mtp=True, lookup_max=15)
+        studio_runtime.check_inference(cfg, dict(plan, mtp_max=3))
+        with self.assertRaises(studio_runtime.Error):
+            studio_runtime.check_inference(cfg, dict(plan, mtp_max=4))
         legacy = studio_runtime.configuration(self.cfg, HOST, CARDS)
         legacy.pop("inference")
         previous = studio_bunny.Workspace(self.root, self.ae, legacy, CARDS)

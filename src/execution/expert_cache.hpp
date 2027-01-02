@@ -110,6 +110,7 @@ class ExpertCache {
     std::vector<int> spill_;
     float* reserve_=nullptr;
     std::byte* const work_;
+    const codec::LoanLayout loan_layout_;
     const unsigned work_slots_;
     int missing_[256],count_=0,issued_=-1;
     cuda::Routes* host_top_;
@@ -166,7 +167,9 @@ class ExpertCache {
             s.exchange[i]=evicted[missing_[i]];
         }
         auto* shadow=spill_.data();
-        s.counters.swaps+=codec::exchanges(s,shadow,shadow+blocks*256,layer*256,count_);
+        const auto swaps=codec::exchanges(s,shadow,shadow+blocks*256,layer*256,count_);
+        s.counters.swaps+=swaps;
+        if (mixed_) s.counters.packed_reuse+=swaps*payload(layer);
         codec::SlotMoves moves{};
         int n=0,cold=0;
         for (int i=0;i<count_;++i) {
@@ -178,7 +181,7 @@ class ExpertCache {
         }
         count_=cold;
         if (n) {
-            codec::PullBank bank{projection(0),slots_,expert_bytes,nullptr,nullptr,nullptr,reserve_,
+            codec::PullBank bank{projection(0),slots_,slot_bytes_,nullptr,nullptr,nullptr,reserve_,
                                  space_.bytes(),space_.planes,work_,work_slots_};
             codec::move_experts(bank,moves,n,copy_);
         }
@@ -251,7 +254,7 @@ public:
           directory_(slots_,plan.resident,mixed_ || plan.elastic,plan.preload,plan.segment.end,plan.adaptive!=0),
           map_bytes_(plan.map_bytes),device_map_(map_bytes_),host_map_(map_bytes_),
           info_(req.window*sizeof(cuda::Routes)+256*sizeof(int)),
-          upload_(2*stripe_*3*slot_bytes_),work_(work),work_slots_(plan.work_slots),
+          upload_(2*stripe_*3*slot_bytes_),work_(work),loan_layout_(plan.loan_layout()),work_slots_(plan.work_slots),
           host_top_(info_.data<cuda::Routes>()),
           mapping_(reinterpret_cast<int*>(host_top_+req.window)),max_cpu_(plan.map_bytes?0:max_cpu),
           activations_(max_cpu_ || plan.gate_slots ? 9*width*sizeof(float) : 0) {
@@ -259,9 +262,9 @@ public:
             auto& state=*host_map_.data<codec::PullMap::State>();
             state={};
             state.down_slots=int(plan.down_slots);
-            if (!mixed_)
+            if (!mixed_ || mixed_loans_)
                 loans_=std::make_unique<ExpertLoans>(plan,weights,directory_,copy_,
-                                                    codec::PullMap{host_map_.data(),blocks*256},slots_);
+                                                    codec::PullMap{host_map_.data(),blocks*256},slots_,work_);
         }
         if (plan.seed_per_layer)
             for (int i=plan.resident;i<plan.seed_end();++i)
@@ -334,14 +337,19 @@ public:
         return map_bytes_ && rows<=codec::PullMap::max_rows && !sweeping();
     }
 
+    unsigned retained_slots(size_t scratch_bytes) const {
+        const auto used=(scratch_bytes+loan_layout_.bytes-1)/loan_layout_.bytes;
+        return used<work_slots_ ? work_slots_-unsigned(used) : 0;
+    }
+
     // Only one side owns the map. Phase changes happen outside graph
     // capture and before a sweep may lend the end of the expert banks.
     void phase(bool device,cudaStream_t stream,unsigned end=0,const Context* ctx=nullptr,unsigned pool=0) {
         const auto capacity=pool?pool:space_.capacity;
         int slots=0;
         if (device && mixed_loans_)
-            slots=SweepSpace::loans(ctx->physical,end,work_slots_,SweepSpace::plane_count(ctx->segment),
-                                    ctx->kv_pitch(),slot_bytes_);
+            slots=SweepSpace::loan_count(SweepSpace::free_bytes(ctx->physical,end,ctx->kv_pitch()),
+                                         SweepSpace::plane_count(ctx->segment),work_slots_,loan_layout_.bytes);
         else if (device && capacity && !mixed_)
             slots=SweepSpace::loans(capacity,end,work_slots_,space_.planes,space_.pitch);
         if (!map_bytes_) {
@@ -376,9 +384,8 @@ public:
         if (device) {
             state.limit=slots;
             state.hand=state.down_hand=0;
-            // Export clears all reverse tags. Wide prefill may have overwritten
-            // both the workspace FIFO and the borrowed KV suffix.
-            directory_.export_rows({cpu,blocks*256});
+            if (loans_ && ctx) loans_->publish(ctx->keys);
+            else directory_.export_rows({cpu,blocks*256});
             cuda::check(cudaMemcpyAsync(gpu,cpu,map_bytes_,cudaMemcpyHostToDevice,stream));
         } else {
             cuda::check(cudaMemcpyAsync(cpu,gpu,map_bytes_,cudaMemcpyDeviceToHost,stream));
@@ -394,6 +401,7 @@ public:
         codec::PullBank bank{projection(0),pitch_,slot_bytes_,e[0].data,e[1].data,e[2].data,
                              ctx.keys,ctx.kv_bank_words()*sizeof(float),
                              SweepSpace::plane_count(ctx.segment),work_,work_slots_,pitch_-slots_};
+        bank.loan=loan_layout_;
         if (mixed_)
             for (int p=0;p<3;++p) bank.packed[p]=unsigned(weights_.layers[layer].expert_stride(p));
         constexpr int stride=sizeof(cuda::Routes)/sizeof(int);
@@ -426,9 +434,9 @@ public:
     // their arithmetic tiles differ. No allocations on a context switch.
     unsigned plan_sweep(unsigned tile,int lanes,const Context& state) {
         const int context=state.capacity;
-        if (elastic_ && lanes==1) {
+        if ((elastic_ || mixed_loans_) && lanes==1) {
             space_={unsigned(context),unsigned(slots_),SweepSpace::plane_count(state.segment),state.kv_pitch(),
-                    state.kv_bank_words()-state.physical*state.kv_pitch()};
+                    state.kv_bank_words()-state.physical*state.kv_pitch(),slot_bytes_,loan_layout_.bytes};
             const auto loans=space_.lend(0,work_slots_);
             if (!map_bytes_ && !max_cpu_ && loans) spill_.assign(blocks*256+loans,-1);
             return tile;
@@ -448,7 +456,7 @@ public:
     }
 
     unsigned sweep_limit(unsigned start,unsigned remaining,unsigned tile,unsigned fallback) const {
-        return space_.capacity?space_.limit(start,remaining,tile):fallback;
+        return space_.capacity?space_.limit(start,remaining,tile,mixed_loans_):fallback;
     }
 
     // A single lane can keep the last tile in the normal workspace.
@@ -460,22 +468,39 @@ public:
         float* keys_;
         const int tile_,plane_,last_,in_kv_,rows_;
         const size_t stride_;
+        const unsigned stripes_;
+        cudaStream_t stream_;
         const int exceptions_=std::uncaught_exceptions();
+
+        // Both directions run on the consumer stream. The host directory
+        // has already invalidated every decode loan before the first write.
+        void transfer(int i,bool save) const {
+            const auto& space=cache_.space_;
+            auto* tail=keys_+space.stripe_offset(i,tile_,stripes_);
+            const auto width=stride_/stripes_;
+            if (save) cuda::check(cudaMemcpy2DAsync(tail,space.bytes(),original_,width,
+                                                    width,stripes_,cudaMemcpyDeviceToDevice,stream_));
+            else cuda::check(cudaMemcpy2DAsync(original_,width,tail,space.bytes(),
+                                               width,stripes_,cudaMemcpyDeviceToDevice,stream_));
+        }
     public:
         Sweep(ExpertCache& cache,Workspace& w,int n,int tile,float* keys,unsigned end,cudaStream_t stream,
-              bool parkable=true)
+              bool parkable=true,unsigned retained=0)
             : cache_(cache),row_(w.residual),original_(row_),keys_(keys),tile_(tile),
               plane_(std::countr_one(cache.borrowers_)),last_(cache.span_ && parkable?-1:(n-1)/tile),
               in_kv_(cache.space_.capacity?std::min(last_,int(cache.space_.tail(end,tile))):0),
-              rows_(last_<0?plane_/3*cache.span_+n:(last_-in_kv_+2)/3*tile),stride_(tile*residual_bytes) {
+              rows_(last_<0?plane_/3*cache.span_+n:(last_-in_kv_+2)/3*tile),stride_(tile*residual_bytes),
+              stripes_(cache.mixed_loans_ ? cache.space_.stripes(end,tile,last_+1) : 0),stream_(stream) {
             // Address from the bank end. A new peer can grow the loan by
             // rebuilding only the host directory, without moving live rows.
-            const int loan=int((rows_*residual_bytes+cache_.slot_bytes_-1)/cache_.slot_bytes_);
+            const int loan=stripes_ ? 0 : int((rows_*residual_bytes+cache_.slot_bytes_-1)/cache_.slot_bytes_);
             if (!cache_.borrowers_ || loan>cache_.loan_) {
                 if (cache_.borrowers_) cache_.directory_.end_sweep(cache_.loan_);
                 cache_.loan_=loan;
                 cache_.ahead_=cache_.overlap_ && !cache_.span_ && n>=cache_.ahead_rows_ && n%tile!=1 && cache_.slots_-loan>=512;
-                if (cache_.loans_) cache_.loans_->resume(cache_.space_,keys,end,in_kv_,stride_);
+                // A striped residual may touch all planes. Retire that directory.
+                if (cache_.loans_)
+                    cache_.loans_->resume(cache_.space_,keys,stripes_?cache_.space_.capacity:end,in_kv_,stride_,retained);
                 if (!cache_.panels_ || !cache_.panels_->begin(n,loan,stream))
                     cache_.directory_.begin_sweep(loan,cache_.ahead_,cache_.recycle_single_ && last_==0);
             }
@@ -502,7 +527,12 @@ public:
             }
         }
         void park() { row_=original_; }
-        void select(int i) {
+        void save(int i) const { if (stripes_) transfer(i,true); }
+        void select(int i,bool fresh=false) {
+            if (stripes_) {
+                if (!fresh) transfer(i,false);
+                return;
+            }
             if (i==last_) { park(); return; }
             if (i<in_kv_) {
                 row_=keys_+cache_.space_.offset(i,tile_);
@@ -531,7 +561,7 @@ public:
         }
         phase(device,stream,pool_end?pool_end:end,&ctx,pool_end?unsigned(ctx.physical):0);
         // A single tile on a multi-GPU pipeline bypasses Sweep.
-        if (!device && loans_) loans_->resume(space_,ctx.keys,end);
+        if (!device && loans_ && !sweeping()) loans_->resume(space_,ctx.keys,end);
     }
     bool local(int layer,int resident) const { return layer<resident || rolling(); }
 
@@ -541,7 +571,7 @@ public:
     void issue(int layer,int end,int rows) {
         if (issued_<0) {
             count_=directory_.fill(layer,mapping_,missing_);
-            if (loans_) count_=loans_->reclaim(layer,{missing_,size_t(count_)});
+            if (loans_) count_=loans_->reclaim(layer,{missing_,size_t(count_)},payload(layer));
             missing_layers+=count_!=0;
             const auto sent=count_*payload(layer);
             bytes+=sent;
@@ -634,7 +664,7 @@ public:
         // experts before binding, so a bypass never evicts useful GPU data.
         if (batch_ && layer>=first_host_layer_ && n>=17) {
             auto* pool=gates_?gates_->available():cpu_.get();
-            auto resident=[&](int id) { return directory_.slot(layer,id)>=0 || (loans_ && loans_->source(layer,id)); };
+            auto resident=[&](int id) { return directory_.slot(layer,id)>=0 || (loans_ && loans_->loan_slot(layer,id)>=0); };
             if (pool && batch_->prepare(weights_.layers[layer],w,{host_top_,size_t(n)},
                                         bypass,resident,host_slab_?host_slab_:ple,main)) {
                 downloaded_.record(main);
@@ -647,7 +677,7 @@ public:
         count_=directory_.bind(layer,{host_top_,size_t(n)},mapping_,missing_,bypass,moves_.limit?evicted:nullptr,size);
         if (count_ && moves_.limit) exchange(layer,evicted);
         if (loans_ && count_)
-            count_=loans_->reclaim(layer,{missing_,size_t(count_)});
+            count_=loans_->reclaim(layer,{missing_,size_t(count_)},size);
         ++layers;
         missing_layers+=count_+jobs_>0 || prefill_pool_;
         bytes+=count_*size;

@@ -17,7 +17,8 @@ LAYOUT = (*KV_FIELDS, "model_id", "variant", "matmul", "codec_policy", "context_
           "expert_cache_slots", "mapped_expert_bytes", "mapped_embedding_bytes", "peak_pinned_bytes", "pinned_bytes",
           "file_embedding_bytes", "embedding_staging_bytes", "stages", "prefill_helper", "ssd_backing_bytes",
           "cpu_gate_slots", "cpu_gate_workers", "cpu_upload_workers", "elastic_slots", "batch_decode", "prefill_slice",
-          "prefix_cache", "share_prefix", "handoff", "flash_ahead", "flash_packed_experts", "flash_fused_fp32",
+          "prefix_cache", "share_prefix", "document_slots", "document_bytes", "handoff",
+          "flash_ahead", "flash_packed_experts", "flash_fused_fp32",
           "graph", "sgemm", "batch_verify", "flash_checkpoint_bytes", "flash_draft_bytes", "flash_turn_cache",
           "mtp_max", "adaptive_mtp", "mtp_cost", "lookup_max", "bunny_profile", "bunny_revision")
 
@@ -437,6 +438,7 @@ def check_inference(config, plan, devices=()):
     if mtp == "engine" and lookup is None:
         return
     actual = "auto" if plan["adaptive_mtp"] else str(plan["mtp_max"])
-    if ((mtp != "engine" and mtp != actual) or (mtp == "auto" and plan.get("mtp_max") != 2)
+    auto_depths = (2, 3) if plan.get("model_id") == QWEN and plan.get("lookup_max", 0) >= 3 else (2,)
+    if ((mtp != "engine" and mtp != actual) or (mtp == "auto" and plan.get("mtp_max") not in auto_depths)
             or (lookup is not None and lookup != plan["lookup_max"])):
         raise Error("draft_mismatch", "引擎计划与手动指定的草稿参数不符，请核对权重及预算。")

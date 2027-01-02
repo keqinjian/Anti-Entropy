@@ -12,65 +12,97 @@ class ExpertLoans {
     ExpertSlots& slots_;
     cudaStream_t copy_;
     const int pitch_,tags_;
+    const size_t span_;
     const codec::PullMap mirror_;
     const unsigned work_;
+    const codec::LoanLayout layout_;
+    std::byte* const scratch_;
     struct DecodeTail {
-        const std::byte* keys;
+        std::byte* keys;
         size_t plane_bytes,tile_bytes;
-        unsigned planes,parked,limit;
+        unsigned planes,parked,begin,limit;
     } prior_{};
 
 public:
     ExpertLoans(const Layout& plan,const Weights& w,ExpertSlots& slots,cudaStream_t copy,
-                codec::PullMap mirror,int capacity)
+                codec::PullMap mirror,int capacity,std::byte* scratch)
         : weights_(w),slots_(slots),copy_(copy),pitch_(plan.slots),
-          tags_(capacity+plan.down_slots),mirror_(mirror),work_(plan.work_slots) {}
+          tags_(capacity+plan.down_slots),span_(plan.slot_bytes()),mirror_(mirror),work_(plan.work_slots),
+          layout_(plan.loan_layout()),scratch_(scratch) {}
 
     void reset() { prior_.keys=nullptr; }
 
-    const std::byte* source(int layer,int id) const {
-        if (!prior_.keys) return nullptr;
+    void publish(const float* keys) {
+        // Only single-tile turns have one contiguous surviving range:
+        // unused workspace slots followed by the untouched KV suffix.
+        if (prior_.keys && prior_.keys==reinterpret_cast<const std::byte*>(keys) && !prior_.parked)
+            slots_.export_rows(mirror_,prior_.begin,prior_.limit);
+        else slots_.export_rows(mirror_);
+        reset();
+    }
+
+    int loan_slot(int layer,int id) const {
+        if (!prior_.keys) return -1;
         const int key=layer*256+id;
         const unsigned x=mirror_.shadow[key];
-        if (x<work_ || x>=prior_.limit || mirror_.keys[tags_+x]!=key) return nullptr;
+        if (x<prior_.begin || x>=prior_.limit || mirror_.keys[tags_+x]!=key) return -1;
+        if (x<work_) return int(x);
 
         // Match codec::loan_address. Residual tiles occupy the high end
         // of each plane and may overlap part of the next expert.
         const unsigned loan=x-work_,plane=loan%prior_.planes;
         const unsigned parked=prior_.parked/prior_.planes+unsigned(plane<prior_.parked%prior_.planes);
-        const size_t distance=(loan/prior_.planes)*3*expert_bytes;
-        if (distance<parked*prior_.tile_bytes) return nullptr;
-        return prior_.keys+(plane+1)*prior_.plane_bytes-distance-3*expert_bytes;
+        const size_t distance=size_t(loan/prior_.planes)*layout_.bytes;
+        return distance<parked*prior_.tile_bytes ? -1 : int(x);
     }
 
     bool restore(int layer,int id,int slot) const {
-        const auto* src=source(layer,id);
-        if (!src) return false;
+        const int loan=loan_slot(layer,id)-int(work_);
+        if (loan<0) return false; // Q6 panels only reclaim the KV suffix.
+        const auto* src=prior_.keys+(loan%prior_.planes+1)*prior_.plane_bytes-(loan/prior_.planes+1)*3*span_;
         for (int p=0;p<3;++p) {
-            auto* dst=weights_.expert_bank.data()+(size_t(p)*pitch_+slot)*expert_bytes;
-            cuda::check(cudaMemcpyAsync(dst,src+p*expert_bytes,expert_bytes,cudaMemcpyDeviceToDevice,copy_));
+            auto* dst=weights_.expert_bank.data()+(size_t(p)*pitch_+slot)*span_;
+            cuda::check(cudaMemcpyAsync(dst,src+p*span_,span_,cudaMemcpyDeviceToDevice,copy_));
         }
         return true;
     }
 
-    // Consume the returned decode directory once. Scratch is already in use
-    // again. Only KV slots outside both the old and the new prefix survive.
-    void resume(const SweepSpace& space,float* keys,unsigned end,unsigned parked=0,size_t stride=0) {
+    // Consume the returned decode directory once. Keep only whole slots
+    // outside the new scratch range and both the old and new KV prefix.
+    void resume(const SweepSpace& space,float* keys,unsigned end,unsigned parked=0,size_t stride=0,
+                unsigned retained=0) {
         prior_.keys=nullptr;
         const unsigned old=std::exchange(mirror_.state->limit,0);
-        if (!space.capacity || old<=work_) return;
+        const unsigned begin=work_-retained;
+        if (!space.capacity || old<=begin) return;
         const unsigned limit=std::min(old,space.lend(end,work_));
-        if (limit<=work_) return;
-        prior_={reinterpret_cast<const std::byte*>(keys),space.bytes(),
-                stride,space.planes,parked,limit};
+        if (limit<=begin) return;
+        prior_={reinterpret_cast<std::byte*>(keys),space.bytes(),
+                stride,space.planes,parked,begin,limit};
     }
 
     // Keep the slot order chosen by bind(). Only the misses still need host DMA.
-    int reclaim(int layer,std::span<int> ids) {
+    int reclaim(int layer,std::span<int> ids,size_t payload) {
         if (!prior_.keys) return int(ids.size());
-        int cold=0;
-        for (int id:ids) if (!restore(layer,id,slots_.slot(layer,id))) ids[cold++]=id;
+        // Use the same absolute slot numbers and address mapping as decode.
+        codec::PullBank bank{weights_.expert_bank.data(),pitch_,span_,nullptr,nullptr,nullptr,
+                             prior_.keys,prior_.plane_bytes,prior_.planes,scratch_,work_};
+        bank.loan=layout_;
+        codec::SlotMoves moves{};
+        int cold=0,n=0;
+        for (int id:ids) {
+            const int loan=loan_slot(layer,id);
+            if (loan<0) { ids[cold++]=id; continue; }
+            moves.dst[n]=slots_.slot(layer,id);
+            moves.exchange[n++]=loan;
+            if (n==int(std::size(moves.dst))) {
+                codec::restore_experts(bank,moves,n,copy_);
+                n=0;
+            }
+        }
+        if (n) codec::restore_experts(bank,moves,n,copy_);
         mirror_.state->counters.swaps+=ids.size()-cold;
+        mirror_.state->counters.packed_reuse+=(ids.size()-cold)*payload;
         return cold;
     }
 };

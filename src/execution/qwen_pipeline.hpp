@@ -17,6 +17,8 @@ class Pipeline {
 
     PleTable table_;
     Pinned bridge_;
+    std::unique_ptr<std::byte[]> documents_;
+    uint64_t document_stride_=0;
     std::unique_ptr<PleTable> helper_table_;
     std::vector<std::unique_ptr<Stage>> helpers_;
     double sent_ms_=0,received_ms_=0;
@@ -223,6 +225,10 @@ public:
                  req.parallel==1 && plan.stages.size()==1 && plan.helpers.empty() ? cores : 1),
           bridge_(plan.bridge),stride_(req.window*row_bytes),
           handoff_(req.handoff) {
+        if (plan.summary.document_slots) {
+            documents_=std::make_unique_for_overwrite<std::byte[]>(plan.summary.document_bytes);
+            document_stride_=plan.summary.document_bytes/plan.summary.document_slots;
+        }
         if (load_progress::enabled) {
             auto announce=[](const Assignment& a) {
                 load_progress::layers(a.device,a.memory.segment.begin,a.memory.segment.end);
@@ -483,6 +489,9 @@ public:
         },panel);
     }
     void reset() { for (auto& s:stages_) s->reset(); }
+    void document_mark(unsigned index,bool restore) {
+        stages_.front()->document_mark(documents_.get()+index*document_stride_,restore);
+    }
     bool capturing_taps() const {
         auto* taps=stages_.front()->taps();
         return taps && !taps->device();

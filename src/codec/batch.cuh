@@ -12,6 +12,7 @@ void volta_q5_qkvz(const void* w, const float* x, float* y, int n, float* scratc
 // precomputed affine coefficients and a lane-major low plane.
 inline constexpr int q5_panel_bytes=224;
 void cache_q5(const void* w,void* dst,int rows,cudaStream_t);
+void verify_q8(const void* w,const float* x,float* y,int cols,int rows,int n,cudaStream_t);
 void verify_q5(const void* panel,const float* x,float* y,int rows,int n,cudaStream_t);
 void verify_q6_output(const void* w,const float* x,float* y,int n,cudaStream_t);
 

@@ -10,6 +10,7 @@
 #include "backends/cpu_experts.hpp"
 #include "backends/upload_timing.hpp"
 #include "planner/expert_quote.hpp"
+#include "planner/device_caps.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -208,9 +209,11 @@ uint64_t Layout::plan_iq(const Model& m,uint64_t room,const Request& req,int sm,
     const bool verified=gains.gate.measured() || gains.down.measured() || gains.q5.measured();
     const bool decode_first=!slots && resident==segment.end && req.goal!=Goal::prefill && req.goal!=Goal::ttft;
     const bool joint=verified && decode_first;
-    // For single-stream Ampere and Ada verification the compact views save work every step.
+    // For single-stream verification the compact views save work every step.
     // Give them first claim on spare VRAM until Bunny has measured costs.
-    const bool compact=decode_first && (sm==86 || (sm==89 && req.mtp)) && req.parallel==1 && !verified;
+    const bool stripes=planner::striped_verify(sm) && req.mtp && req.matmul==MatmulMode::guarded;
+    const bool compact=decode_first && req.parallel==1 && !verified &&
+                       (sm==86 || (sm==89 && req.mtp) || stripes);
     if (!joint && !compact) retain_projections(m,room,req,sm);
     if (slots || resident!=segment.end) return 0;
     // Down-projection granularity consumes no extra space. Only replace
@@ -218,6 +221,10 @@ uint64_t Layout::plan_iq(const Model& m,uint64_t room,const Request& req,int sm,
     if (gains.q4.measured()) q4_pairs=(q4_pairs&~12u)|gains.q4.rows();
     if (gains.iq4.measured()) iq4_pairs=(iq4_pairs&~12u)|gains.iq4.rows();
     if (gains.q6.measured()) q6_mask=gains.q6.rows();
+    else if (stripes) q6_mask=0b11100;
+    // The striped mixer is reused twice per layer in every verification.
+    // Unexpanded IQ3_S gate pairs can now read their own stripes directly.
+    if (compact && stripes) retain_mixers(m,room,0b11100);
     // Calibrated costs are additive across uses. For a fresh installation
     // price a full draft window at the configured output budget. Studio
     // replaces this prior with per-request means from completed work.
@@ -257,7 +264,7 @@ uint64_t Layout::plan_iq(const Model& m,uint64_t room,const Request& req,int sm,
     }
     if (compact || (req.mtp && (sm>=80 || (volta_decode(sm) && gains.q5.measured())))) {
         q5_row_bytes=volta_decode(sm) ? cuda::q5_dot_row : 8*cuda::q5_panel_bytes;
-        q5_mask=gains.q5.measured() ? gains.q5.rows() : 0b1110;
+        q5_mask=gains.q5.measured() ? gains.q5.rows() : 0b11110;
         for (const auto& part:m.parts) for (const auto& t:part.tensors) {
             if (t.type=="Q5_K" && t.dims.size()==2 && t.dims[0]==2048 && t.dims[1]==12288 &&
                 t.name.starts_with("blk.") && needed(t.name,*this))
@@ -267,7 +274,8 @@ uint64_t Layout::plan_iq(const Model& m,uint64_t room,const Request& req,int sm,
     for (int i=segment.end-1;i>=segment.begin;--i) {
         const auto prefix="blk."+std::to_string(i)+".ffn_";
         auto fits=[&](const char* name) {return m.find(prefix+name+"_exps.weight").type=="IQ3_S";};
-        if (fits("gate") && fits("up")) offer(gate_up,i,48*MiB,gains.gate);
+        if (!(compact && stripes) && fits("gate") && fits("up"))
+            offer(gate_up,i,48*MiB,gains.gate);
         if (fits("down")) offer(down,i,24*MiB,gains.down);
     }
     if (joint) codec::select_measured(offers,room);
@@ -363,7 +371,7 @@ void Layout::retain_projections(const Model& m,uint64_t room,const Request& req,
     // Never evict a prefill panel or an expert. Reserve complete pairs
     // from the same device and projection limits as the existing views.
     if (reads || sm<89 || !req.mtp || req.matmul==MatmulMode::tiled || resident!=segment.end) return;
-    if (!retain_mixers(m,room,(1u<<2)|(1u<<3))) return;
+    if (verify_mixers.empty() && !retain_mixers(m,room,0b11100)) return;
     // A changed guide can change which drafts get verified. Keep the
     // strict profile's proposal stream on complete target scores.
     if (req.matmul==MatmulMode::guarded && req.parallel==1 && !req.cpu_sampling && segment.end==blocks &&
@@ -607,6 +615,15 @@ unsigned Layout::stage_input(const Model& model,const Request& req,uint64_t cap,
     return extra;
 }
 
+// The mixed profile owns a single stage. Price the sparse input before
+// narrowing KV, with the same peak loading and PLE slabs used by layout().
+uint64_t WeightIndex::iq_input_credit(const Request& req,uint64_t ram,uint64_t pinned) const {
+    if (!mixed || !sparse_input_boost(req)) return 0;
+    const auto rows=req.window*(req.compact ? sizeof(Tile) : sizeof(Expanded));
+    const auto peak=embedding+std::max(2*chunk,rows+2*MiB);
+    return peak<=pinned && host_reserve+peak<=ram ? embedding : 0;
+}
+
 Layout WeightIndex::layout(uint64_t cap,uint64_t ram,uint64_t pinned,uint64_t workspace,
                            const Request& req,Segment segment) const {
     Layout plan;
@@ -632,9 +649,7 @@ Layout WeightIndex::layout(uint64_t cap,uint64_t ram,uint64_t pinned,uint64_t wo
         if (plan.device_total()<=cap) return plan;
         // Only input rows are sparse. The output projection stays on the GPU.
         const bool mapped=req.codec_policy==CodecPolicy::mapped;
-        const auto overhead=std::max(plan.load_pinned,plan.pinned+2*MiB);
-        if (plan.input && sparse_input_boost(req) && overhead+embedding<=pinned &&
-            host_reserve+overhead+embedding<=ram && (mapped || plan.device_total()-embedding<=cap)) {
+        if (plan.input && (mapped || plan.device_total()-embedding<=cap) && iq_input_credit(req,ram,pinned)) {
             plan.mapped_input=embedding;
             plan.weights-=embedding;
             plan.pinned+=embedding;
@@ -662,21 +677,27 @@ Layout WeightIndex::layout(uint64_t cap,uint64_t ram,uint64_t pinned,uint64_t wo
             require_budget("pinned RAM",peak,pinned);
             require_budget("RAM",peak+host_reserve,ram);
 
-            // A fractional bank may not hold even one residual tile. Reassign
-            // one equal-pitch layer to reusable slots without reducing total
-            // expert capacity. Charge its host mirror and the larger directory.
+            // Keep a second bank for hot routes while prefill sweeps the first.
+            // A native layer can be narrower than 256 uniform slots. Price its
+            // actual bytes and directory growth before trading it for cache.
             const auto tile=req.window*SweepSpace::row;
+            const bool second=req.residency==Residency::automatic && req.parallel==1 && req.goal==Goal::balanced &&
+                              stream_boost(req.matmul) && plan.slots<512;
             if (req.goal!=Goal::decode && plan.resident>segment.begin && segment.end-plan.resident>1 &&
-                (plan.slots-256)*plan.pitch<tile && plan.slots*plan.pitch>=tile &&
-                max_projection[plan.resident-1]==plan.pitch && expert_layers[plan.resident-1]==256*slot) {
+                max_projection[plan.resident-1]<=plan.pitch) {
+                const auto weight=expert_layers[plan.resident-1];
+                const auto extra=unsigned(std::min<uint64_t>(256,(cap-plan.device_total()+weight)/(slot+sizeof(int))));
+                const bool fits_tile=(plan.slots-256)*plan.pitch<tile && plan.slots*plan.pitch>=tile &&
+                                     weight==256*slot && extra==256;
+                if (!fits_tile && !(second && plan.slots+extra>=512)) return plan;
                 auto flex=plan;
                 --flex.resident;
-                flex.slots+=256;
-                flex.weights-=256*slot;
-                flex.host_weights+=256*slot;
+                flex.slots+=extra;
+                flex.weights-=weight;
+                flex.host_weights+=weight;
                 flex.map_bytes=codec::PullMap::bytes(blocks*256,flex.slots);
                 flex.workspace+=flex.map_bytes-plan.map_bytes;
-                flex.pinned+=flex.map_bytes-plan.map_bytes+256*slot;
+                flex.pinned+=flex.map_bytes-plan.map_bytes+weight;
                 const auto limit=std::max(flex.pinned,flex.load_pinned+flex.locked_payload());
                 if (flex.device_total()<=cap && limit<=pinned && limit+host_reserve<=ram) return flex;
             }

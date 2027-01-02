@@ -74,6 +74,7 @@ public:
 
     // Only partial index pools need a snapshot. Rewind K/V and completed pools
     // by overwriting from the saved cursor. Neither call copies the residual.
+    static constexpr size_t tail_width=3*cuda::qsa_pool_width;
     size_t tail_bytes() const;
     void copy_tail(void* storage,bool restore,cudaStream_t);
     void copy_saved_tail(void* storage,int slot,cudaStream_t);
