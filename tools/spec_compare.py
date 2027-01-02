@@ -1,8 +1,12 @@
 """Replay M5bq tasks against a running loopback OpenAI server (optional AE_API_KEY).
 
 python tools/spec_compare.py --port 18772 --suite records --out out/records.json
-Decode uses reported completion tokens minus one per turn over first-to-last
-content time. Single-frame or reasoning-bearing responses have no comparable rate.
+Times (seconds from request start) distinguish the first model event from the
+first visible non-whitespace content. Legacy first/last still track nonempty
+content. Decode is a usage-based estimate (completion tokens minus one) over
+the first-to-last content arrival span, not a per-token trace. Multiple tokens
+or events may arrive together. One observed content arrival, reasoning-bearing
+or tool-bearing responses have no comparable rate.
 """
 import argparse
 import ast
@@ -71,21 +75,37 @@ def assess(name, text):
         return dict(words=len(text.split()), mentions_both=all(w in text.lower() for w in ("column", "row")))
 
 
+def arrival_lines(response, start):
+    """Timestamp bytes as the reader observes them, before parsing SSE.
+
+    Complete lines delivered by one read share a timestamp. Retain partial
+    UTF-8/JSON bytes until their line arrives; an HTTP read is not a token.
+    """
+    pending = b""
+    while block := response.read1(65536):
+        elapsed = perf_counter() - start
+        *lines, pending = (pending + block).split(b"\n")
+        for line in lines:
+            yield line, elapsed
+    if pending:
+        yield pending, elapsed
+
+
 def turn(port, headers, model, history, limit):
     body = dict(model=model, messages=history, temperature=0, max_tokens=limit, stream=True,
                 stream_options=dict(include_usage=True), reasoning_effort="off",
                 chat_template_kwargs=dict(enable_thinking=False))
     chunks = []
-    first = last = finish = None
+    first = last = first_model = first_visible = finish = None
     usage = {}
-    reasoning = False
+    reasoning = tools = False
     start = perf_counter()
     with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=180)) as conn:
         conn.request("POST", "/v1/chat/completions", json.dumps(body), headers)
         response = conn.getresponse()
         if response.status != 200:
             raise RuntimeError(f"chat/completions HTTP {response.status}")
-        for line in response:
+        for line, elapsed in arrival_lines(response, start):
             if not line.startswith(b"data:"):
                 continue
             data = line[5:].strip()
@@ -98,24 +118,41 @@ def turn(port, headers, model, history, limit):
             for choice in event.get("choices", []):
                 finish = choice.get("finish_reason") or finish
                 delta = choice.get("delta") or {}
-                reasoning |= bool(delta.get("reasoning_content") or delta.get("reasoning"))
-                if content := delta.get("content"):
-                    last = perf_counter() - start
-                    first = first or last
+                thought = bool(delta.get("reasoning_content") or delta.get("reasoning"))
+                call = bool(delta.get("tool_calls") or delta.get("function_call"))
+                reasoning |= thought
+                tools |= call
+                content = delta.get("content")
+                if not (content or thought or call):
+                    continue  # Role, finish and usage events do not deliver model output.
+                if first_model is None:
+                    first_model = elapsed
+                if content:
+                    last = elapsed
+                    if first is None:
+                        first = elapsed
+                    if first_visible is None and content.strip():
+                        first_visible = elapsed
                     chunks.append(content)
         else:
             raise EOFError("missing SSE terminator")
     wall = perf_counter() - start
     if limit == 1:
         return
-    if not chunks or not finish or "completion_tokens" not in usage:
-        raise RuntimeError("missing visible content, finish reason or usage")
-    reasoning |= bool((usage.get("completion_tokens_details") or {}).get("reasoning_tokens"))
+    if first_model is None or not finish or not isinstance(usage, dict) or "completion_tokens" not in usage:
+        raise RuntimeError("missing model output, finish reason or usage")
     tokens = usage["completion_tokens"]
-    rate = (tokens-1)/(last-first) if last > first and tokens > 1 and not reasoning else None
+    if type(tokens) is not int or tokens < 0:
+        raise RuntimeError("completion_tokens must be a nonnegative integer")
+    reasoning |= bool((usage.get("completion_tokens_details") or {}).get("reasoning_tokens"))
+    tools |= finish in ("tool_calls", "function_call")
+    rate = ((tokens-1)/(last-first) if first_visible is not None and last > first and tokens > 1
+            and not (reasoning or tools) else None)
     text = "".join(chunks)
-    history.append(dict(role="assistant", content=text))
-    return dict(first=first, last=last, wall=wall, usage=usage, finish=finish, decode_tps=rate,
+    if first_visible is not None and not tools:
+        history.append(dict(role="assistant", content=text))
+    return dict(first=first, last=last, first_model=first_model, first_visible=first_visible,
+                wall=wall, usage=usage, finish=finish, decode_tps=rate,
                 sha=hashlib.sha256(text.encode()).hexdigest(), nchars=len(text))
 
 
@@ -154,13 +191,20 @@ def main():
         for name, prompt in task:
             history.append(dict(role="user", content=prompt))
             row = turn(args.port, headers, args.model, history, 1024)
-            row.update(name=name, check=assess(name, history[-1]["content"]))
+            has_answer = history[-1]["role"] == "assistant"
+            row.update(name=name, check=assess(name, history[-1]["content"]) if has_answer else None)
             rows.append(row)
             rate = row["decode_tps"]
-            print(name, round(1000*row["first"]), "ms", round(rate, 1) if rate else "n/a",
-                  "tok/s", row["finish"], row["check"], flush=True)
+            visible = row["first_visible"]
+            print(name, "model", round(1000*row["first_model"]), "ms",
+                  "visible", round(1000*visible) if visible is not None else "n/a", "ms",
+                  round(rate, 1) if rate else "n/a", "tok/s", row["finish"], row["check"], flush=True)
+            if not has_answer:
+                # No visible answer, or an unhandled tool call: do not invent
+                # an assistant turn simply to continue a multi-turn benchmark.
+                break
     speed = None
-    if all(r["decode_tps"] for r in rows):
+    if rows and all(r["decode_tps"] for r in rows):
         speed = sum(r["usage"]["completion_tokens"]-1 for r in rows)/sum(r["last"]-r["first"] for r in rows)
     summary = dict(decode_tps=speed, wall_s=sum(r["wall"] for r in rows))
     scenario = hashlib.sha256(json.dumps(tasks).encode()).hexdigest()
