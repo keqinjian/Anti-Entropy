@@ -5,6 +5,7 @@ import tempfile
 import unittest
 
 from tools import studio_presets as presets, studio_runtime as native
+from tools.gguf_files import model_files
 
 
 CARDS = [dict(gpu=i, name="GPU", pci=f"0{i}:00.0", sm=89, vram_bytes=16 << 30) for i in range(2)]
@@ -44,6 +45,24 @@ class PresetTest(unittest.TestCase):
             self.assertEqual(self.store.load(selected.name, CARDS)[0]["kv_format"], "f32")
         pair[0].rename(self.root / "moved.gguf")
         self.assertEqual(self.store.load(pair[1].name, CARDS)[0]["weights"], "")
+
+    def test_directory_selection_tracks_the_same_files_as_the_engine(self):
+        root = self.root / "模型"
+        root.mkdir()
+        first, second = [root / f"模型-{i:05d}-of-00002.gguf" for i in (1, 2)]
+        first.touch()
+        second.touch()
+        cfg = dict(self.config, weights=str(root))
+        self.store.save("双分片", cfg, native.QWEN, CARDS)
+        self.assertEqual(self.store.load("双分片", CARDS)[0]["weights"], str(root))
+        for extra in ("model.safetensors.index.json", "other.safetensors", "other.gguf"):
+            path = root / extra
+            path.touch()
+            self.assertFalse(self.store.load("双分片", CARDS)[0]["weights"])
+            self.assertEqual(model_files(second), [first, second])
+            path.unlink()
+        first.unlink()
+        self.assertFalse(self.store.load("双分片", CARDS)[0]["weights"])
 
     def test_missing_draft_drops_rt_dependencies_and_preserves_budget(self):
         draft = self.root / "rt"
@@ -93,3 +112,45 @@ class PresetTest(unittest.TestCase):
         self.assertIn("融合计算", "".join(notes))
         self.assertEqual(restored["inference"]["checkpoint_mib"], 640)
         self.assertEqual((restored["weights"], restored["gpus"]), ("", []))
+
+    def test_lost_peer_clears_rt_and_precision_for_live_and_saved_configs(self):
+        opts = dict(model_id=native.FLASH, graph=True, checkpoint_mib=768, turn_cache=True,
+                    draft_dir=str(self.root), duet=True, matmul=native.FLASH_IQ)
+        cfg = dict(self.config, gpus=[dict(gpu=i, vram_mib=8192) for i in (1, 0)],
+                   codec_policy="phase-fused", inference=opts)
+        self.store.save("lost", cfg, native.FLASH, CARDS, boost_key="local")
+        recovered, notes, offer = self.store.prepare("lost", CARDS[:1], lambda _: "local")
+        self.assertEqual(recovered, native.unbind_devices(cfg, []))
+        self.assertIsNone(offer)
+        self.assertIn("RT 草稿", "".join(notes))
+        self.assertEqual(recovered["gpus"], [])
+        self.assertEqual(recovered["codec_policy"], "phase")
+        self.assertEqual(recovered["inference"], dict(model_id=native.FLASH, graph=True,
+                                                     checkpoint_mib=768, turn_cache=True, draft_dir=""))
+        native.configuration(dict(recovered, gpus=cfg["gpus"][1:]), {}, CARDS[:1])
+        self.assertTrue(opts["duet"])
+
+    def test_legacy_draft_and_binding_checked_before_default_options_collapse(self):
+        cfg = dict(self.config, bonsai_mtp="auto", bonsai_lookup=7)
+        self.store.save("legacy", cfg, native.BONSAI27, CARDS)
+        restored, _ = self.store.load("legacy", CARDS)
+        self.assertEqual(restored["inference"], dict(model_id=native.BONSAI27, mtp="auto", lookup=7))
+        with self.assertRaises(native.Error):
+            native.normalize(dict(cfg, inference=None))
+        entry = self.store.read()["legacy"]
+        for config in (cfg, dict(self.config, inference=dict(model_id=native.FLASH))):
+            with self.subTest(config=config), self.assertRaises(native.Error):
+                presets.saved_config(dict(entry, model_id=native.QWEN, config=config))
+
+    def test_presets_and_previews_reject_the_same_invalid_grants(self):
+        grant = self.config["gpus"][0]
+        for change in (dict(gpus=[grant, grant]), dict(gpus=[dict(grant, gpu=True)]),
+                       dict(gpus=[dict(grant, gpu=7)]), dict(reserve_mib=16384),
+                       dict(gpus=None, inference=dict(model_id=native.QWEN, matmul="guarded"))):
+            cfg = dict(self.config, **change)
+            with self.subTest(change=change):
+                with self.assertRaises(native.Error) as preview:
+                    native.configuration(cfg, {}, CARDS)
+                with self.assertRaises(native.Error) as saved:
+                    self.store.save("invalid", cfg, native.QWEN, CARDS)
+                self.assertEqual(preview.exception.code, saved.exception.code)

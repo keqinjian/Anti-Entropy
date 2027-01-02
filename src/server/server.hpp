@@ -47,6 +47,8 @@ struct Options {
     double initial_load_ms = 0;
     bool http_keep_alive = false;
     bool cpu_int8 = false; // Server-owned Flash CPU precision, never read from a request.
+    // Native backends can use a fixed compute path outside GGUF's selectable modes.
+    std::string native_matmul, draft_backend;
 };
 
 struct Request {

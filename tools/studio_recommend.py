@@ -3,9 +3,11 @@ from copy import deepcopy
 from math import ceil, isfinite
 
 if __package__:
+    from . import device_inventory
     from . import bunny_placement
     from . import studio_runtime as native
 else:
+    import device_inventory
     import bunny_placement
     import studio_runtime as native
 
@@ -22,9 +24,11 @@ GIB = 1 << 30
 
 def qwen4_readiness(host, devices, variant="q6_k_xl"):
     """Pre-download guidance from inventory only. Native preview owns capacity."""
-    cards = [d for d in devices if d.get("sm", 0) >= 70]
+    cards = [d for d in devices if device_inventory.capabilities(d).get("qwen_boost")]
     if not cards:
-        return dict(status="warning", message="未发现 SM 7.0 或更新的 NVIDIA 显卡。请先检查驱动和设备。")
+        message = ("当前引擎与显卡组合未提供 Qwen4 Boost，可先用 Strict 预览容量。" if devices
+                   else "未发现可用的 NVIDIA 显卡。请先检查驱动和设备。")
+        return dict(status="warning", message=message)
     largest = max(d["vram_bytes"] for d in cards)
     free = host.get("available_bytes")
     if variant == "iq3_xxs":
@@ -44,7 +48,6 @@ def qwen4_readiness(host, devices, variant="q6_k_xl"):
 
 
 
-FLASH_CONTEXT_MAX = 262144
 FLASH_LAYERS = 48
 FLASH_EXPERTS = 512
 FLASH_CPU_HINT = "Flash Next 支持纯 CPU 命令行推理（ae run 权重目录 --cpu --plan），Studio 自动部署仍需 NVIDIA 显卡。"
@@ -59,34 +62,50 @@ def flash_readiness(host, devices):
                 "低显存可分层调入专家，显存和主存预算由引擎实际核算；未实测前不承诺速度。")
 
 
-def _flash_budget(host, devices, config):
+def _budget(host, devices, config, *, model, single=False):
+    """Price a single-lane baseline within the grant, preserving the requested context."""
+    flash = model == native.FLASH
     cards = {d["gpu"]: d for d in devices}
     grants = []
-    if not 1 <= len(config["gpus"]) <= 4:
-        raise native.Error("invalid_gpu", "请选择 1 到 4 张显卡。" + FLASH_CPU_HINT)
     reserve = native.integer(config["reserve_mib"], "显存预留", 0)
+    if not 1 <= len(config["gpus"]) <= 4:
+        hint = FLASH_CPU_HINT if flash else ""
+        raise native.Error("invalid_gpu", "请先选择 1 到 4 张显卡并填写各卡的显存上限。" + hint)
     for grant in config["gpus"]:
-        card = cards.pop(grant["gpu"], None)
-        if card is None:
-            raise native.Error("invalid_gpu", "所选显卡不可见或重复，请重新选择。")
-        if 0 < (card.get("sm") or 0) < 70:
+        gpu = grant["gpu"]
+        if gpu not in cards:
+            raise native.Error("invalid_gpu", f"GPU {gpu} 不可见或重复，请重新选择显卡。")
+        card = cards.pop(gpu)
+        if flash and 0 < (card.get("sm") or 0) < 70:
             raise native.Error("invalid_gpu", "Flash Next 自动部署请选择已覆盖的 SM 7.0 或更新显卡。" + FLASH_CPU_HINT)
-        cap = min(native.gpu_budget_mib(card, reserve), native.integer(grant["vram_mib"], "显存上限"))
+        room = native.gpu_budget_mib(card, reserve)
+        cap = min(room, native.integer(grant["vram_mib"], f"GPU {gpu} 显存上限"))
         if not cap:
-            raise native.Error("invalid_gpu", "所选显卡在预留后没有可用显存，请调整所选设备。")
-        grants.append(dict(gpu=grant["gpu"], vram_mib=cap))
+            if single:
+                continue
+            raise native.Error("invalid_gpu", f"GPU {gpu} 预留 {reserve:,} MiB 后已无可用显存，请释放显存或重新选卡。")
+        grants.append(dict(gpu=gpu, vram_mib=cap))
+    if single:
+        if not grants:
+            raise native.Error("invalid_gpu", "所选显卡预留桌面空间后已无可用显存，请释放显存或重新选卡。")
+        usable = {d["gpu"] for d in devices if device_inventory.capabilities(d).get("qwen_boost")}
+        grants = [max(grants, key=lambda g: (g["gpu"] in usable, g["vram_mib"]))]
+
     ram = config["ram_mib"]
     for key in ("ram_bytes", "available_bytes"):
         if host.get(key) is not None:
             ram = min(ram, host[key] >> 20)
+    # The native Qwen4 loader reserves 256 MiB before staging the first PLE row.
+    if model == native.QWEN and ram <= 256:
+        raise native.Error("invalid_budget", f"可用 RAM 只有 {ram:,} MiB，Qwen4 需预留 256 MiB 并留出权重传输空间。")
     if not ram or not config["pinned_mib"]:
-        raise native.Error("invalid_budget", "Flash GPU 部署需要主存和非零锁页内存，具体容量以原生预览为准。")
-    # Keep context exactly as requested. A smaller context is a manual decision.
-    native.integer(config["context"], "Flash 上下文", 1, FLASH_CONTEXT_MAX)
-    base = dict(config, gpus=grants, cores=min(config["cores"], host["physical_cores"]),
-                ram_mib=ram, pinned_mib=min(config["pinned_mib"], ram), parallel=1,
-                inference={}, kv_format="f32", kv_pool_tokens=0, codec_policy="baseline", goal="balanced")
-    native.check_limits(base, host)
+        raise native.Error("invalid_budget", "GPU 部署需要主存和非零锁页内存，请在 RAM 预算内设置锁页额度。")
+    cores = min(config["cores"], host["physical_cores"])
+    if cores < 1:
+        raise native.Error("invalid_budget", "请给引擎至少分配一个可用的物理核。")
+    base = dict(config, gpus=grants, cores=cores, ram_mib=ram, pinned_mib=min(config["pinned_mib"], ram),
+                parallel=1, goal="balanced", inference={}, kv_format="f32", kv_pool_tokens=0, codec_policy="baseline")
+    native.check_limits(base, host, model_id=model)
     return base
 
 
@@ -104,14 +123,16 @@ def _flash_draft(config, base):
     checkpoint = min(opts.get("checkpoint_mib", 0), base["ram_mib"])
     if not checkpoint:
         return {}, "已选择的 RT 草稿需断点预算，推荐不启用草稿。"
-    return dict(model_id=native.FLASH, graph=True, checkpoint_mib=checkpoint,
-                draft_dir=str(directory)), "仅尝试已选择的本机 RT 草稿（单步验证）。"
+    draft = dict(model_id=native.FLASH, graph=True, checkpoint_mib=checkpoint, draft_dir=str(directory))
+    if opts.get("rt_chain"):
+        draft["rt_chain"] = opts["rt_chain"]
+    return draft, "仅尝试已选择的本机 RT 草稿。"
 
 
 def recommend_flash(host, devices, config):
     """Give native-plan candidates without reusing Qwen4 placement heuristics."""
     try:
-        base = _flash_budget(host, devices, config)
+        base = _budget(host, devices, config, model=native.FLASH)
         draft, note = _flash_draft(config, base)
     except native.Error as exc:
         return [dict(kind=k, title=t, reason=str(exc), config=None, model_id=native.FLASH)
@@ -185,7 +206,7 @@ def _flash_summary(plan):
     if plan.get("graph"):
         items.append("Graph")
     if plan.get("mtp_max"):
-        items.append(f'RT {plan["mtp_max"]} 步验证')
+        items.append("RT 自动验证" if plan.get("adaptive_mtp") else f'RT {plan["mtp_max"]} 步验证')
     return "，".join(items) + "。仅为容量预览，未测量生成速度。"
 
 
@@ -215,9 +236,25 @@ def preview_flash(offer, balanced, preview, *, boost=False):
         check_flash_plan(result.config, result.plan)
         return result
 
+    def prefer_host(current):
+        plan = current.plan
+        if not 0 < plan.get("expert_cache_slots", 0) < FLASH_EXPERTS or not plan.get("ssd_backing_bytes"):
+            return current
+        trial = try_flash_preview(dict(current.config, codec_policy="phase"), admitted)
+        if (trial and trial.plan.get("ssd_backing_bytes", plan["ssd_backing_bytes"]) < plan["ssd_backing_bytes"]
+                and trial.plan["prefill_window"] >= plan["prefill_window"]
+                and trial.plan.get("expert_cache_bytes", 0) >= plan.get("expert_cache_bytes", 0)):
+            return trial
+        return current
+
     if offer["kind"] != "fast":
         chosen = admitted(cfg)
-        return dict(offer, config=chosen.config, reason=offer["reason"] + _flash_summary(chosen.plan)), chosen
+        if offer["kind"] == "balanced":
+            chosen = prefer_host(chosen)
+        reason = offer["reason"]
+        if chosen.config["codec_policy"] == "phase":
+            reason += "在当前内存预算内保留更多专家，减少磁盘读取。"
+        return dict(offer, config=chosen.config, reason=reason + _flash_summary(chosen.plan)), chosen
 
     # Baseline for this comparison uses the owner's limits and no speculative state.
     plain = dict(cfg, inference={}, codec_policy="baseline")
@@ -233,7 +270,14 @@ def preview_flash(offer, balanced, preview, *, boost=False):
     if cfg["inference"].get("draft_dir"):
         if _flash_full(chosen.plan):
             rt = try_flash_preview(cfg, admitted)
-            if rt and _flash_full(rt.plan) and rt.plan.get("graph") and rt.plan.get("mtp_max") == 1:
+            if cfg["inference"].get("rt_chain") and (not rt or not _flash_full(rt.plan)):
+                single = dict(cfg["inference"])
+                del single["rt_chain"]
+                cfg = dict(cfg, inference=single)
+                rt = try_flash_preview(cfg, admitted)
+                reason += "双步验证未通过常驻预览，改试 RT 单步。"
+            # check_flash_plan has already verified depth and adaptive mode.
+            if rt and _flash_full(rt.plan) and rt.plan.get("graph") and rt.plan.get("mtp_max"):
                 chosen = rt
                 # Boost has separate numerical behavior. Try only on a confirmed
                 # RT pack and when the native allocator advertises flash-iq.
@@ -251,13 +295,11 @@ def preview_flash(offer, balanced, preview, *, boost=False):
         if trial and _flash_full(trial.plan) and trial.plan.get("graph"):
             chosen = trial
             reason += "已核对可用的常驻 Graph 方案。"
-    elif 0 < chosen.plan.get("expert_cache_slots", 0) < FLASH_EXPERTS:
-        phase = try_flash_preview(dict(plain, codec_policy="phase"), admitted)
-        if phase and (phase.plan.get("ssd_backing_bytes", 0) < chosen.plan.get("ssd_backing_bytes", 0)
-                      and phase.plan.get("prefill_window", 0) >= chosen.plan.get("prefill_window", 0)
-                      and phase.plan.get("expert_cache_bytes", 0) >= chosen.plan.get("expert_cache_bytes", 0)):
+    else:
+        phase = prefer_host(chosen)
+        if phase is not chosen:
             chosen = phase
-            reason += "分阶段驻留减少计划中的磁盘权重，不代表实际吞吐。"
+            reason += "在当前内存预算内保留更多专家，减少磁盘读取。"
 
     return dict(offer, config=chosen.config, reason=reason + _flash_summary(chosen.plan)), chosen
 
@@ -265,47 +307,6 @@ def preview_flash(offer, balanced, preview, *, boost=False):
 def quick_cost():
     """One baseline and one challenger, then two reversed holdout pairs."""
     return dict(seconds=180, max_runs=6, goal="complete", candidate="auto", search="active", recheck=False)
-
-
-def _budget(host, devices, config, *, single=False):
-    cards = {d["gpu"]: d for d in devices}
-    grants = []
-    reserve = native.integer(config["reserve_mib"], "显存预留", 0)
-    if not 1 <= len(config["gpus"]) <= 4:
-        raise native.Error("invalid_gpu", "请先选择 1 到 4 张显卡并填写各卡的显存上限。")
-    for grant in config["gpus"]:
-        gpu = grant["gpu"]
-        if gpu not in cards:
-            raise native.Error("invalid_gpu", f"GPU {gpu} 不可见或重复，请重新选择显卡。")
-        room = native.gpu_budget_mib(cards.pop(gpu), reserve)
-        cap = min(room, native.integer(grant["vram_mib"], f"GPU {gpu} 显存上限"))
-        if not cap:
-            if single:
-                continue
-            raise native.Error("invalid_gpu", f"GPU {gpu} 预留 {reserve:,} MiB 后已无可用显存，请释放显存或重新选卡。")
-        grants.append(dict(gpu=gpu, vram_mib=cap))
-    if single:
-        if not grants:
-            raise native.Error("invalid_gpu", "所选显卡预留桌面空间后已无可用显存，请释放显存或重新选卡。")
-        usable = {d["gpu"] for d in devices if d.get("sm", 0) >= 70}
-        grants = [max(grants, key=lambda g: (g["gpu"] in usable, g["vram_mib"]))]
-
-    ram = config["ram_mib"]
-    for key in ("ram_bytes", "available_bytes"):
-        if host.get(key) is not None:
-            ram = min(ram, host[key] >> 20)
-    # The native Qwen4 loader reserves 256 MiB before staging the first PLE row.
-    if ram <= 256:
-        raise native.Error("invalid_budget", f"可用 RAM 只有 {ram:,} MiB，Qwen4 需预留 256 MiB 并留出权重传输空间。")
-    if not config["pinned_mib"]:
-        raise native.Error("invalid_budget", "Qwen4 传输词嵌入需要锁页内存，请在 RAM 预算内设置非零锁页额度。")
-    cores = min(config["cores"], host["physical_cores"])
-    if cores < 1:
-        raise native.Error("invalid_budget", "请给引擎至少分配一个可用的物理核。")
-    base = dict(config, gpus=grants, cores=cores, ram_mib=ram, pinned_mib=min(config["pinned_mib"], ram),
-                parallel=1, goal="balanced", inference={}, kv_format="f32", kv_pool_tokens=0, codec_policy="baseline")
-    native.check_limits(base, host)
-    return base
 
 
 def _rate(value):
@@ -391,7 +392,7 @@ def _pin_room(host):
     return ((host.get("available_bytes") or 0) >> 20) - 6144
 
 
-def _fast(base, sm, host, sample, plan):
+def _fast(base, boost, host, sample, plan):
     # CUDA may report a nominal 8/16/24 GiB card a few MiB short. Only round
     # for recipe selection. The allocator always receives the actual grant.
     single = len(base["gpus"]) == 1
@@ -411,7 +412,7 @@ def _fast(base, sm, host, sample, plan):
     streamable = vram >= 7
     if plan and "expert_cache_slots" in plan:
         streamable = plan["expert_cache_slots"] >= 256 and plan.get("prefill_window", 0) >= 32
-    if single and streamable and sm >= 70:
+    if single and streamable and boost:
         # The fast recipe grants at most eight CPU workers. Measurements from
         # a larger pool would overestimate the host's share of the next tile.
         direct, slots, cost = (_stream_cost(sample, cores if cores <= 8 else 0) if sample
@@ -466,7 +467,7 @@ def recommend(host, devices, config, *, calibration=None, baseline=None, variant
     variant = (baseline or {}).get("variant", variant)
     iq3 = variant == "iq3_xxs"
     try:
-        base = _budget(host, devices, config, single=iq3)
+        base = _budget(host, devices, config, model=native.QWEN, single=iq3)
     except native.Error as exc:
         return [dict(kind=k, title=t, reason=str(exc), config=None, variant=variant) for k, t in TITLES.items()]
 
@@ -495,7 +496,8 @@ def recommend(host, devices, config, *, calibration=None, baseline=None, variant
     sms = native.helper_sms(base, devices)
     samples = _measurements(calibration, base["gpus"], sms)
     known = baseline if baseline and baseline.get("expert_full_bytes") and "expert_cache_bytes" in baseline else None
-    fast, reason, pin_offer = _fast(base, sms[0], host, samples[0] if samples else None, known)
+    fast, reason, pin_offer = _fast(base, native.qwen_boost_mode(base, devices), host,
+                                    samples[0] if samples else None, known)
     if samples and len(samples) > 1:
         gpu, link = max(zip(base["gpus"], samples), key=lambda pair: pair[1]["copy_gbps"])
         local, memory = max(zip(base["gpus"], samples), key=lambda pair: pair[1]["device_gbps"])
@@ -549,7 +551,7 @@ def preview_iq3(offer, balanced, mode, preview, *, pin_limit=0):
             direct = _optional(dict(cfg, pinned_mib=budget, codec_policy="mapped",
                                     inference=dict(options, mtp="auto", lookup=0)), preview)
             if (direct and direct.plan.get("graph") and not _regression(plan, direct.plan)
-                    and direct.plan.get("expert_cache_bytes", 0) >= plan.get("expert_cache_bytes", 0)):
+                    and _decode_bytes(direct.plan) >= _decode_bytes(plan)):
                 chosen, plan = direct, direct.plan
         # Only an explicit second preview may use a higher pin limit. Retain
         # the RAM grant including the loader's 256 MiB host reserve.
@@ -560,6 +562,9 @@ def preview_iq3(offer, balanced, mode, preview, *, pin_limit=0):
     note = f"IQ3_XXS · 单卡 GPU {chosen.config['gpus'][0]['gpu']}。" + _summary(plan)
     if plan.get("mapped_expert_bytes"):
         note += f'GPU 直读 {plan["mapped_expert_bytes"] / GIB:.2f} GiB 压缩专家，关闭原文查找。'
+        extra = plan.get("expert_work_bytes", 0)
+        if extra:
+            note += f"解码复用预填工作区，约多缓存 {extra / 2**20:.0f} MiB 专家。"
     elif not bunny_placement.resident(plan):
         host = plan.get("host_weights", 0)
         note += f"实验性分层，主存承载 {host / GIB:.2f} GiB 权重。" if host else "实验性分层。"
@@ -569,8 +574,11 @@ def preview_iq3(offer, balanced, mode, preview, *, pin_limit=0):
 def _decode_bytes(plan):
     # expert_cache_bytes includes fixed layers and excludes transient CPU gates.
     # Decode can borrow prefill workspace. KV loans shrink with history.
-    total = plan["expert_cache_bytes"] + plan.get("decode_extra_slots", 0) * EXPERT_BYTES
-    return min(plan["expert_full_bytes"], total)
+    # Older plans have only a slot count. Its width is known for Q6 alone.
+    width = 0 if plan.get("variant") == "iq3_xxs" else EXPERT_BYTES
+    loan = plan.get("expert_work_bytes", plan.get("decode_extra_slots", 0) * width)
+    total = plan.get("expert_cache_bytes", 0) + loan
+    return min(plan.get("expert_full_bytes", total), total)
 
 
 def _optional(config, preview):

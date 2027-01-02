@@ -96,7 +96,7 @@ __global__ void prepare(float* q_gate, const float* raw_k, const float* raw_v,
     // An index head uses two whole warps, half the width of a main head.
     if (head >= queries + kv_heads) {
         if (threadIdx.x >= idx_width / 2) return;
-        index_head(step, cache_only ? idx_heads : head - queries - kv_heads);
+        index_head(step, cache_only || !cache.index.q ? idx_heads : head - queries - kv_heads);
         return;
     }
     if constexpr (!cache_only) q_gate += row * queries * dim * 2;
@@ -1206,7 +1206,9 @@ unsigned execute(float* q_gate, const float* raw_k, const float* raw_v,
                  const float* qnorm, const float* knorm, float* out,
                  const Rows& rows, int n, int groups, bool split, cudaStream_t stream,
                  QsaPrefill prefill = {}) {
-    constexpr int heads = queries + kv_heads + (indexed ? idx_heads + 1 : 0);
+    int heads = queries + kv_heads + (indexed ? idx_heads + 1 : 0);
+    if constexpr (indexed && std::is_same_v<Rows, QsaLane>)
+        if (!rows.index.q) heads -= idx_heads;
     prepare<false, KV><<<dim3(heads, n), dim / 2, 0, stream>>>(
         q_gate, raw_k, raw_v, qnorm, knorm, rows);
     unsigned screened = 0;

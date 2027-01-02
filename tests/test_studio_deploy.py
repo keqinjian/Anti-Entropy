@@ -13,8 +13,8 @@ class StudioDeployTest(unittest.TestCase):
 const assert = require('node:assert/strict');
 const {readFileSync} = require('node:fs');
 const {runInThisContext} = require('node:vm');
-runInThisContext('const hardware = {};');
-for (const name of ['prefill.js','inference.js','deploy.js'])
+runInThisContext('const fmt = {}, nx = {register(){}};');
+for (const name of ['nx-options.js','nx-deploy.js'])
     runInThisContext(readFileSync(name,'utf8'),{filename:name});
 
 const mapped = {
@@ -24,9 +24,9 @@ const mapped = {
 };
 const pair = {...mapped,parallel:2,codec_policy:'elastic',inference:{...mapped.inference,mtp:'0'}};
 function edit(before,changes) {
-    const draft = JSON.parse(JSON.stringify({...before,...changes}));
-    const note = inference.adapt(draft,before,[]);
-    assert.notEqual(deploy.configKey(draft),deploy.configKey(before));
+    const draft = structuredClone({...before,...changes});
+    const note = nxOpt.adapt(draft,before,{devices:[]});
+    assert.notEqual(nxDeploy.key(draft),nxDeploy.key(before));
     return {draft,note};
 }
 for (const config of [mapped,pair,{...mapped,codec_policy:'phase',inference:{}}]) {

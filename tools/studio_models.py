@@ -3,22 +3,20 @@ from collections import deque
 import json
 import os
 from pathlib import Path
-import re
 import stat
 from threading import Lock, Thread
 
 if __package__:
     from . import doctor, studio_weights
-    from .gguf_files import gguf_files
+    from .gguf_files import SPLIT, model_files
 else:
     import doctor
     import studio_weights
-    from gguf_files import gguf_files
+    from gguf_files import SPLIT, model_files
 
 
 # Keep both the walk and the inventory carried by /state bounded.
 MAX_ROOTS, MAX_ENTRIES, MAX_MODELS = 32, 50000, 256
-SPLIT = re.compile(r"(.+)-([0-9]{5})-of-([0-9]{5})(\.(?i:gguf))")
 
 
 def local_folder(value):
@@ -113,11 +111,10 @@ def inventory(paths, downloads, initial=None):
             path = local_folder(str(initial)).resolve()
             if not path.name:
                 raise ValueError("请选择本机模型目录。")
-            files = gguf_files(path)
-            if files and set(files) == set(gguf_files(files[0])):
-                initial_first = files[0]
-                for file in files:
-                    add_file(groups, file)
+            files = model_files(path)
+            initial_first = files[0]
+            for file in files:
+                add_file(groups, file)
         except (OSError, ValueError, RuntimeError):
             pass
     # Receipts authorize only the named files, never a walk of the download parent.

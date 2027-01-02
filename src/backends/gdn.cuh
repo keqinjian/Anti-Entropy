@@ -93,6 +93,19 @@ void gdn_resume(const float* qkvz, const float* beta_alpha, const float* conv_w,
 void gdn_defer(const GdnPrefix&, GdnUpdate*, int layers, int n, cudaStream_t);
 void gdn_drain(const GdnPrefix&, const GdnUpdate*, int layers, int n, cudaStream_t);
 
+// Single sequence, variable verification width. Each layer reserves a fixed
+// pitch of records across windows. The pending count lives on the device.
+struct GdnCarry {
+    GdnUpdate* records;
+    int* pending;
+    int pitch;
+};
+void gdn_carry(const float* qkvz, const float* beta_alpha, const float* conv_w,
+               const float* decay_w, const float* dt_bias, const float* norm,
+               float* history, float* state, float* out, int steps, GdnCarry, cudaStream_t);
+void gdn_defer_window(float* history, GdnCarry, int layers, int accepted, cudaStream_t);
+void gdn_drain_window(float* history, GdnCarry, int layers, cudaStream_t);
+
 // Qwen3.5 2B uses Q16 | K16 | V16 | Z16 and beta16 | alpha16.
 // This variant multiplies the normalized state by SiLU(Z), with history
 // [3,6144] and state [16,128 V,128 K]. Without slots the rows form one

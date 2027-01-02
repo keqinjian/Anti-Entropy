@@ -4,7 +4,7 @@
 #include <iostream>
 
 namespace {
-using ae::flash::detail::validate_input;
+using ae::qwen::validate_input;
 using ae::qwen::Request;
 using ae::qwen::Effort;
 

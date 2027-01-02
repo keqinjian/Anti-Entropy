@@ -2,15 +2,16 @@
 from copy import deepcopy
 import json
 import math
-import os
 from pathlib import Path
 import subprocess
 import time
 
 if __package__:
+    from . import device_inventory
     from . import bunny, local_service, studio_report_origin, studio_runtime as native
     from .studio_bunny import stamp
 else:
+    import device_inventory
     import bunny
     import local_service
     import studio_report_origin
@@ -32,16 +33,17 @@ def selection(host, devices, config):
     if not 1 <= len(grants) <= 4:
         raise Error("invalid_gpu", "请选择 1 到 4 张显卡。")
     inventory = {card["gpu"]: card for card in devices}
-    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
-    mask = [v.strip() for v in visible.split(",")] if visible is not None else None
-    cards, ids = [], []
+    cards = []
     for grant in grants:
         gpu = native.integer(grant["gpu"], "GPU", 0)
         card = inventory.pop(gpu, None)
-        if not card or not card.get("pci") or (mask is not None and (gpu >= len(mask) or not mask[gpu])):
+        if not card or not card.get("pci"):
             raise Error("device_changed", CHANGED)
         cards.append(card)
-        ids.append(mask[gpu] if mask is not None else str(gpu))
+    try:
+        ids = local_service.visible_ids([card["gpu"] for card in cards])
+    except ValueError as exc:
+        raise Error("device_changed", CHANGED) from exc
     if len(set(ids)) != len(cards) or len({d["pci"] for d in cards}) != len(cards):
         raise Error("device_changed", CHANGED)
     return cards, ",".join(ids), cores, ram, pin, reserve
@@ -144,7 +146,7 @@ class Calibration:
         return bunny.digest(dict(format="studio-hardware-v1", engine=stamp(self.ae), probe=stamp(self.probe),
                                  host=[host.get(k) for k in ("physical_cores", "ram_bytes", "cuda", "driver")],
                                  mask=mask, gpus=[d["gpu"] for d in cards],
-                                 devices=[bunny.service.card_identity(d) for d in cards]))
+                                 devices=[device_inventory.card_identity(d) for d in cards]))
 
     def read(self, host, devices, config):
         try:
@@ -202,7 +204,7 @@ class Calibration:
                 or any(not isinstance(new, dict) or new.get("gpu") != index
                        or type(new.get("free_bytes")) is not int
                        or any(new.get(k) != old.get(k) for k in ("pci", "name", "sm", "vram_bytes"))
-                       or not bunny.service.same_card(old, new)
+                       or not device_inventory.same_card(old, new)
                        for index, (old, new) in enumerate(zip(cards, observed)))):
             raise Error("device_changed", CHANGED)
         size = device_size(observed, config["gpus"], reserve)

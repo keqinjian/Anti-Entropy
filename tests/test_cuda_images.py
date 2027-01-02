@@ -68,12 +68,16 @@ class CudaImagesTest(unittest.TestCase):
     def test_report_is_written_only_after_all_artifacts_pass(self):
         ok = dict(artifact=str(self.artifact), cubin={"120": 1})
         args = ["--sm", "120", str(self.artifact), str(self.artifact)]
-        for failure in (ValueError("missing"), subprocess.CalledProcessError(1, "cuobjdump"), OSError("missing tool")):
+        old_tool = subprocess.CalledProcessError(1, "cuobjdump", output="unsupported architecture")
+        for failure in (ValueError("missing"), old_tool, OSError("missing tool")):
             with self.subTest(failure=failure), patch.object(cuda_images, "inspect", side_effect=[ok, failure]), \
                     contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
                 self.assertEqual(cuda_images.main(args), 1)
                 self.assertEqual(out.getvalue(), "")
                 self.assertIn("failed", err.getvalue())
+                if failure is old_tool:
+                    self.assertIn(old_tool.stdout, err.getvalue())
+                    self.assertIn("--cuobjdump", err.getvalue())
         with patch.object(cuda_images, "inspect", return_value=ok), contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(cuda_images.main(args), 0)
             report = json.loads(out.getvalue())

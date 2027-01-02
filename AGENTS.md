@@ -1,5 +1,7 @@
 # Anti-Entropy · local agent entry point
 
+For code changes, follow the [maintenance rules](CONTRIBUTING.md#engineering). For independent experiments, pick a [bounded research task](docs/contribution-lab.md). Keep personal tuning outside the source tree.
+
 RFC 0001 is accepted as the v0.1 design baseline. See [the current preview](docs/preview.md) for measured single/dual GPU paths and scoped API support. Read [M3 decisions](docs/m3.md) and [build notes](README.md) before changing it. The offline proposal simulator cannot start inference, tune the actual host or publish a profile. The optional Bonsai downloader is a separate manual tool. Do not start downloads as part of tuning.
 
 For engine work, see the [execution architecture](docs/architecture.md), [state and speculative commits](docs/state.md) and [evaluation rules](docs/evaluation.md). Implement the native path in C++20 and device code. Keep user resource limits and numerical contracts independent of optimization goals. A challenge target is never a measurement.

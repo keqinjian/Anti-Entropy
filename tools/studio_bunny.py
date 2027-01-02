@@ -11,16 +11,20 @@ import tempfile
 import threading
 
 if __package__:
+    from . import device_inventory
     from . import bunny, bunny_placement, helper_tune, studio_recommend
-    from .gguf_files import gguf_files
+    from .studio_plan import KV_FIELDS
+    from .gguf_files import model_files
     from .studio_runtime import (BONSAI27, FLASH, PERFORMANCE, QWEN, Error, LIMITS, bunny_layout,
                                  bunny_owner_options, compact_config, helpers, integer, qwen_initial_layout)
 else:
+    import device_inventory
     import bunny
     import bunny_placement
     import helper_tune
     import studio_recommend
-    from gguf_files import gguf_files
+    from studio_plan import KV_FIELDS
+    from gguf_files import model_files
     from studio_runtime import (BONSAI27, FLASH, PERFORMANCE, QWEN, Error, LIMITS, bunny_layout,
                                 bunny_owner_options, compact_config, helpers, integer, qwen_initial_layout)
 
@@ -32,8 +36,6 @@ PROFILES = bunny.service.REGISTERED
 MODEL = QWEN
 SINGLE = bunny.service.PROFILES
 DUAL = (*SINGLE, *bunny.service.PRIMARY_ONLY, *bunny.service.HELPERS)
-KV_FIELDS = ("kv_format", "kv_layers", "kv_fp16_layers", "kv_i8_layers", "kv_bytes", "kv_f32_bytes",
-             "kv_prefix_tokens", "kv_fp16_prefix_tokens")
 RUN_FIELDS = (*KV_FIELDS, "matmul", "mtp_max", "adaptive_mtp", "mtp_cost", "lookup_max")
 
 
@@ -333,10 +335,10 @@ class Workspace:
         if config.get("inference", {}).get("ahead") and bunny_owner_options(config) is not None:
             self.initial = bunny.initial_recipe(bunny.FLASH_AHEAD)
         by_id = {d["gpu"]: d for d in devices}
-        self.cards = {g["gpu"]: bunny.service.card_identity(by_id[g["gpu"]]) for g in config["gpus"]}
+        self.cards = {g["gpu"]: device_inventory.card_identity(by_id[g["gpu"]]) for g in config["gpus"]}
         self.pci = [card["pci"] for card in self.cards.values()]
         weights = Path(config["weights"])
-        files = gguf_files(weights)
+        files = model_files(weights)
         if draft := config.get("inference", {}).get("draft_dir"):
             files.extend(bunny.draft_files(Path(draft)))
         # Keep old approvals intact. Changing the listening port does not change a plan.
@@ -350,7 +352,7 @@ class Workspace:
 
     def matches_devices(self, devices):
         current = {d["gpu"]: d for d in devices}
-        return all(bunny.service.same_card(card, current.get(gpu, {})) for gpu, card in self.cards.items())
+        return all(device_inventory.same_card(card, current.get(gpu, {})) for gpu, card in self.cards.items())
 
     def _observations(self, profile):
         doc = json.loads(self.usage_path.read_bytes()) if self.usage_path.is_file() else dict(enabled=True)
@@ -528,12 +530,10 @@ class Workspace:
         args = bunny.arguments(argv)
         args.expected_pci = self.pci
         args.expected_cards = list(self.cards.values())
-        mask = os.environ.get("CUDA_VISIBLE_DEVICES")
-        if mask is not None:
-            visible = [v.strip() for v in mask.split(",")]
-            if any(gpu >= len(visible) or not visible[gpu] for gpu in self.cards):
-                raise Error("device_changed", "CUDA 可见设备列表已变化，请重新探测并确认显卡顺序。")
-            args.visible_devices = [visible[gpu] for gpu in self.cards]
+        try:
+            args.visible_devices = bunny.visible_ids(self.cards)
+        except ValueError as exc:
+            raise Error("device_changed", "CUDA 可见设备列表已变化，请重新探测并确认显卡顺序。") from exc
         return args
 
     def execute(self, action, data, observer, recent=(), *, v2=False, calibration=None,

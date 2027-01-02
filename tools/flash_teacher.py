@@ -16,12 +16,12 @@ import tempfile
 if __package__:
     from .gguf_files import gguf_files
     from .compare_engines import identity
-    from .local_service import check_benchmark_host
+    from .local_service import check_benchmark_host, report_mask
     from .teacher_forcing import summarize
 else:
     from gguf_files import gguf_files
     from compare_engines import identity
-    from local_service import check_benchmark_host
+    from local_service import check_benchmark_host, report_mask
     from teacher_forcing import summarize
 
 
@@ -142,8 +142,9 @@ def measure(args):
     report = dict(format='ae.flash.teacher.v2', engine=identity(args.eval, True),
                   weights=[identity(p) for p in gguf_files(args.weights) + draft if p.exists()],
                   source=identity(args.prompt, True), window=args.window, spans=args.span,
-                  flags=flags, environment={k: os.getenv(k) for k in
-                      ('CUDA_VISIBLE_DEVICES', 'CUDA_DEVICE_ORDER', 'AE_FLASH_BULK_LOAD')},
+                  flags=flags, environment=dict(CUDA_VISIBLE_DEVICES=report_mask(),
+                                                CUDA_DEVICE_ORDER=os.getenv('CUDA_DEVICE_ORDER'),
+                                                AE_FLASH_BULK_LOAD=os.getenv('AE_FLASH_BULK_LOAD')),
                   reference=f'strict@{args.window}', comparisons={})
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.out.parent) as folder:

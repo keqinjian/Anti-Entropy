@@ -13,10 +13,10 @@ import time
 
 if __package__:
     from .gguf_files import gguf_files
-    from .local_service import check_benchmark_host
+    from .local_service import check_benchmark_host, report_mask
 else:
     from gguf_files import gguf_files
-    from local_service import check_benchmark_host
+    from local_service import check_benchmark_host, report_mask
 
 IQ_LAYOUTS = {'iq-gate': (512, 2048, 'IQ3_S', 'IQ3_P'), 'iq-down': (2048, 512, 'IQ3_S', 'IQ3_P'),
               'iq-q4': (2048, 512, 'Q4_K single', 'Q4_K pair'),
@@ -406,7 +406,7 @@ def run(a, *, env=None, execute=subprocess.run, quiet=False):
     info = dict(schema='ae.opbench/3', prefix=a.prefix, source_rev=a.source_rev,
                 binary_sha256=digest(a.bench), prompt_sha256=digest(a.prompt),
                 weights=[dict(file=w.name, bytes=w.stat().st_size, sample_sha256=digest(w,True)) for w in shards],
-                cuda_visible_devices=environment.get('CUDA_VISIBLE_DEVICES'), cuda_device_order=environment.get('CUDA_DEVICE_ORDER'),
+                cuda_visible_devices=report_mask(environment), cuda_device_order=environment.get('CUDA_DEVICE_ORDER'),
                 mode=a.mode, retain=not a.temporary, gpu=a.gpu, layers=a.layers, rounds=a.rounds,
                 clock='CUDA event microseconds, eager stream, 20ms minimum warmup, rotating order', runs=[])
     if a.session:

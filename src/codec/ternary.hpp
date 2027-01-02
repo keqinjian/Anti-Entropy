@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ternary_format.hpp"
+#include "fp16.hpp"
 #include <array>
 #include <bit>
 #include <cmath>
@@ -18,18 +19,6 @@ struct Block {
 };
 
 namespace detail {
-inline std::uint16_t read16(const std::uint8_t* p) {
-    return std::uint16_t(p[0] | (unsigned(p[1]) << 8));
-}
-
-inline float scale(std::uint16_t bits) {
-    const unsigned exponent = (bits >> 10) & 31;
-    const unsigned mantissa = bits & 1023;
-    if (!exponent) return float(mantissa) * (bits >> 15 ? -0x1p-24f : 0x1p-24f);
-    const unsigned e = exponent == 31 ? 255 : 112 + exponent;
-    return std::bit_cast<float>((unsigned(bits & 0x8000) << 16) | (e << 23) | (mantissa << 13));
-}
-
 // The trits are fractional base-3 digits. Discard the integer part after
 // each shift, then read the next digit from the high bits of three times it.
 template<int count, int planes>
@@ -53,12 +42,12 @@ inline Block unpack(Packing p, const std::uint8_t* src) {
         detail::trits<16,5>(src, b.symbols.data());
         detail::trits<8,5>(src + 16, b.symbols.data() + 80);
         detail::trits<2,4>(src + 24, b.symbols.data() + 120);
-        b.scales.fill(detail::read16(src + 26));
+        b.scales.fill(fp16::read16(src + 26));
     } else {
         // GGML type 42, 64 values per scale. Code 3 represents +2 in
         // general Q2_0, even though Bonsai uses only codes 0, 1 and 2.
         for (int h = 0; h < 2; ++h, src += 18) {
-            b.scales[h] = detail::read16(src);
+            b.scales[h] = fp16::read16(src);
             for (int i = 0; i < 64; ++i)
                 b.symbols[64 * h + i] = std::int8_t(((src[2 + i / 4] >> (2 * (i % 4))) & 3) - 1);
         }
@@ -95,7 +84,7 @@ inline float dot(Packing p, const std::uint8_t* row, std::span<const float> x) {
     for (std::size_t i = 0; i < x.size(); i += width, row += bytes(p)) {
         const auto b = unpack(p, row);
         for (int h = 0; h < 2; ++h) {
-            const float d = detail::scale(b.scales[h]);
+            const float d = fp16::scale(b.scales[h]);
             for (int j = 64 * h; j < 64 * (h + 1); ++j)
                 sum += (d * b.symbols[j]) * x[i + j];
         }

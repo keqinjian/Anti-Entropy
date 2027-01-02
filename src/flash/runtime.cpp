@@ -1,6 +1,7 @@
 #include "runtime_state.hpp"
 #include "execution/engine.hpp"
 #include "execution/json_filter.hpp"
+#include "planner/device_caps.hpp"
 #include "chat.hpp"
 
 #include <algorithm>
@@ -8,6 +9,18 @@
 #include <cstring>
 
 namespace ae::flash {
+bool iq_devices(const Host& h,const Limits& l) {
+    bool fast=false;
+    for (int id:l.gpus) {
+        const auto* gpu=h.device(id);
+        if (!gpu) return false;
+        const auto role=planner::matrix_caps(gpu->sm).flash_boost;
+        if (role==planner::FlashRole::none) return false;
+        fast|=role==planner::FlashRole::primary;
+    }
+    return fast;
+}
+
 bool matches(const Model& model) {
     if (model.parts.empty()) return false;
     const auto& meta=model.parts.front().meta;
@@ -302,15 +315,14 @@ unsigned Runtime::Impl::resume(detail::Backbone& run,std::string_view user,std::
 }
 
 std::vector<int> Runtime::Impl::encode(const qwen::Request& request) {
-    detail::validate_input(request);
+    qwen::validate_input(request);
     std::lock_guard lock(encode_mutex);
     if (!tokenizer_) tokenizer_=std::make_unique<qwen::Tokenizer>(model.parts.front());
     const auto& tokenizer=*tokenizer_;
     auto ids=!request.ids.empty() ? request.ids :
              request.plain ? tokenizer.encode(request.prompt) : detail::chat(tokenizer,request);
-    if (tokenizer.size()!=detail::vocabulary ||
-        std::ranges::any_of(ids,[&](int id){return id<0 || id>=tokenizer.size();}))
-        throw std::invalid_argument("unexpected Flash vocabulary or token id");
+    if (tokenizer.size()!=detail::vocabulary) throw std::invalid_argument("unexpected Flash vocabulary");
+    qwen::check_ids(ids,detail::vocabulary);
     return ids;
 }
 

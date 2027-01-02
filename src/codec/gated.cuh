@@ -4,7 +4,7 @@
 
 namespace ae::cuda {
 struct Routes;
-// Up to four tokens. Equal expert ids share one unpack, across tokens.
+// Up to 16 tokens. Up to four hits per expert share one unpack.
 // Supplying up fuses the two input projections and SwiGLU.
 void direct_iq(Encoding type, const void* weights, const void* up, const float* x, float* y,
                int n, const Routes* top, const int* slots, cudaStream_t stream, int slot_bytes = 0,
@@ -13,7 +13,7 @@ void direct_iq(Encoding type, const void* weights, const void* up, const float* 
 // A cache can pad each slot. A zero stride uses the selected format's size.
 void grouped_iq(Encoding type, const void* weights, const float* x, float* y,
                 int cols, int rows, int routes, const int* offsets, const int* order,
-                const int* slots, int divisor, cudaStream_t stream, int slot_bytes = 0);
+                const int* slots, int divisor, cudaStream_t stream, int slot_bytes = 0, bool reuse = false);
 
 // Qwen4 Q6_K gate/up for short verification windows. X[n,2048] to
 // hidden[n*8,512]. Supplying top for 2-4 rows bypasses offsets and order.

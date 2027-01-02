@@ -11,10 +11,12 @@ import time
 from types import SimpleNamespace
 
 if __package__:
+    from .device_inventory import same_card
     from . import bunny_recipe, session_bench, workflow_bench as workflow
     from .local_service import launch
     from .verification_work import verification_work
 else:
+    from device_inventory import same_card
     import bunny_recipe
     import session_bench
     import workflow_bench as workflow
@@ -101,18 +103,6 @@ def check_recipe(plan, args):
     if args.matmul == "boost" and not plan.get("boost_matmul"):
         raise RuntimeError("native boost is unavailable")
     return plan["boost_matmul"] if args.matmul == "boost" else "strict"
-
-
-def card_identity(card):
-    """Keep physical identity separate from CUDA ordinals and transient free memory."""
-    return {k: card[k] for k in ("pci", "name", "sm", "sms", "vram_bytes", "uuid")
-            if card.get(k) is not None}
-
-
-def same_card(expected, observed):
-    # Older probes can omit optional fields. PCI must always match.
-    return expected["pci"] == observed.get("pci") and all(
-        observed.get(key) in (None, value) for key, value in card_identity(expected).items())
 
 
 def check_placement(plan, scope):

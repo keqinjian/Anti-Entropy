@@ -197,6 +197,11 @@ class StudioRecommendTest(unittest.TestCase):
         self.assertEqual(fast["gpus"][0]["vram_mib"], 7 * 1024 - 256)
         self.assertEqual((fast["codec_policy"], fast["inference"]["mtp"]), ("elastic", "0"))
 
+    def test_inventory_can_disable_boost_even_on_modern_sm(self):
+        strict = dict(GPU, sm=89, capabilities={"qwen_boost": None})
+        self.assertIn("Strict", qwen4_readiness(HOST, [strict], "iq3_xxs")["message"])
+        self.assertEqual(native.defaults(HOST, [strict], WEIGHTS)["gpus"][0]["gpu"], strict["gpu"])
+
     def test_iq3_uses_the_largest_authorized_single_card_without_q6_priors(self):
         small = dict(GPU, gpu=1, vram_bytes=16 << 30, free_bytes=15 << 30)
         self.assertIn("IQ3_XXS", qwen4_readiness(HOST, [small], "iq3_xxs")["message"])
@@ -234,6 +239,21 @@ class StudioRecommendTest(unittest.TestCase):
             self.assertEqual(chosen.config["inference"]["mtp"], "auto")
             self.assertEqual(chosen.config["inference"]["lookup"], 0 if direct else 7)
             self.assertEqual(offer.get("pin_offer"), None if direct else dict(ram_mib=cfg["ram_mib"], pinned_mib=2560))
+
+    def test_iq3_prices_workspace_but_not_expiring_kv(self):
+        cfg = native.defaults(HOST, [GPU], WEIGHTS)
+        def preview(config):
+            plan = dict(variant="iq3_xxs", graph=True, matmul="guarded", expert_full_bytes=14 << 30,
+                        expert_cache_bytes=6 << 30, host_weights=8 << 30, mtp_max=2)
+            if config["codec_policy"] == "mapped":
+                plan.update(expert_cache_bytes=(6 << 30) - (32 << 20), mapped_expert_bytes=8 << 30,
+                            decode_extra_slots=75, expert_work_bytes=workspace, stages=[dict(kv_loan_slots=360)])
+            return SimpleNamespace(config=config, plan=plan, host=HOST)
+
+        for workspace, policy in ((16 << 20, "baseline"), (96 << 20, "mapped")):
+            offer, chosen = preview_iq3(dict(config=cfg), None, "guarded", preview, pin_limit=9216)
+            self.assertEqual(chosen.config["codec_policy"], policy)
+            self.assertEqual("96 MiB" in offer["reason"], policy == "mapped")
 
     def test_iq3_pin_offer_needs_engine_support_ram_and_desktop_room(self):
         cfg = native.defaults(HOST, [GPU], WEIGHTS)

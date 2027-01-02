@@ -21,6 +21,7 @@ class StudioKV(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+        (self.root / "model.gguf").write_bytes(b"fixture")
         self.cfg = dict(native.defaults(HOST, CARDS, str(self.root)), kv_format="adaptive")
         self.plan = dict(model_id=native.QWEN, parallel=1, context_per_lane=8192, kv_pool_tokens=0,
                          kv_format="mixed", kv_layers=10, kv_fp16_layers=2, kv_i8_layers=0,
@@ -156,6 +157,9 @@ class StudioKV(unittest.TestCase):
         command = native.serve_args("ae", native.configuration(cfg, HOST, CARDS))
         self.assertIn("--graph", command)
         self.assertEqual(command[command.index("--mtp") + 1], "2")
+        disabled = dict(CARDS[0], capabilities={"flash_rt_peers": {"auto": 89}})
+        with self.assertRaisesRegex(native.Error, "三行验证"):
+            native.configuration(cfg, HOST, [disabled, CARDS[1]])
         plan = dict(self.plan, model_id=native.FLASH, graph=True, flash_checkpoint_bytes=640 << 20,
                     flash_rt_max_proposals=2, mtp_max=2, flash_draft_bytes=1 << 30, resident_expert_layers=48,
                     kv_layers=12, kv_f32_bytes=384 << 20, kv_bytes=352 << 20, vram_bytes=48 << 30,

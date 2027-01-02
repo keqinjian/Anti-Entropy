@@ -10,13 +10,24 @@ struct Device {
     std::string name, pci;
     uint64_t total, free;
     int sms=0;
+    std::string uuid;
 };
 struct Host {
     unsigned cores;
     uint64_t total_ram, free_ram;
     std::vector<Device> devices;
     std::string gpu_status;
+
+    // Filtered probes retain CUDA ordinals, not positions in this vector.
+    const Device* device(int ordinal) const {
+        for (const auto& d:devices) if (d.ordinal==ordinal) return &d;
+        return nullptr;
+    }
 };
+
+#ifdef AE_CUDA
+std::string device_uuid(const char (&bytes)[16]);
+#endif
 
 // An empty device list means CPU only. Probe memory only on authorized devices.
 Host probe(const std::vector<int>& gpus, bool inventory = false);

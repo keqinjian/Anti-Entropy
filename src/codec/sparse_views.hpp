@@ -23,6 +23,17 @@ public:
         if (count_==entries_.size()) flush();
     }
 };
+#elif defined(__linux__)
+// Queue only the requested pages. The read itself still resolves any miss.
+class RowHints {
+    const size_t page_=ReadView::alignment();
+public:
+    void add(const std::byte* src,size_t bytes) {
+        const auto prefix=reinterpret_cast<uintptr_t>(src)%page_;
+        madvise(const_cast<std::byte*>(src-prefix),prefix+bytes,MADV_WILLNEED);
+    }
+    void flush() {}
+};
 #endif
 
 // Rows are in file order. Keep exactly one aligned read-only view live,
@@ -30,7 +41,7 @@ public:
 // next view, so the consumer can always read one complete compressed row.
 template<class Row>
 void sparse_views(const BinaryFile& file,uint64_t base,uint64_t bytes,size_t stride,
-                  std::span<Row> rows,size_t limit,auto consume) {
+                  std::span<Row> rows,size_t limit,auto consume,[[maybe_unused]] bool hint_linux=false) {
     const ReadView::Source source(file);
     const auto align=ReadView::alignment();
     const auto address=[&](Row r) { return base+uint64_t(r.id)*stride; };
@@ -38,6 +49,22 @@ void sparse_views(const BinaryFile& file,uint64_t base,uint64_t bytes,size_t str
         const auto start=address(rows.front());
         const auto end=std::min(base+bytes,start-start%align+limit);
         ReadView view(source,start,end-start);
+#ifdef __linux__
+        if (hint_linux) {
+            // Sorted sparse rows can still be MiB apart. Queue the exact
+            // pages for this view and suppress linear file readahead.
+            view.random_access();
+            RowHints hints;
+            uint64_t next=0;
+            for (auto row:rows) {
+                const auto at=address(row);
+                if (at+stride>end) break;
+                if (at+stride<=next) continue;
+                hints.add(view.data()+(at-start),stride);
+                next=(at+stride+align-1)/align*align;
+            }
+        }
+#endif
 #ifdef _WIN32
         RowHints hints;
         for (auto row:rows) {

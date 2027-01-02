@@ -54,12 +54,9 @@ unsigned integer(const Json& value, const char* name, unsigned min = 0) {
 }
 
 qwen::Effort effort(const Json& value) {
-    using E = qwen::Effort;
-    if (value == "none" || value == "off") return E::off;
-    if (value == "low") return E::low;
-    if (value == "high" || value == "medium") return E::high;
-    if (value == "xhigh" || value == "max") return E::xhigh;
-    invalid("Supported reasoning efforts: off (none), low, high, xhigh.");
+    const auto& name=value.get_ref<const std::string&>();
+    for (auto [alias, level] : effort_aliases) if (name==alias) return level;
+    return qwen::parse_effort(name);
 }
 
 void configure_thinking(Request& input, const Json& j) {

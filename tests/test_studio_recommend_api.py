@@ -269,9 +269,11 @@ class RecommendApiTest(unittest.TestCase):
 
     def test_replacement_does_not_stop_busy_service(self):
         svc = self.app.service = Mock(incarnation="current", capture=None)
-        svc.call.return_value = dict(status="ok", active=1, queued=0)
+        svc.child.poll.return_value = None
+        svc.unload_if_idle.side_effect = native.Error("model_busy", "new request")
         task = self.submit("stop", incarnation="current", idle_only=True)
         self.assertEqual(task["code"], "model_busy")
+        svc.unload_if_idle.assert_called_once_with()
         svc.control.assert_not_called()
         svc.close.assert_not_called()
 

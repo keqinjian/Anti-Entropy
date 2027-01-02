@@ -71,7 +71,7 @@ struct Weight {
             std::vector<std::uint16_t> half(t.bytes/2);
             file.read(t.offset,half.data(),t.bytes);
             scalar.resize(half.size());
-            std::transform(half.begin(),half.end(),scalar.begin(),ternary::detail::scale);
+            std::transform(half.begin(),half.end(),scalar.begin(),fp16::scale);
         } else {
             packed=std::make_unique_for_overwrite<Byte[]>(t.bytes);
             file.read(t.offset,packed.get(),t.bytes);

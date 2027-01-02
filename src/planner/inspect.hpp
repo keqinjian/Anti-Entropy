@@ -21,7 +21,8 @@ struct Model {
 };
 Model read_model(std::span<const std::filesystem::path> paths);
 std::string quote(std::string_view s);
-void print_host(const Host&, bool inventory);
+enum class HostView { inventory, selected, plan };
+void print_host(const Host&, HostView, std::span<const std::string_view> features = {});
 void print_plan(const Host&, const Limits&, const Model&, std::string_view tensor, unsigned rows);
 void print_compat(const Model&);
 uint64_t gpu_budget(const Device&, uint64_t cap, uint64_t reserve);

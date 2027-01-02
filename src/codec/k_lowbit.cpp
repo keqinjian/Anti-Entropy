@@ -1,12 +1,12 @@
 #include "codec/k_lowbit.hpp"
-#include "codec/ternary.hpp"
+#include "codec/fp16.hpp"
 #include <cmath>
 
 namespace ae::kquant {
 namespace {
 using Byte=std::uint8_t;
-using ternary::detail::read16;
-using ternary::detail::scale;
+using fp16::read16;
+using fp16::scale;
 
 // The GGUF low two-bit plane is stored in two 128-value halves. A
 // 32-byte strip contains four 32-value planes; each pair of 16-value

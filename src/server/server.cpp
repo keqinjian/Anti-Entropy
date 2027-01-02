@@ -1,7 +1,6 @@
 #include "protocol.hpp"
 #include "response_store.hpp"
-#include "duet.hpp"
-#include "usage.hpp"
+#include "request_job.hpp"
 #include "model/qwen_vision.hpp"
 #include "execution/stream_health.hpp"
 #include <cpp-httplib/httplib.h>
@@ -20,11 +19,9 @@ namespace ae::server {
 namespace {
 using namespace detail;
 using namespace std::chrono_literals;
-using Clock = std::chrono::steady_clock;
 using Http = httplib::Server;
 using In = httplib::Request;
 using Out = httplib::Response;
-constexpr std::array levels{"off", "low", "high", "xhigh"};
 
 void reply(Out& out, const Json& data, int status = 200) {
     out.status = status;
@@ -60,36 +57,6 @@ std::string project_id(const In& req) {
         invalid("Supply a single X-AE-Draft-Project identifier (1..64 letters, digits, dots, dashes or underscores).");
     return id;
 }
-
-double ms(Clock::duration elapsed) {
-    return std::chrono::duration<double, std::milli>(elapsed).count();
-}
-
-struct Ingress {
-    Clock::time_point headers, body, parsed;
-};
-
-struct Job {
-    Call call;
-    Account& owner;
-    const Ingress ingress;
-    const Clock::time_point received = Clock::now();
-    std::optional<Clock::time_point> started;
-    bool waiting = false, handoff = false; // Between choices: counts toward admission, but cannot run.
-    std::atomic<bool> short_arrived{false};
-    int replica = -1;
-    double image_ms = 0;
-    std::size_t image_tokens = 0;
-    std::size_t input = 0, cached = 0, cursor = 0;
-    std::atomic<std::size_t> emitted{0};
-    std::uint64_t first_sequence = 0;
-    Clock::time_point first;
-    std::atomic<bool> cancelled{false}, waiting_kv{false};
-    std::shared_ptr<PeerStream> peer;
-    std::function<void()> discard_flash_prefix;
-    Job(Call c, Account& account, Ingress times) : call(std::move(c)), owner(account), ingress(times) {}
-};
-using Ticket = std::shared_ptr<Job>;
 
 // Bound both the prompt and the output without tokenizing on the GPU worker.
 bool short_text(const Call& call) {
@@ -128,6 +95,20 @@ class Queue {
     std::string_view phase = "ok";
     Ticket projecting, paused, borrower;
 
+    bool busy() const { return !line.empty() || counting || submitting; }
+
+    void start(Job& job) {
+        job.state = Job::State::running;
+        job.started = Clock::now();
+        ++active;
+        change.notify_all();
+    }
+
+    void released() {
+        last_work = Clock::now();
+        change.notify_all();
+    }
+
     Json status() const {
         // A duet submitter can outlive both writers during the final restore.
         // This is a model hold, not an additional active request.
@@ -163,20 +144,6 @@ public:
         job.cursor = done;
     }
 
-    // One tick per model token, independent of UTF-8 buffering and SSE
-    // framing. Only the first token needs a clock read.
-    void emitted(Job& job) {
-        const auto tick = job.owner.sequence.fetch_add(1, std::memory_order_relaxed) + 1;
-        const auto n = job.emitted.load(std::memory_order_relaxed);
-        if (!n) {
-            job.first_sequence = tick;
-            job.first = Clock::now();
-        }
-        // The request thread is the only publisher. Readers that observe
-        // a nonzero count may now read the immutable first-token timestamp.
-        job.emitted.store(n + 1, std::memory_order_release);
-    }
-
     std::shared_ptr<draft::ProjectDraft> open_project(const std::string& user, std::string id) {
         std::lock_guard lock(mutex);
         require_ready();
@@ -208,7 +175,7 @@ public:
         auto next = std::make_shared<Job>(std::move(candidate), job->owner, Ingress{now, now, now});
         std::lock_guard lock(mutex);
         const auto it = std::find(line.begin(), line.end(), job);
-        if (it == line.end() || !job->handoff)
+        if (it == line.end() || !job->handoff())
             throw Error{500, "inference_error", "Generation failed."};
         if (job->cancelled)
             throw Error{409, "cancelled", "Request cancelled."};
@@ -222,9 +189,8 @@ public:
 
     bool abandon_choice(const Ticket& job) {
         std::lock_guard lock(mutex);
-        if (!job->handoff || !std::erase(line, job)) return false;
-        last_work = Clock::now();
-        change.notify_all();
+        if (!job->handoff() || !std::erase(line, job)) return false;
+        released();
         return job->cancelled;
     }
 
@@ -234,51 +200,42 @@ public:
             std::unique_lock lock(mutex);
             // A disconnect can race the claim. Drain the committed result
             // even when no more bytes can be written to this socket.
-            if (job->peer) {
-                if (offline) job->cancelled = true;
-                return true;
-            }
-            if (offline) {
-                job->waiting = false;
-                return false;
-            }
+            if (offline) job->cancelled = true;
+            if (job->peer) return true;
+            if (job->cancelled) return false;
             // The tower has a single host memory reservation. While busy,
             // let text requests pass queued images without blocking decode.
             auto eligible = [&](const Ticket& t) {
-                return !t->handoff && !t->started && !t->cancelled && (!projecting || t->call.images.empty())
+                return t->runnable() && (!projecting || t->call.images.empty())
                        && (!paused || (t == borrower && !paused->cancelled));
             };
             auto next = std::find_if(line.begin(), line.end(), eligible);
             const bool available = submitting ? paused && borrower == job && active < parallel : active < slots;
             if (available && next != line.end() && *next == job) {
-                job->started = Clock::now();
-                ++active;
                 if (!job->call.images.empty()) projecting = job;
-                change.notify_all();
+                start(*job);
                 return true;
             }
             // Signal once, after the visitor has a writer. Only the long
             // decoder can act on this hint, under the usual queue lock.
-            if (!job->waiting && single_flash && active && !paused) {
-                const auto front = std::find_if(line.begin(), line.end(), [](const Ticket& t) { return !t->handoff; });
-                if (front != line.end() && (*front)->started && (*front)->call.input.max_tokens > 128 &&
+            if (job->state == Job::State::admitted && single_flash && active && !paused) {
+                const auto front = std::find_if(line.begin(), line.end(), [](const Ticket& t) { return t->running(); });
+                if (front != line.end() && (*front)->call.input.max_tokens > 128 &&
                     short_text(job->call))
                     (*front)->short_arrived.store(true, std::memory_order_relaxed);
             }
-            job->waiting = true;
+            job->state = Job::State::waiting;
             change.wait_for(lock, 50ms);
         }
     }
 
     Ticket partner(const Ticket& owner) {
         std::lock_guard lock(mutex);
-        if (active != 1 || line.size() < 2 || paused || projecting || owner->cancelled || owner->handoff) return {};
-        auto it = std::find_if(line.begin(), line.end(), [](const Ticket& t) {
-            return !t->handoff && !t->started && !t->cancelled;
-        });
+        if (active != 1 || line.size() < 2 || paused || projecting || owner->cancelled || !owner->running()) return {};
+        auto it = std::find_if(line.begin(), line.end(), [](const Ticket& t) { return t->runnable(); });
         if (it == line.end()) return {};
         const auto& next = *it;
-        if (!next->waiting || !duet_text(next->call) ||
+        if (next->state != Job::State::waiting || !duet_text(next->call) ||
             short_text(owner->call) != short_text(next->call)) return {};
         return next;
     }
@@ -286,13 +243,11 @@ public:
     bool claim(const Ticket& owner, const Ticket& next, bool first) {
         std::lock_guard lock(mutex);
         if (phase != "ok" || active != 1 || paused || owner->cancelled || next->cancelled ||
-            owner->handoff || next->handoff || next->started || !next->waiting ||
+            !owner->running() || next->state != Job::State::waiting ||
             std::find(line.begin(), line.end(), next) == line.end()) return false;
         next->peer = std::make_shared<PeerStream>();
-        next->started = Clock::now();
-        ++active;
         if (first) ++submitting;
-        change.notify_all();
+        start(*next);
         return true;
     }
 
@@ -301,15 +256,14 @@ public:
     void submitted() {
         std::lock_guard lock(mutex);
         --submitting;
-        last_work = Clock::now();
-        change.notify_all();
+        released();
     }
 
     Ticket short_waiter(const Job& owner, unsigned committed, bool decode = false) {
         std::lock_guard lock(mutex);
         // A pipelined prefill can offer to drain a window before the last
         // stage has published any progress. The runtime excludes the tail.
-        if (owner.handoff || !owner.started || owner.cancelled || (owner.input && committed >= owner.input)) return {};
+        if (!owner.running() || owner.cancelled || (owner.input && committed >= owner.input)) return {};
         if (paused) {
             if (submitting) return {}; // A short visitor must finish before the pair resumes.
             // Only two decoding workers may alternate. A prefill guest must
@@ -318,8 +272,8 @@ public:
             return {};
         }
         for (const auto& t : line) {
-            if (t->handoff || t->started || t->cancelled) continue;
-            if (t->waiting && short_text(t->call)) return t;
+            if (!t->runnable()) continue;
+            if (t->state == Job::State::waiting && short_text(t->call)) return t;
             if (submitting) break; // A later visitor cannot pass the head of a duet queue.
         }
         return {};
@@ -329,12 +283,12 @@ public:
     // suspended peer. Normal FIFO admission resumes when the pair drains.
     void lend(const Ticket& owner, const Ticket& next, const std::function<bool()>& stopped) {
         std::unique_lock lock(mutex);
-        if (!next || owner->cancelled || owner->handoff || next->handoff) return;
+        if (!next || owner->cancelled || !owner->running() || next->handoff()) return;
         if (paused) {
             if (paused != next || borrower != owner) return;
             std::swap(paused, borrower);
         } else {
-            if (next->cancelled || std::find(line.begin(), line.end(), next) == line.end()) return;
+            if (!next->runnable() || std::find(line.begin(), line.end(), next) == line.end()) return;
             // An arrival during the save must not shorten a paired turn.
             owner->short_arrived.store(false, std::memory_order_relaxed);
             paused = owner;
@@ -346,7 +300,7 @@ public:
         while (paused == owner && borrower) {
             // Only an unclaimed grant can expire. Once started, even a
             // cancelled owner must wait for release before touching the GPU.
-            if (!borrower->started && (owner->cancelled || borrower->cancelled || Clock::now() >= deadline)) break;
+            if (!borrower->running() && (owner->cancelled || borrower->cancelled || Clock::now() >= deadline)) break;
             if (change.wait_for(lock, 50ms) != std::cv_status::timeout || owner->cancelled) continue;
             lock.unlock();
             try { if (stopped()) owner->cancelled = true; }
@@ -379,27 +333,32 @@ public:
         return false;
     }
 
-    std::size_t release(const Ticket& job, qwen::Completion& result, unsigned thoughts, const Json& visible_ms,
-                        bool reserve_choice = false) {
+    std::size_t release(const Ticket& job, qwen::Completion& result, unsigned thoughts, const Json& visible_ms) {
+        // Assemble immutable metrics without blocking other writers or control requests.
+        const auto emitted = job->emitted.load(std::memory_order_acquire);
+        const auto n = std::max(result.generated.size(), emitted);
+        auto record = job->record_turn(result, n, thoughts, visible_ms, origin);
+
         std::lock_guard lock(mutex);
         const auto it = std::find(line.begin(), line.end(), job);
-        if (it == line.end()) return result.generated.size();
-        if (job->handoff) {
-            // A transport cleanup must not account the completed turn twice.
+        if (it == line.end()) return n;
+        if (job->handoff()) {
+            // Transport cleanup can drop a reservation but never re-bill it.
             line.erase(it);
-            last_work = Clock::now();
-            change.notify_all();
-            return result.generated.size();
+            released();
+            return n;
         }
         if (job->cancelled) result.reason = "cancelled";
-        job->handoff = reserve_choice && job->call.more() &&
-            (result.reason == "stop" || result.reason == "length" || result.reason == "tool_calls");
-        if (!job->handoff) line.erase(it);
-        last_work = Clock::now();
-        if (job->started) --active;
+        const bool ran = job->running();
+        if (ran) --active;
         if (borrower == job) borrower.reset();
         if (projecting == job) projecting.reset();
-        change.notify_all();
+        if (job->call.more() &&
+            (result.reason == "stop" || result.reason == "length" || result.reason == "tool_calls"))
+            job->state = Job::State::handoff;
+        else line.erase(it);
+        released();
+
         // Revoke a failed visitor before the waiting owner can park its history.
         auto discard = std::move(job->discard_flash_prefix);
         if (discard && (result.reason == "cancelled" || result.reason == "error")) discard();
@@ -410,8 +369,6 @@ public:
             result.prompt_tokens = static_cast<unsigned>(job->input);
             result.cached_tokens = static_cast<unsigned>(job->cached);
         }
-        const auto emitted = job->emitted.load();
-        const auto n = std::max(result.generated.size(), emitted);
         aggregate.add(result, thoughts, n);
         job->owner.usage.add(result, thoughts, n);
         job->owner.observations.add(result, load_epoch, load_ms);
@@ -419,86 +376,15 @@ public:
         const auto silent = n - emitted;
         const auto end_sequence = job->owner.sequence.fetch_add(silent, std::memory_order_relaxed) + silent;
         const auto now = Clock::now();
-        Json record{
-            {"id", job->call.input.id}, {"reason", result.reason}, {"input_tokens", result.prompt_tokens},
-            {"max_tokens", job->call.input.max_tokens},
-            {"reasoning_effort", levels.at(static_cast<int>(job->call.input.effort))},
-            {"cached_tokens", result.cached_tokens}, {"output_tokens", n}, {"reasoning_tokens", thoughts},
-            {"lookup_proposed",result.lookup_proposed}, {"lookup_accepted",result.lookup_accepted},
-            {"lookup_batches",result.lookup_batches},
-            {"proposed", result.proposed}, {"accepted", result.accepted}, {"replayed", result.replayed},
-            {"repaired", result.repaired},
-            {"shared_prefix_tokens", result.shared_prefix_tokens},
-            {"history_common_tokens", result.history_common_tokens}, {"history_gap_tokens", result.history_gap_tokens()},
-            {"history_recomputed", result.history_recomputed}, {"history_repair_ms", result.history_repair_ms},
-            {"packed_prefill_tokens", result.packed_prefill_tokens},
-            {"wave_prefill_tokens", result.wave_prefill_tokens},
-            {"mixed_turns", result.mixed_turns}, {"mixed_prefill_tokens", result.mixed_prefill_tokens},
-            {"mixed_decode_rows", result.mixed_decode_rows},
-            {"qsa_interval_rows", result.qsa_interval_rows},
-            {"kv_reserved_tokens", result.kv_reserved_tokens}, {"kv_evicted_tokens", result.kv_evicted_tokens},
-            {"kv_wait_ms", result.kv_wait_ms},
-            {"coalesced_tokens", result.coalesced_tokens}, {"coalesced_rows", result.coalesced_rows},
-            {"joint_batches", result.joint_batches}, {"joint_proposed", result.joint_proposed},
-            {"joint_accepted", result.joint_accepted}, {"pipelined_tokens", result.pipelined_tokens},
-            {"verified_batches", result.verified_batches}, {"cpu_picks", result.cpu_picks},
-            {"verified_rows", result.verified_rows}, {"drafted", result.drafted},
-            {"screened_rows",result.screened_rows},
-            {"cpu_gate_batches", result.cpu_gate_batches}, {"cpu_gate_late", result.cpu_gate_late},
-            {"expert_cpu_prefill", result.host_experts.experts}, {"expert_cpu_rows", result.host_experts.rows},
-            {"expert_cpu_wire_bytes", result.host_experts.wire},
-            {"expert_cpu_single", result.host_experts.single},
-            {"expert_demand_bytes", result.host_experts.demand.bytes},
-            {"image_count", job->call.images.size()}, {"image_tokens", job->image_tokens}, {"image_ms", job->image_ms},
-            {"expert_layers", result.expert_layers}, {"expert_device_layers", result.expert_device_layers},
-            {"expert_shadow_bytes", result.expert_shadow}, {"expert_down_hits", result.expert_down_hits},
-            {"expert_panel_bytes", result.panels.bytes}, {"expert_panel_reuse_bytes", result.panels.reuse},
-            {"expert_promoted_bytes", result.panels.promoted},
-            {"expert_miss_layers", result.expert_misses}, {"expert_prefetch_bytes", result.expert_prefetch},
-            {"decode_warmup_steps", result.decode_warmup.steps}, {"decode_warmup_ms", result.decode_warmup.ms},
-            {"decode_warmup_bytes", result.decode_warmup.uploads},
-            {"expert_h2d_bytes", result.expert_bytes}, {"expert_prefill_bytes", result.expert_prefill},
-            {"expert_host_hit_bytes", result.expert_host_hits},
-            {"decoding_on_arrival", result.prefill_relay.decoding_on_arrival},
-            {"handoff_bytes", result.prefill_relay.bytes}, {"handoff_wire_bytes", result.prefill_relay.wire},
-            {"handoff_ms", result.prefill_relay.copy_ms},
-            {"prefix_stage_ms", result.prefill_relay.send_ms}, {"suffix_stage_ms", result.prefill_relay.receive_ms},
-            {"helper_stages_ms", result.prefill_relay.helper_ms},
-            {"prefill_step", result.prefill_relay.window},
-            {"relay_tokens", result.prefill_relay.relay_tokens}, {"relay_ms", result.prefill_relay.relay_ms},
-            {"ple_rows", result.row_reads}, {"ple_hits", result.row_hits},
-            {"prefill_stage_ms", result.prefill_relay.stage_ms}, {"ple_read_ms", result.prefill_relay.ple_read_ms},
-            {"decode_ple_ms", result.decode_ple_ms},
-            {"prefill_dense_rows", {{"fp32", result.prefill_dense.fp32}, {"f16", result.prefill_dense.f16},
-                                    {"f16x2", result.prefill_dense.f16x2}, {"q8_digits", result.prefill_dense.q8_digits},
-                                    {"q8_block32", result.prefill_dense.q8_block32}}},
-            {"prefill_expert_rows", {{"fp32", result.prefill_experts.fp32}, {"f16", result.prefill_experts.f16},
-                                      {"i8", result.prefill_experts.i8}, {"i8x2", result.prefill_experts.i8x2},
-                                      {"i8x3", result.prefill_experts.i8x3},
-                                      {"i8x4", result.prefill_experts.i8x4}, {"flash_iq", result.prefill_experts.flash_iq}}},
-            {"flash_iq_down_rows", result.flash_iq_down_rows},
-            {"http_body_ms", ms(job->ingress.body - job->ingress.headers)},
-            {"http_parse_ms", ms(job->ingress.parsed - job->ingress.body)},
-            {"http_admit_ms", ms(job->received - job->ingress.parsed)},
-            {"queue_ms", ms(job->started.value_or(now) - job->received)}, {"total_ms", ms(now - job->received)},
-            {"scheduler_ms", result.scheduler_ms}, {"prefill_chunks", result.prefill_chunks},
-            {"first_sequence", job->first_sequence}, {"first_at_ms", nullptr},
-            {"end_sequence", end_sequence}, {"end_at_ms", ms(now - origin)},
-            {"first_visible_ms", visible_ms}, {"model_first_ms", nullptr}, {"prompt_ms", nullptr},
-            {"decode_ms", nullptr}, {"prefill_tps", nullptr}, {"decode_tps", nullptr}};
-        const auto& widths=result.draft_cost.widths;
-        for (unsigned i=0;i<widths.size();++i) {
-            const auto& b=widths[i];
-            if (b.batches || b.skipped) record["draft_cost"].push_back({
-                {"depth",i+1},{"batches",b.batches},{"verified",b.verified},{"accepted",b.accepted},
-                {"skipped",b.skipped},{"elapsed_ms",b.elapsed_ms}});
-        }
-        const auto& bins=result.confidence.bins;
-        for (unsigned i=0;i<bins.size();++i) for (unsigned j=0;j<bins[i].size();++j) {
-            const auto& b=bins[i][j];
-            if (b.issued) record["draft_confidence"].push_back({
-                {"depth",i+1},{"decile",j},{"issued",b.issued},{"verified",b.verified},{"accepted",b.accepted}});
-        }
+        record["reason"] = result.reason;
+        record["input_tokens"] = result.prompt_tokens;
+        record["cached_tokens"] = result.cached_tokens;
+        record["end_sequence"] = end_sequence;
+        record["end_at_ms"] = ms(now - origin);
+        record["queue_ms"] = ms((ran ? job->started : now) - job->received);
+        record["total_ms"] = ms(now - job->received);
+        if (!result.generated.empty() && result.prompt_ms > 0 && result.prompt_tokens > result.cached_tokens)
+            record["prefill_tps"] = 1000. * (result.prompt_tokens - result.cached_tokens) / result.prompt_ms;
         if (auto& d = job->call.project) {
             record["project_draft"] = {{"sources", d->snapshot.size()}, {"batches", d->batches},
                 {"proposed", d->proposed}, {"accepted", d->accepted}, {"revoked", d->revoked.load()},
@@ -506,49 +392,9 @@ public:
             if (result.reason == "stop" && !thoughts) job->owner.drafts.publish(*d);
             d.reset();
         }
-        if (const auto& doc = result.document_prefix; doc.restored_tokens || doc.retained_tokens || doc.relay_bytes)
-            record["document_prefix"] = {{"restored_tokens",doc.restored_tokens},
-                                         {"retained_tokens",doc.retained_tokens},{"relay_bytes",doc.relay_bytes}};
-        if (const auto& t=result.flash_triple; t.batches)
-            record["flash_triple"]={{"batches",t.batches},{"proposed",2*t.batches},
-                                    {"first",t.first},{"both",t.both},
-                                    {"accepted",t.first+t.both},{"repaired",t.batches-t.both}};
-        if (const auto& a=result.flash_ahead; a.depth)
-            record["flash_ahead"]={{"enabled",true},{"chains",a.chains},{"drafted",a.drafted},{"depth",a.depth},
-                                   {"attempts",a.attempts},{"reused",a.reused},{"wasted",a.attempts-a.reused},
-                                   {"pair_chains",a.pair_chains},{"pair_attempts",a.pair_attempts},
-                                   {"pair_reused",a.pair_reused},{"promoted",a.promoted},
-                                   {"initial",a.initial},{"early",a.early},
-                                   {"layers",a.layers},{"wasted_layers",a.layers-a.depth*a.reused}};
-        if (const auto& cp = result.flash_checkpoint; cp.cuts || cp.rewind_bytes)
-            record["flash_prefix"] = {{"cuts",cp.cuts},{"saved_bytes",cp.cut_bytes},
-                                      {"restored_bytes",cp.rewind_bytes}};
-        if (const auto& cp = result.flash_checkpoint; cp.bytes) {
-            const char* kind = !cp.prefill_pauses ? "decode" : cp.committed_tokens == cp.position ? "window" : "layer";
-            record["flash_checkpoint"] = {{"kind", kind},
-                {"completed_layers", cp.completed_layers}, {"position", cp.position},
-                {"committed_tokens", cp.committed_tokens}, {"bytes", cp.bytes},
-                {"prefill_pauses", cp.prefill_pauses}, {"decode_pauses", cp.decode_pauses},
-                {"saved_bytes", cp.saved_bytes}, {"restored_bytes", cp.restored_bytes},
-                {"save_ms", cp.save_ms}, {"restore_ms", cp.restore_ms}, {"max_wait_ms", cp.max_wait_ms}};
-        }
-        if (job->replica >= 0) record["replica"] = job->replica;
-        if (emitted) record["first_at_ms"] = ms(job->first - origin);
-        if (!result.generated.empty()) {
-            record["model_first_ms"] = result.first_ms;
-            record["prompt_ms"] = result.prompt_ms;
-            record["decode_ms"] = result.decode_ms;
-            if (result.prompt_ms > 0 && result.prompt_tokens > result.cached_tokens)
-                record["prefill_tps"] = 1000. * (result.prompt_tokens - result.cached_tokens) / result.prompt_ms;
-            if (result.decode_ms > 0 && n > 1) record["decode_tps"] = 1000. * (n - 1) / result.decode_ms;
-        }
         auto& history = job->owner.recent;
-        history.push_front(std::move(record));
+        history.push_front(std::make_shared<const Json>(std::move(record)));
         if (history.size() > 32) history.pop_back();
-        if (job->handoff) {
-            job->started.reset();
-            job->waiting = false;
-        }
         return n;
     }
 
@@ -581,8 +427,7 @@ public:
         // Check all principals and close admission in the same critical section.
         // A quiet poll on Studio's own account cannot establish global idleness.
         const bool idle = action == "try-unload";
-        if (idle && (phase != "ok" || !line.empty() || counting || submitting ||
-                     Clock::now() - last_work < 90s)) {
+        if (idle && (phase != "ok" || busy() || Clock::now() - last_work < 90s)) {
             auto result = status();
             result["acquired"] = false;
             return result;
@@ -597,7 +442,7 @@ public:
         }
         const bool load = action == "load";
         if (load == (phase != "unloaded")) return status();
-        if (!line.empty() || counting || submitting)
+        if (busy())
             throw Error{409, "model_busy", "Drain first and wait for all requests to finish."};
         for (auto& [_, account] : accounts) account.drafts.clear();
         phase = load ? "loading" : "unloading";
@@ -634,7 +479,7 @@ public:
         auto report = [&](const std::string& name, const Account& account) {
             unsigned running = 0, waiting = 0;
             for (auto& job : line) if (job->call.input.principal == name) {
-                if (!job->handoff && job->started && job != paused) ++running;
+                if (job->running() && job != paused) ++running;
                 else ++waiting;
             }
             return account.usage.report(parallel, running, waiting);
@@ -648,26 +493,25 @@ public:
     }
 
     Json requests(const std::string& user) {
-        std::lock_guard lock(mutex);
-        auto jobs = Json::array();
-        for (auto& job : line) {
-            if (job->call.input.principal != user) continue;
-            const auto n = job->emitted.load(std::memory_order_acquire);
-            const auto now = Clock::now();
-            Json row{{"id", job->call.input.id}, {"elapsed_ms", ms(now - job->received)},
-                     {"status", job->cancelled ? "cancelling" : job->handoff ? "queued" :
-                                job == paused ? "paused" : job->waiting_kv ? "waiting_kv" :
-                                job->started ? "running" : "queued"},
-                     {"input_tokens", job->input}, {"cached_tokens", job->cached},
-                     {"prefilled_tokens", job->cursor - job->cached}, {"output_tokens", n},
-                     {"max_tokens", job->call.input.max_tokens}, {"first_at_ms", nullptr}, {"decode_tps", nullptr}};
-            if (n) row["first_at_ms"] = ms(job->first - origin);
-            if (n > 1 && now > job->first) row["decode_tps"] = 1000. * (n - 1) / ms(now - job->first);
-            jobs.push_back(std::move(row));
+        // Sample health and queue at the same admission boundary. Large finished
+        // traces are immutable, so copying them never blocks the next admission.
+        Json view;
+        std::vector<std::shared_ptr<const Json>> recent;
+        {
+            std::lock_guard lock(mutex);
+            view["health"] = status();
+            auto& jobs = view["requests"] = Json::array();
+            for (const auto& job : line)
+                if (job->call.input.principal == user) jobs.push_back(job->snapshot(job == paused, origin));
+            const auto& account = accounts[user];
+            recent.assign(account.recent.begin(), account.recent.end());
+            view["observations"] = account.observations.report();
+            view["token_sequence"] = account.sequence.load();
+            view["at_ms"] = ms(Clock::now() - origin);
         }
-        auto& account = accounts[user];
-        return {{"requests", jobs}, {"recent", account.recent}, {"observations", account.observations.report()},
-                {"token_sequence", account.sequence.load()}, {"at_ms", ms(Clock::now() - origin)}};
+        auto& rows = view["recent"] = Json::array();
+        for (const auto& row : recent) rows.push_back(*row);
+        return view;
     }
 };
 
@@ -678,11 +522,14 @@ Json describe(const Options& options) {
     const auto f = options.features;
     const auto runtime = options.active_features ? options.active_features() : options.runtime;
     Json formats = Json::array({"text","json_object","json_array","json_schema"});
-    Json efforts = f.graded_reasoning ? Json(levels) : Json::array({"off","high"});
-    Json aliases{{"none","off"},{"medium","high"}};
-    if (f.graded_reasoning) aliases["max"]="xhigh";
+    Json efforts = f.graded_reasoning ? Json(qwen::effort_names) : Json::array({"off","high"});
+    Json aliases=Json::object();
+    for (auto [alias, level] : effort_aliases)
+        if (f.graded_reasoning || level!=qwen::Effort::xhigh) aliases[alias]=qwen::effort_name(level);
+    std::string_view compute = options.cpu_int8 ? "cpu-int8" : matmul_name(options.matmul);
+    if (!options.native_matmul.empty()) compute = options.native_matmul;
     return {{"id", options.model}, {"object", "model"}, {"owned_by", "local"},
-            {"reasoning_efforts", efforts}, {"default_effort", levels.at(static_cast<int>(options.effort))},
+            {"reasoning_efforts", efforts}, {"default_effort", qwen::effort_name(options.effort)},
             {"effort_aliases", aliases},
             {"parallel", capacity(options)}, {"context_length", options.context},
             {"flash_duet", bool(options.duet)}, {"duet_short_limit", options.duet ? 128 : 0},
@@ -702,7 +549,7 @@ Json describe(const Options& options) {
             {"flash_checkpoint_full_bytes", runtime.flash_checkpoint_full_bytes},
             {"flash_checkpoint_tokens", runtime.flash_checkpoint_tokens},
             {"kv_pool_tokens", options.kv_pool_tokens},
-            {"matmul", options.cpu_int8 ? std::string_view("cpu-int8") : matmul_name(options.matmul)},
+            {"matmul", compute}, {"draft_backend", options.draft_backend},
             {"cpu_int8", options.cpu_int8},
             {"codec_policy", codec_policy_name(options.codec_policy)},
             {"max_tokens", options.max_tokens},
@@ -799,13 +646,13 @@ struct Service {
             cb.yield = [&] { queue.lend(job, std::exchange(selected, {}), cb.cancelled); };
         }
         cb.emit = [&](std::string_view bytes) {
-            queue.emitted(*job);
+            job->emit();
             if (job->cancelled || stop.stop_requested() || output_error || !writable) return;
             // Let the runtime reach its own cancellation boundary and return
             // actual token counts even on malformed output.
             try { output->token(bytes); }
             catch (...) { output_error = std::current_exception(); }
-            if (visible_ms.is_null() && output->visible()) visible_ms = ms(Clock::now() - job->received);
+            if (!output_error && visible_ms.is_null() && output->visible()) visible_ms = ms(Clock::now() - job->received);
         };
         auto finish = [&](Completion result, std::optional<Error> error = {}) {
             if (!output) return false;
@@ -837,7 +684,7 @@ struct Service {
                 }
                 ~Reservation() { close(); }
             } reservation{queue, job, job->call.more()};
-            const auto n = queue.release(job, result, output->reasoning_tokens(), visible_ms, reservation.pending);
+            const auto n = queue.release(job, result, output->reasoning_tokens(), visible_ms);
             const bool committed = result.reason == "stop" || result.reason == "length";
             if (result.reason == "cancelled") error.reset();
             attempt([&] {
@@ -965,13 +812,21 @@ void test_choice_handoff() {
     const auto now = Clock::now();
     auto first = queue.admit(std::move(call), {now, now, now});
     require(queue.acquire(first, [] { return false; }), "first choice admission");
+    queue.progress(*first, 8, 3, 8);
+    first->emit();
     Completion result;
     result.reason = "stop";
     result.generated.push_back(1);
-    queue.release(first, result, 0, nullptr, true);
+    queue.release(first, result, 0, nullptr);
     require(queue.health()["active"] == 0 && queue.health()["queued"] == 1,
             "handoff lost its logical admission");
     const auto& id = first->call.choices->id;
+    const auto status = queue.requests("local");
+    require(status.at("health")==queue.health(), "handoff status and queue disagree");
+    const auto& row = status.at("requests").at(0);
+    require(row.at("id")==id && row.at("handoff")==true && row.at("output_tokens")==0 &&
+            row.at("prefilled_tokens")==0 && row.at("first_at_ms").is_null() &&
+            status.at("recent").at(0).at("output_tokens")==1, "handoff repeated completed choice progress");
     require(!queue.cancel(id, "guest") && queue.cancel(id, "local"), "handoff lost owner cancellation");
     bool cancelled = false;
     try { queue.continue_choice(first); }

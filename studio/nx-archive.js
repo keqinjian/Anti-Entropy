@@ -1,11 +1,13 @@
 'use strict';
 
 nx.register('archive', (() => {
-    const PHASES = [['inspect','通读'], ['review','审阅'], ['patch','补丁'], ['small','小改'], ['medium','中改']];
-    const COLORS = ['var(--ink)', 'var(--accent)', 'var(--signal)', 'var(--ink2)', 'var(--line2)'];
-    const sets = typeof replaySets === 'undefined' ? [] : replaySets;
-    const flow = typeof observedFlow === 'undefined' ? null : observedFlow;
-    let root, pick = 0, cold = false;
+    const COLORS = ['var(--ink)', 'var(--accent)', 'var(--signal)', 'var(--ink2)', 'var(--line2)', 'var(--hi)', 'var(--ink3)'];
+    const sets = [...replaySets, ...releaseEvidence.map(s => nxReports.dataset(s.rows, s.kind, true))];
+    const bundled = sets.length;
+    const phases = set => Object.entries(set.names || nxReports.phases.session);
+    const count = set => set.total || phases(set).length;
+    const comparable = set => set.comparable !== false && set.rows.every(r => r.metrics.passed === count(set));
+    let root, pick = 0, cold = false, flow = observedFlow;
 
     function lanes(set) {
         const total = r => (cold ? r.metrics.startup_and_task_ms : r.metrics.total_ms);
@@ -13,22 +15,22 @@ nx.register('archive', (() => {
         const best = Math.min(...set.rows.map(total));
         return set.rows.map((r, i) => {
             const startup = cold ? (r.metrics.startup_and_task_ms - r.metrics.total_ms) : 0;
-            const parts = PHASES.map(([k]) => r.requests[k]?.total_ms || 0);
-            return html`<div class="arch-row" ${attr('data-best', total(r) === best)}>
+            const parts = phases(set).map(([k]) => r.requests[k].total_ms);
+            return html`<div class="arch-row" ${attr('data-best', comparable(set) && total(r) === best)}>
                 <div class="who"><b>${set.labels[i]}</b><div class="lab" style="margin-top:4px">${(set.devices[i] || []).join(' + ')}</div></div>
                 <div class="lane">${cold ? html`<i style="width:${startup / max * 100}%;background:repeating-linear-gradient(-45deg,var(--line2) 0 3px,transparent 3px 6px)" title="启动 ${fmt.sec(startup)} s"></i>` : ''}
-                    ${parts.map((ms, j) => html`<i style="width:${ms / max * 100}%;background:${COLORS[j]}" title="${PHASES[j][1]} · ${fmt.sec(ms)} s"></i>`)}</div>
+                    ${parts.map((ms, j) => html`<i style="width:${ms / max * 100}%;background:${COLORS[j]}" title="${phases(set)[j][1]} · ${fmt.sec(ms)} s"></i>`)}</div>
                 <div class="num sm" style="text-align:right">${fmt.sec(total(r))}<small>s</small></div>
             </div>`;
         });
     }
     function table(set) {
-        return html`<div class="scroll-x" style="margin-top:14px"><table class="tbl"><thead><tr><th>配置</th><th class="r">首字 s</th><th class="r">新增预填 tok/s</th>
+        return html`<div class="scroll-x" style="margin-top:14px"><table class="tbl"><thead><tr><th>配置</th><th class="r">首字 s</th><th class="r">首轮预填 tok/s</th><th class="r">后续预填 tok/s</th>
             <th class="r">生成 tok/s</th><th class="r">任务 s</th><th class="r">启动 s</th><th class="r">显存 GiB</th><th class="r">通过</th></tr></thead>
             <tbody>${set.rows.map((r, i) => html`<tr><td class="t"><b>${set.labels[i]}</b></td><td class="r">${fmt.sec(r.metrics.ttft_ms)}</td>
-                <td class="r">${fmt.num(r.metrics.fresh_prefill_tps)}</td><td class="r">${fmt.dec(r.metrics.decode_tps, 1)}</td>
+                <td class="r">${fmt.num(r.metrics.fresh_prefill_tps)}</td><td class="r">${fmt.num(r.metrics.prefill_tps)}</td><td class="r">${fmt.dec(r.metrics.decode_tps, 1)}</td>
                 <td class="r">${fmt.sec(r.metrics.total_ms)}</td><td class="r">${fmt.dec(r.startup_s, 1)}</td>
-                <td class="r">${fmt.gib(r.plan?.vram_bytes)}</td><td class="r">${r.metrics.passed ?? '—'} / 5</td></tr>`)}</tbody></table></div>`;
+                <td class="r">${fmt.gib(r.plan?.vram_bytes)}</td><td class="r">${r.metrics.passed ?? '—'} / ${count(set)}</td></tr>`)}</tbody></table></div>`;
     }
 
     function flowChart() {
@@ -46,7 +48,7 @@ nx.register('archive', (() => {
         const peak = rows.reduce((a, b) => (b.rate > a.rate ? b : a), rows[0]);
         const written = rows.filter(r => r.writing).reduce((n, r) => n + r.rate * r.dt / 1000, 0);
         const busy = rows.filter(r => r.writing).reduce((n, r) => n + r.dt, 0);
-        return html`<div class="ph"><span class="pi">02</span><h2>吞吐实录</h2><span class="en">THROUGHPUT LOG</span>
+        return html`<div class="ph"><span class="pi">02</span><h2>${flow === observedFlow ? '吞吐实录' : '本地吞吐实录'}</h2><span class="en">THROUGHPUT LOG</span>
                 <div class="tools"><span class="lab">${modelName(flow.model)} · ${fmt.tokens(flow.context)} · ${flow.lanes} 路</span></div></div>
             <div class="metrics" style="margin-bottom:14px">
                 <div><span class="lab">平均生成</span><span class="num md">${fmt.dec(busy ? written / busy * 1000 : 0, 1)}<small>tok/s</small></span></div>
@@ -71,39 +73,65 @@ nx.register('archive', (() => {
         const totals = set ? set.rows.map(r => (cold ? r.metrics.startup_and_task_ms : r.metrics.total_ms)) : [];
         const best = Math.min(...totals), base = totals[0];
         return html`<span class="deco-word" aria-hidden="true">MEASURED</span>
-            <div class="ar-copy"><div class="row"><span class="tag acc">FIELD RECORD</span><span class="lab">开发机 · 真实工单 · 逐请求计时</span></div>
+            <div class="ar-copy"><div class="row"><span class="tag acc">FIELD RECORD</span><span class="lab">${pick === bundled ? '本地导入' : '开发机'} · 逐请求计时</span></div>
                 <h2>实测档案</h2>
-                <p>同一份长文工单，从单卡到多卡逐级提速，每一个数字都来自真机计时。<br>本机的成绩，在「运行」页实时生成。</p></div>
-            ${set ? html`<div class="ar-stats">
-                <div><span class="lab">最快完成 · ${set.labels[totals.indexOf(best)]}</span><span class="num xl">${fmt.sec(best)}<small>s</small></span></div>
-                <div><span class="lab">相对${set.labels[0]}</span><span class="num xl">${fmt.dec(base / best, 2)}<small>×</small></span></div></div>` : ''}`;
+                <p>对照随附实测，或导入本地的会话、吞吐、预填和历史报告。<br>报告由浏览器读取，刷新后清除。</p>
+                <div class="row"><button id="ar-open" class="b sm">导入报告</button>
+                    ${sets.length > bundled || flow !== observedFlow ? html`<button class="b sm ghost" id="ar-clear">清除导入</button>` : ''}</div></div>
+            ${set && comparable(set) ? html`<div class="ar-stats">
+                <div><span class="lab">${totals.length > 1 ? '最快完成' : '完成耗时'} · ${set.labels[totals.indexOf(best)]}</span><span class="num xl">${fmt.sec(best)}<small>s</small></span></div>
+                ${totals.length > 1 ? html`<div><span class="lab">相对${set.labels[0]}</span><span class="num xl">${fmt.dec(base / best, 2)}<small>×</small></span></div>` : ''}</div>` : ''}`;
+    }
+
+    async function load(input) {
+        const files = Array.from(input.files);
+        input.value = '';
+        if (!files.length) return;
+        if (files.length > 2) return nx.notice('请选择一份报告，或两份同题预填、历史报告。');
+        try {
+            const result = nxReports.parse(await Promise.all(files.map(async f => JSON.parse(await f.text()))));
+            if (result.set) { sets[bundled] = result.set; pick = bundled; cold = false; }
+            else flow = result.flow;
+            render();
+            if (result.flow) $('ar-flow').scrollIntoView({block:'start'});
+        } catch {
+            nx.notice('请检查报告是否完整。双份对照需使用相同任务、权重和设备。');
+        }
     }
 
     function mount(node) {
         root = node;
-        root.innerHTML = esc(html`<div class="g"><section class="p dark c12 ar-head" id="ar-head"></section>
+        root.innerHTML = esc(html`<input type="file" id="ar-file" multiple hidden accept=".json,application/json">
+            <div class="g"><section class="p dark c12 ar-head" id="ar-head"></section>
             <section class="p c12" id="ar-replay"></section><section class="p c12" id="ar-flow"></section></div>`);
+        $('ar-file').onchange = e => load(e.target);
         root.addEventListener('click', event => {
             const b = event.target.closest('button');
+            if (b?.id === 'ar-open') $('ar-file').click();
+            if (b?.id === 'ar-clear') { sets.length = bundled; pick = 0; flow = observedFlow; render(); }
             if (b?.dataset.set) { pick = Number(b.dataset.set); render(); }
             if (b?.id === 'ar-cold') { cold = !cold; render(); }
         });
+        render();
     }
     function render() {
-        if (!root) return;
         const set = sets[pick];
+        const startup = set?.rows.every(r => fmt.finite(r.metrics.startup_and_task_ms));
+        if (!startup) cold = false;
         write(root.querySelector('#ar-head'), head());
         write(root.querySelector('#ar-replay'), set ? html`<div class="ph"><span class="pi">01</span><h2>同题会话对照</h2><span class="en">SESSION REPLAY</span>
-                <div class="tools"><button class="b sm ${cold ? 'ink' : 'ghost'}" id="ar-cold" aria-pressed="${cold}">计入启动</button></div></div>
+                <div class="tools"><button class="b sm ${cold ? 'ink' : 'ghost'}" id="ar-cold" aria-pressed="${cold}" ${attr('disabled',!startup)}>${startup ? '计入启动' : '缺少启动计时'}</button></div></div>
             ${sets.length > 1 ? html`<div class="seg" style="margin-bottom:14px">${sets.map((x, i) => html`<button data-set="${i}" aria-pressed="${i === pick}">${x.title}</button>`)}</div>` :
                 html`<p class="lab" style="margin-bottom:10px">${set.title}</p>`}
-            <div class="legend" style="margin-bottom:6px">${PHASES.map(([, n], i) => html`<span><i style="background:${COLORS[i]}"></i>${n}</span>`)}
+            <div class="legend" style="margin-bottom:6px">${phases(set).map(([, n], i) => html`<span><i style="background:${COLORS[i]}"></i>${n}</span>`)}
                 ${cold ? html`<span><i style="background:repeating-linear-gradient(-45deg,var(--line2) 0 2px,transparent 2px 4px)"></i>启动</span>` : ''}</div>
             ${lanes(set)}${table(set)}
-            <p class="note">五个请求依次读取同一份长文并追问；条长为耗时，最短者高亮。后续请求命中前文缓存，所以远快于首个通读。</p>` :
+            <p class="note">${!comparable(set) ? '存在未通过的任务或输入输出差异，仅展示实测耗时。' :
+                set.kind === 'prefill' ? '七项预填独立计时，生成速度排除首次冷请求。' : '条长为任务耗时。后续请求可复用先前的上下文。'}</p>` :
             html`<div class="empty">没有随附的会话记录。</div>`);
         root.querySelector('#ar-flow').hidden = !flow;
         write(root.querySelector('#ar-flow'), flowChart());
     }
-    return {mount, render};
+    // Imported and bundled records are independent of the engine polling cycle.
+    return {mount};
 })());

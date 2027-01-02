@@ -277,7 +277,10 @@ Json Output::finish(const qwen::Completion& result, std::size_t output_tokens, R
     const std::string state = result.reason == "length" ? "incomplete"
                             : result.reason == "cancelled" ? "cancelled" : "completed";
     auto out = response(state);
-    if (tool && !tool->name.empty()) finish_function(true);
+    // Cancellation can win after the decoder read a name but rejected the
+    // function. Close only an item that was actually opened on this stream.
+    if (tool && !items.empty() && items.back().at("type") == "function_call" &&
+        items.back().at("status") == "in_progress") finish_function(true);
     out["output"] = std::move(items);
     out["usage"] = cost;
     if (state == "incomplete") out["incomplete_details"] = {{"reason", "max_output_tokens"}};

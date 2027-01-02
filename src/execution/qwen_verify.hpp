@@ -1,6 +1,7 @@
 #pragma once
 
 #include "execution/qwen.hpp"
+#include "execution/verified_prefix.hpp"
 
 #include <algorithm>
 #include <array>
@@ -44,15 +45,13 @@ struct Trial {
             ++stats.lookup_batches;
             stats.lookup_proposed+=guesses;
         }
-        while (kept<rows_in_path) {
-            int id=checked_id(target[kept]);
-            result[kept++]=id;
-            if (kept==rows_in_path || id!=input[kept]) break;
-            ++stats.accepted;
-            ++stats.joint_accepted;
-            stats.lookup_accepted+=copied;
-            if (tokenizer.is_stop(id)) break;
-        }
+        const auto prefix=draft::verify_prefix(input.first(rows_in_path),
+            [&](int i) { return result[i]=checked_id(target[i]); },
+            [&](int id) { return tokenizer.is_stop(id); });
+        kept=prefix.kept;
+        stats.accepted+=prefix.matches;
+        stats.joint_accepted+=prefix.matches;
+        if (copied) stats.lookup_accepted+=prefix.matches;
         stats.coalesced_tokens+=kept;
         stats.coalesced_rows+=rows*kept;
         if (kept<rows_in_path) stats.repaired+=kept;

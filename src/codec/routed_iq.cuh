@@ -1,5 +1,6 @@
 #pragma once
 #include "q6x4.detail.cuh"
+#include <cstdlib>
 
 namespace ae::cuda {
 namespace {
@@ -210,9 +211,10 @@ __device__ __forceinline__ void down_pair(const T* w, const float* x, float* y,
 
 template<class T, bool gate, bool pairs>
 __global__ void verify(const unsigned char* w, const unsigned char* u, const float* x, float* y,
-                       const Routes* top, const int* slots, int stride) {
+                       const Routes* top, const int* slots, int stride, bool join) {
     int expert, order[4];
-    const int count = direct_order(top, expert, order);
+    const int count = join ? window_order(top, expert, order)
+                           : direct_order(top, expert, order, blockIdx.y & ~31u);
     if (!count) return;
     // The one-row cache uploads eight slots in rank order. Batches use
     // the reverse map indexed by the original expert id.
@@ -237,7 +239,7 @@ __global__ void verify(const unsigned char* w, const unsigned char* u, const flo
 // Sparse verification windows read just the selected routes. On full
 // windows eight warps share sixteen gathered vectors and double buffer
 // their 256-column stripes. Each warp produces two adjacent channels.
-template<class T, bool wide>
+template<class T, bool wide, int panels = 1>
 __global__ void project(const unsigned char* weights, const float* x, float* y,
                         int cols, int rows, int stride, const int* offsets,
                         const int* order, const int* slots, int divisor) {
@@ -250,11 +252,16 @@ __global__ void project(const unsigned char* weights, const float* x, float* y,
     const int count = min(width, offsets[expert + 1] - first);
     if (slot < 0 || count <= 0) return;
     order += first;
-    const int row = channels * (blockDim.y * blockIdx.x + warp), pitch = cols / 256;
+    const int row = channels * (blockDim.y * blockIdx.x * panels + warp);
+    const int pitch = panels > 1 ? 2 : cols / 256;
     const auto* w = reinterpret_cast<const T*>(weights + size_t(slot) * stride) + row * pitch;
     const int token = wide ? min(2 * warp + lane / 16, count - 1) : 0;
     x += (order[token] / divisor) * cols;
-    float sums[width * channels] = {};
+    auto store = [&](float (&sums)[width * channels], int out) {
+        const float result = transpose_sum(sums, lane);
+        const int i = lane / channels;
+        if (i < count) y[order[i] * rows + out + lane % channels] = result;
+    };
     if constexpr (wide) {
         __shared__ __align__(16) float panel[2][width][256];
         auto stage = [&](int index) {
@@ -262,24 +269,39 @@ __global__ void project(const unsigned char* weights, const float* x, float* y,
             q6x4::stage<8>(dst, reinterpret_cast<const float4*>(x + 256 * index));
         };
         stage(0);
-        #pragma unroll 1
-        for (int b = 0; b < pitch; ++b) {
-            float a[8], d[8];
-            expand(w[b], a);
-            expand(w[pitch + b], d);
+        // Down's two stripes fill the same 32 KiB as a streaming tile.
+        // Gather once, then keep them immutable across adjacent panels.
+        if constexpr (panels > 1) {
+            stage(1);
             q6x4::wait_tile();
-            if (b + 1 < pitch) stage(b + 1);
-            #pragma unroll
-            for (int p = 0; p < 8; ++p) {
+        }
+        #pragma unroll 1
+        for (int j = 0; j < panels; ++j) {
+            float sums[width * channels] = {};
+            const auto* tile = w + j * 16 * pitch;
+            #pragma unroll 1
+            for (int b = 0; b < pitch; ++b) {
+                float a[8], d[8];
+                expand(tile[b], a);
+                expand(tile[pitch + b], d);
+                if constexpr (panels == 1) {
+                    q6x4::wait_tile();
+                    if (b + 1 < pitch) stage(b + 1);
+                }
                 #pragma unroll
-                for (int i = 0; i < width; ++i) {
-                    const float v = panel[b & 1][i][32 * p + lane];
-                    sums[2 * i] = fmaf(a[p], v, sums[2 * i]);
-                    sums[2 * i + 1] = fmaf(d[p], v, sums[2 * i + 1]);
+                for (int p = 0; p < 8; ++p) {
+                    #pragma unroll
+                    for (int i = 0; i < width; ++i) {
+                        const float v = panel[b & 1][i][32 * p + lane];
+                        sums[2 * i] = fmaf(a[p], v, sums[2 * i]);
+                        sums[2 * i + 1] = fmaf(d[p], v, sums[2 * i + 1]);
+                    }
                 }
             }
+            store(sums, row + j * 16);
         }
     } else {
+        float sums[1] = {};
         for (int b = 0; b < pitch; ++b) {
             float a[8];
             expand(w[b], a);
@@ -287,17 +309,19 @@ __global__ void project(const unsigned char* weights, const float* x, float* y,
             for (int p = 0; p < 8; ++p)
                 sums[0] = fmaf(a[p], x[b * 256 + 32 * p + lane], sums[0]);
         }
+        store(sums, row);
     }
-    const float result = transpose_sum(sums, lane);
-    const int i = lane / channels;
-    if (i < count) y[order[i] * rows + row + lane % channels] = result;
 }
 } // namespace iq
 } // namespace
 
 void direct_iq(Encoding type, const void* weights, const void* up, const float* x, float* y,
                int n, const Routes* top, const int* slots, cudaStream_t stream, int slot_bytes, bool quartets) {
-    if (n < 1 || n > 4) throw std::invalid_argument("direct IQ needs 1 to 4 tokens");
+    if (n < 1 || n > 16) throw std::invalid_argument("direct IQ needs 1 to 16 tokens");
+    static const bool join = [] {
+        const char* mode = std::getenv("AE_IQ_WINDOW");
+        return !mode || *mode != '4';
+    }();
     auto run = [&](auto block, auto fused) {
         using T = decltype(block);
         constexpr bool gate = decltype(fused)::value;
@@ -307,7 +331,7 @@ void direct_iq(Encoding type, const void* weights, const void* up, const float* 
         const dim3 grid((gate ? 512 : 2048) / channels, 8 * n);
         kernel<<<grid, dim3(32,4), 0, stream>>>(
             static_cast<const unsigned char*>(weights), static_cast<const unsigned char*>(up),
-            x, y, top, slots, stride);
+            x, y, top, slots, stride, n > 4 && join);
     };
     if (up) {
         if (type == Encoding::IQ3_XXS) return run(detail::IQ3XXS{}, std::true_type{});
@@ -326,14 +350,16 @@ void direct_iq(Encoding type, const void* weights, const void* up, const float* 
 
 void grouped_iq(Encoding type, const void* weights, const float* x, float* y,
                 int cols, int rows, int routes, const int* offsets, const int* order,
-                const int* slots, int divisor, cudaStream_t stream, int slot_bytes) {
+                const int* slots, int divisor, cudaStream_t stream, int slot_bytes, bool reuse) {
     const bool wide = routes >= 1024;
-    const dim3 grid(rows / (wide ? 16 : 4), wide ? 256 + routes / 16 : routes);
+    constexpr int panels = detail::q6x4::panels<512>;
+    const bool keep = reuse && wide && cols == 512 && rows % (16 * panels) == 0;
+    const dim3 grid(rows / (wide ? 16 : 4) / (keep ? panels : 1), wide ? 256 + routes / 16 : routes);
     const dim3 block(32, wide ? 8 : 4);
     auto launch = [&](auto block_type) {
         using T = decltype(block_type);
         const int stride = slot_bytes ? slot_bytes : rows * (cols / 256) * int(sizeof(T));
-        auto run = wide ? iq::project<T, true> : iq::project<T, false>;
+        auto run = keep ? iq::project<T, true, panels> : wide ? iq::project<T, true> : iq::project<T, false>;
         run<<<grid, block, 0, stream>>>(static_cast<const unsigned char*>(weights), x, y,
                                        cols, rows, stride, offsets, order, slots, divisor);
     };

@@ -1,4 +1,5 @@
 #include "model/qwen_text.hpp"
+#include "execution/qwen_io.hpp"
 
 #include <iostream>
 #include <stdexcept>
@@ -74,6 +75,22 @@ try {
         throw std::runtime_error("multiturn template mismatch");
 
     const std::array definitions{std::string(R"({"function":{"name":"lookup"},"type":"function"})")};
+    Request prompt;
+    prompt.prompt="go";
+    prompt.tools.assign(definitions.begin(),definitions.end());
+    const auto encoded=encode(tok,prompt);
+    const Message user{"user","go"};
+    if (encoded!=tok.chat({&user,1},Effort::off,definitions) || encoded==tok.chat("go"))
+        throw std::runtime_error("single prompt dropped tool definitions");
+    bool disconnected=false;
+    Callbacks callbacks;
+    callbacks.emit=[&](std::string_view) { disconnected=true; };
+    callbacks.cancelled=[&] { return disconnected; };
+    Completion last;
+    last.generated={tok.encode("a").front()};
+    OutputCursor cursor{tok,last,callbacks};
+    if (cursor.flush(1) || last.reason!="cancelled")
+        throw std::runtime_error("final write lost cancellation");
     std::array tools{
         Message{"user", "go"},
         Message{"assistant", "", "  notes  ", {{"first", "lookup", {{"id", "12"}}}, {"second", "lookup", {}}}},

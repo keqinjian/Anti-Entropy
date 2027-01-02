@@ -131,7 +131,7 @@ __device__ __forceinline__ Sequence select(Indexed memory) {
 
 // One warp owns two complete state rows. Read once per contiguous sequence,
 // keep all 256 values in registers and commit only the final rows.
-template<bool single, class Shape, bool resume, class Memory>
+template<bool single, class Shape, int resume, class Memory>
 __global__ void recur(const float* x, const float* ba, const float* conv,
                       const float* decay_w, const float* bias, const AE_GRID_CONSTANT Memory memory,
                       float* out, int n) {
@@ -158,9 +158,10 @@ __global__ void recur(const float* x, const float* ba, const float* conv,
         #pragma unroll
         for (int j = 0; j < 4; ++j) cells[r][j] = row[r * warps * width + j * 32];
     }
-    if constexpr (resume) {
-        if (*memory.mask & (1 << blockIdx.z)) {
-            const float* prior = memory.update(1, 2).input;
+    if constexpr (resume != 0) {
+        const int count = resume == 1 ? ((*memory.mask >> blockIdx.z) & 1) : *memory.mask;
+        for (int r0 = 0; r0 < count; ++r0) {
+            const float* prior = memory.updates[resume == 1 ? blockIdx.z : r0].input;
             const float d = prior[pair_decay + head];
             float k[4];
             #pragma unroll
@@ -285,11 +286,11 @@ __global__ void finish(const float* x, const float* norm, const AE_GRID_CONSTANT
 
 // One launch covers all layers and accepted draft lengths. The recurrence
 // state is contiguous after the three history rows of each layer.
-template<class Shape, bool matrix_only = false>
+template<class Shape, bool matrix_only = false, bool dynamic = false>
 __global__ void commit_updates(const AE_GRID_CONSTANT GdnPrefix prefix,
-                               const GdnRecord<Shape::heads>* updates, int steps) {
+                               const GdnRecord<Shape::heads>* updates, int steps, const int* pending = nullptr) {
     constexpr int channels = Shape::channels, cells = Shape::values * width;
-    const int id = blockIdx.z, count = prefix.accepted[id];
+    const int id = blockIdx.z, count = dynamic ? *pending : prefix.accepted[id];
     if (!count) return;
     const int layer = blockIdx.y;
     updates += (layer * gridDim.z + id) * (steps - 1);
@@ -332,6 +333,27 @@ __global__ void defer_pair(const AE_GRID_CONSTANT GdnPrefix prefix, GdnUpdate* u
     if (i < pair_delta) rec.input[i] = rec.key[i];
     else if (i < pair_decay) rec.input[i] = rec.delta[i - pair_delta];
     else if (i < pair_decay + Qwen4::heads) rec.input[i] = rec.decay[i - pair_decay];
+}
+
+// History and factors for one channel have the same owner. Consume the
+// accepted convolution inputs first, then reuse them for the next recur.
+__global__ void defer_window(float* history, GdnCarry carry, int count) {
+    constexpr int channels = Qwen4::channels;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (!i && !blockIdx.y) *carry.pending = count;
+    auto* updates = carry.records + blockIdx.y * carry.pitch;
+    history += blockIdx.y * (3 * channels + Qwen4::values * width);
+    #pragma unroll
+    for (int t = 0; t < 3; ++t) {
+        const int j = count + t - 3;
+        history[t * channels + i] = j >= 0 ? updates[j].input[i] : history[(count + t) * channels + i];
+    }
+    for (int t = 0; t < count; ++t) {
+        auto& rec = updates[t];
+        if (i < pair_delta) rec.input[i] = rec.key[i];
+        else if (i < pair_decay) rec.input[i] = rec.delta[i - pair_delta];
+        else if (i < pair_decay + Qwen4::heads) rec.input[i] = rec.decay[i - pair_decay];
+    }
 }
 
 // A group shares one normalized Q/K pair across all value heads.
@@ -658,7 +680,7 @@ void prefill(const float* x, const float* ba, const float* conv, const float* de
 
 #include "gdn_block.cuh"
 
-template<bool single, class Shape = Qwen4, bool resume = false, class Memory>
+template<bool single, class Shape = Qwen4, int resume = 0, class Memory>
 void apply_gdn(const float* x, const float* ba, const float* conv, const float* decay,
                const float* bias, const float* norm, Memory memory, float* out,
                int steps, int lanes, cudaStream_t stream, __half* packed = nullptr) {
@@ -761,6 +783,31 @@ void gdn_resume(const float* qkvz, const float* beta_alpha, const float* conv_w,
 
 void gdn_defer(const GdnPrefix& prefix, GdnUpdate* updates, int layers, int n, cudaStream_t stream) {
     defer_pair<<<dim3(Qwen4::channels / 256, layers, n), 256, 0, stream>>>(prefix, updates);
+}
+
+void gdn_carry(const float* x, const float* ba, const float* conv, const float* decay,
+               const float* bias, const float* norm, float* history, float* state,
+               float* out, int steps, GdnCarry carry, cudaStream_t stream) {
+    Verification<Qwen4> memory{{{history}, {state}}, carry.records, carry.pending};
+    if (steps == 1)
+        apply_gdn<true, Qwen4, 2>(x, ba, conv, decay, bias, norm, memory, out, steps, 1, stream);
+    else
+        apply_gdn<false, Qwen4, 2>(x, ba, conv, decay, bias, norm, memory, out, steps, 1, stream);
+}
+
+void gdn_defer_window(float* history, GdnCarry carry, int layers, int accepted, cudaStream_t stream) {
+    if (accepted)
+        defer_window<<<dim3(Qwen4::channels / 256, layers), 256, 0, stream>>>(history, carry, accepted);
+    else check(cudaMemsetAsync(carry.pending, 0, sizeof(int), stream));
+}
+
+void gdn_drain_window(float* history, GdnCarry carry, int layers, cudaStream_t stream) {
+    constexpr int blocks = Qwen4::values * width / (256 * 4);
+    GdnPrefix prefix{};
+    prefix.history[0] = history;
+    commit_updates<Qwen4, true, true><<<dim3(blocks, layers), 256, 0, stream>>>(
+        prefix, carry.records, carry.pitch + 1, carry.pending);
+    check(cudaMemsetAsync(carry.pending, 0, sizeof(int), stream));
 }
 
 void gdn_drain(const GdnPrefix& prefix, const GdnUpdate* updates, int layers, int n, cudaStream_t stream) {

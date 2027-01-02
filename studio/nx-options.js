@@ -10,6 +10,9 @@ const nxOpt = (() => {
     const layerRange = (b, e) => b + (e === b + 1 ? '' : '–' + (e - 1)) + ' 层';
     const toMiB = b => Math.ceil(b / 2**20);
     const modelOf = s => s.plan?.model_id || s.capabilities.model_id;
+    // Studio normalizes older probes. A missing device has no eligible paths.
+    const unavailable = {qwen_boost:null, flash_boost:null, prefill_helpers:[]};
+    const deviceCaps = card => card?.capabilities ?? unavailable;
     const qwenWeights = {iq3_xxs:'IQ3_XXS · 实验', q6_k_xl:'Q6_K_XL'};
     const modelWeights = {...qwenWeights, flash_q8g_iq3_s:'Q8G IQ3_S · 实验'};
     const weightLabel = plan => modelWeights[plan?.variant] || (plan?.model_id === FLASH ? 'Q8G · 实验' : '');
@@ -93,9 +96,10 @@ const nxOpt = (() => {
         const cuts = c.inference?.cuts;
         if (cuts && selected.length !== cuts.length + 1) return `这些切点需要 ${cuts.length + 1} 张卡，请按顺序补选设备或改回自动分段。`;
         if (selected.length < 2) return '分段预填需要选择 2–4 张显卡。';
-        const sm = selected[0]?.sm;
-        if (!(sm >= 80) || selected.some(d => d?.sm !== sm && !(sm === 89 && d?.sm === 70)))
-            return '请选择同架构的 SM 80 及以上显卡。SM 89 主卡也可搭配 SM 70 副卡。';
+        const allowed = deviceCaps(selected[0]).prefill_helpers;
+        if (!allowed.length) return '主卡不支持分段预填，请调整显卡顺序。';
+        if (selected.slice(1).some(d => !allowed.includes(d?.sm)))
+            return '请为当前主卡选择 SM ' + allowed.join(' 或 SM ') + ' 的辅助卡。';
         if (c.cores < selected.length) return '每张卡至少配 1 核。请将 CPU 物理核调至 ' + selected.length + ' 或以上。';
         return helperOn(c) && mixed(c) ? cutIssue(c, devices) : '';
     }
@@ -177,15 +181,17 @@ const nxOpt = (() => {
     }
     function performanceIssue(c, s, id) {
         if (c.inference?.replica_lanes) return '多副本固定使用日用严格档，暂停自动调优和长文分段预填。';
+        const cards = c.gpus.map(g => deviceCaps(s.devices.find(d => d.gpu === g.gpu)));
         if (id === FLASH) {
+            if (!cards.every(d => d.flash_boost) || !cards.some(d => d.flash_boost === 'primary'))
+                return 'Flash Boost 需要至少一张支持主计算的显卡，所有选中显卡均需支持该档位。';
             if (s.plan?.boost_matmul === FLASH_IQ && s.capabilities.performance_mode === FLASH_IQ) return '';
-            const sms = c.gpus.map(g => s.devices.find(d => d.gpu === g.gpu)?.sm);
-            if (sms.some(sm => sm < 70) || !sms.some(sm => sm >= 80)) return 'Flash Boost 需要至少一张 SM 80 及以上显卡，其余显卡至少为 SM 70。';
             if (s.plan?.prefill_window < 512) return 'Flash Boost 至少需要 512 行预填窗口，请调整预算后预览。';
             if (s.plan?.flash_packed_experts === false) return '当前未采用常驻 IQ 专家布局。请核对分阶段驻留和 RT 设置。';
             return '本次预览未提供 Flash Boost，请使用日用档。';
         }
         if (id !== QWEN) return '预览预算后可查看此模型支持的计算档。';
+        if (cards.some(d => !d.qwen_boost)) return '所选显卡不全支持 Boost，请使用严格档或调整选卡。';
         if (!RECIPES.includes(s.capabilities.performance_mode)) return '当前配置不支持混合预填。';
         if (helperOn(c)) {
             if (c.inference.window !== 4096) return '高性能档需将分段窗口设为 4,096 行并预览。';
@@ -305,26 +311,31 @@ const nxOpt = (() => {
             return 'Qwen4 传输词嵌入需要锁页内存。请在内存上限内设置非零额度，可先用 128 MiB。';
         return '';
     }
-    // The helper split must parse before a quote; the engine owns every other bound.
+    function gpuIssue(s,c) {
+        if (!c.gpus.length) return selectedModel(s,c) === FLASH ?
+            'Studio 的 Flash 推荐需要显卡。无 NVIDIA CUDA 设备时可从命令行用 ae run <权重目录> --cpu 试用。' :
+            '至少选择一张显卡，最多可选四张。';
+        if (c.gpus.length > 1 && isIQ3XXS(s,c)) return 'IQ3 实验档请只选一张显卡，或比较推荐方案后填入单卡配置。';
+        for (const g of c.gpus) {
+            const d = s.devices.find(d => d.gpu === g.gpu);
+            if (!d) return '已选显卡不可用，请重新探测并选择设备。';
+            if (!Number.isSafeInteger(g.vram_mib) || g.vram_mib < 1) return '请为 GPU ' + g.gpu + ' 填写有效的显存上限（MiB）。';
+            if (g.vram_mib * 2**20 > d.vram_bytes) return 'GPU ' + g.gpu + ' 显存上限超过物理容量，请调低预算。';
+        }
+        return '';
+    }
     function problem(s, c) {
         const caps = s.capabilities, id = selectedModel(s,c);
         if (!caps.engine) return '未检测到本机引擎。请用 --ae 指定安装的程序。';
         if (!caps.server) return '当前引擎未启用本地服务，无法预览或启动。';
         if (!c.weights?.trim()) return caps.pick_weights ? '请选择本机 GGUF 文件或分片目录。' : '请粘贴模型完整路径，或用 --weights 指定权重。';
-        if (!c.gpus.length) return id === FLASH ?
-            'Studio 的 Flash 推荐需要显卡。无 NVIDIA CUDA 设备时可从命令行用 ae run <权重目录> --cpu 试用。' :
-            '至少选择一张显卡，最多可选四张。';
-        const pin = pinIssue(s,c);
-        if (pin) return pin;
-        if (isIQ3XXS(s,c)) {
-            if (c.gpus.length > 1) return 'IQ3 实验档请只选一张显卡，或比较推荐方案后填入单卡配置。';
-            if (c.parallel !== 1) return 'IQ3 实验档需要单路运行，请将并发路数改为 1，或选择「日常 8K」。';
-        }
+        const resources = gpuIssue(s,c) || pinIssue(s,c);
+        if (resources) return resources;
+        if (c.parallel !== 1 && isIQ3XXS(s,c)) return 'IQ3 实验档需要单路运行，请将并发路数改为 1，或选择「日常 8K」。';
         if (id === FLASH && (c.parallel !== 1 && !(c.parallel === 2 && c.inference?.duet))) {
             return 'Flash Next 默认单路。双流须在预览通过后单独启用图与断点中的 RT 双流选项。';
         }
         if (id === FLASH && c.kv_pool_tokens) return 'Flash Next 使用独立历史，请将共享 KV 池设为 0。';
-        if (c.gpus.some(g => !s.devices.some(d => d.gpu === g.gpu))) return '已选显卡不可用，请重新探测并选择设备。';
         if (c.inference && 'stage_cuts' in c.inference) {
             const v = c.inference;
             if (v.model_id !== QWEN || (id && id !== QWEN) || v.prefill_helper || v.split != null || v.window != null ||
@@ -470,8 +481,7 @@ const nxOpt = (() => {
     function flashDialog(s, quote) {
         const c = s.config, active = get(c), caps = s.capabilities, maximum = rtLimit(s);
         const paired = c.gpus.length === 2 && c.parallel === 1 && c.context <= maximum;
-        const [front, rear] = c.gpus.map(g => s.devices.find(d => d.gpu === g.gpu)?.sm);
-        const mixedPair = paired && front === 89 && rear === 70 && caps.flash_rt_fixed_pair;
+        const mixedPair = paired && caps.flash_rt_fixed_pair;
         const adaptive = c.kv_format === 'adaptive';
         const canChain = paired && (mixedPair ? c.codec_policy === 'phase' : caps.flash_rt_max_proposals === 2 && s.plan?.flash_rt_max_proposals === 2);
         const extended = c.context > 16384 && maximum > 16384;
@@ -997,8 +1007,8 @@ const nxOpt = (() => {
             wire && ['状态交接', `${mem(record.handoff_bytes)} → ${mem(wire)} · ${fmt.dec(record.handoff_ms, 1)} ms`]].filter(Boolean);
     }
 
-    return {QWEN, FLASH, BONSAI, WINDOWS, REPLICAS, selectedModel, get, custom, priced, mixed, flashBoost, tier, summary, cpuSummary, settings, draftSettings, kvIssue,
-        precision, performanceIssue, performanceHint, adapt, wideIssue, clearWide, clearStageCuts, problem, replicaParallel, replicaLabel, replicaIssue,
+    return {QWEN, FLASH, BONSAI, WINDOWS, REPLICAS, deviceCaps, selectedModel, get, custom, priced, mixed, flashBoost, tier, summary, cpuSummary, settings, draftSettings, kvIssue,
+        precision, performanceIssue, performanceHint, adapt, wideIssue, clearWide, clearStageCuts, gpuIssue, problem, replicaParallel, replicaLabel, replicaIssue,
         helperOn, volta, needsPhase, constraint, cutIssue, pilot, bridge, helperOptions, cutLabel, cutsValid, sameCuts, cutDialog,
         title, available, policySettings, name, experimental, modelOf, weightLabel, mtpLabel, isIQ3XXS, pinIssue, hostWeights, status, storage, comparison, cost, duetFacts, timing,
         draftDialog, flashDialog, policyDialog, modelsDialog};

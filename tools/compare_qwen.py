@@ -1,13 +1,13 @@
 """Qwen4: two uncached reads per engine, first warms the execution path."""
 import argparse
 import json
-import os
 from pathlib import Path
 import subprocess
 import threading
 import time
 
-from compare_engines import elapsed, identity, llama, sha
+from compare_engines import GPU_HELP, comparison_device, elapsed, identity, llama, sha
+from gguf_files import model_files
 from compare_strata import decode_text, ids_hash, run_ae, single_request, strata_args
 from doctor import qwen4_receipt
 from local_service import check_benchmark_host, launch
@@ -140,7 +140,7 @@ def main():
     group.add_argument('--prompt-file', type=Path)
     group.add_argument('--input-ids', type=Path, help='JSON with input_ids for one raw replay per engine, no timing pair')
     p.add_argument('--only', choices=VARIANTS, nargs='+', help='Ordered subset, e.g. --only boost-mtp maya-mtp')
-    p.add_argument('--gpu', type=int, default=0, help='PCI bus order')
+    p.add_argument('--gpu', type=int, default=0, help=GPU_HELP)
     p.add_argument('--cores', type=int, default=4)
     p.add_argument('--context', type=int, default=16384)
     p.add_argument('--window', type=int, default=4096)
@@ -163,7 +163,7 @@ def main():
     a.weights = a.data / 'weights'
     if not a.weights.is_dir() and not (a.input_ids or 'strata' in binaries):
         a.weights = a.data
-    shards = sorted(a.weights.glob('*.gguf'))
+    shards = model_files(a.weights)
     if len(shards) != 2:
         p.error('expected two Qwen4 GGUF shards')
     variant = qwen4_receipt(a.weights)
@@ -171,12 +171,7 @@ def main():
         manifest = json.loads((a.data / 'pack/conversions.json').read_text(encoding='utf8'))
         if manifest['source_shards'] != [dict(name=f.name, size=f.stat().st_size) for f in shards]:
             p.error('Strata pack does not match the Qwen4 GGUF shards')
-    env = {k: v for k, v in os.environ.items() if not k.startswith(('STRATA_', 'MAYA_', 'AE_', 'LLAMA_ARG_'))}
-    env.update(CUDA_DEVICE_ORDER='PCI_BUS_ID', CUDA_VISIBLE_DEVICES=str(a.gpu), OMP_NUM_THREADS=str(a.cores))
-    check_benchmark_host()
-    host = json.loads(subprocess.check_output([a.ae, 'devices'], env=env, timeout=30))
-    if len(host['devices']) != 1:
-        p.error('expected one visible GPU')
+    env, host, _ = comparison_device(a, omit=('STRATA_', 'MAYA_', 'AE_', 'LLAMA_ARG_'))
     if a.out.exists():
         p.error('choose a new --out path')
     a.review_case = None

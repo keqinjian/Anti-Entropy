@@ -13,8 +13,22 @@ from tools import bunny
 
 
 class BunnyTest(unittest.TestCase):
+    def test_trial_ordinals_remain_relative_to_parent(self):
+        with patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "3,1,-1,2"}, clear=True):
+            env = bunny.benchmark_environment(bunny.visible_ids([1, 0]), 4)
+            self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "1,3")
+            self.assertEqual(env["CUDA_DEVICE_ORDER"], "FASTEST_FIRST")
+            with self.assertRaises(ValueError):
+                bunny.visible_ids([2])
+            os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+            self.assertEqual(bunny.cuda_order(), "PCI_BUS_ID")
+            os.environ["CUDA_VISIBLE_DEVICES"] = ""
+            with self.assertRaises(ValueError):
+                bunny.visible_ids([0])
+
     def test_cli_only_experiments_do_not_leak_to_bunny(self):
-        flags = ("AE_TURING_MMA", "AE_TURING_Q5_DP4A", "AE_QWEN_PROMPT_WINDOW", "AE_TEST_EXPECT_TURING")
+        flags = ("AE_TURING_MMA", "AE_TURING_Q5_DP4A", "AE_QWEN_PROMPT_WINDOW", "AE_TEST_EXPECT_TURING",
+                 "AE_DFLASH_PIPELINE", "AE_MIXED_TURN", "AE_NEW_EXPERIMENT")
         with patch.dict(os.environ, {**{key: "1" for key in flags}, "AE_BUNNY_OPS": "keep"}):
             env = bunny.benchmark_environment([2, 0], 4)
             self.assertTrue(all(key not in env for key in flags))

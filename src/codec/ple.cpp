@@ -11,6 +11,7 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
@@ -99,8 +100,13 @@ PleTable::PleTable(const Model& m,size_t slots,size_t mapping,unsigned readers)
     if (!stride_) throw std::runtime_error("expected Q8_0 or IQ4_NL PLE rows of width 128");
     if (mapping>=table_.bytes) view_=std::make_shared<ReadView>(file_,table_.offset,table_.bytes);
     else window_=mapping;
-#ifdef _WIN32
+#ifdef __linux__
+    if (view_) view_->random_access();
+#endif
+#if defined(_WIN32) || defined(__linux__)
     readers_=std::clamp(readers,1u,max_readers);
+    if (const auto* cap=std::getenv("AE_PLE_READERS"); cap && *cap>='1' && *cap<='4')
+        readers_=std::min(readers_,unsigned(*cap-'0'));
 #else
     (void)readers;
 #endif
@@ -133,7 +139,7 @@ void PleTable::read(const RowIds& ids,Tile& dst) {
     for (int j=0;j<16;++j) read_row(ids[j],dst[j],stats);
 }
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
 void PleTable::gather_parallel(const qwen::PleIndex& index,std::span<const int> history,std::span<Tile> dst) {
     // Give each cache slot one owner. Colliding rows keep their
     // original order even when page faults finish out of order.
@@ -182,7 +188,7 @@ void PleTable::gather_parallel(const qwen::PleIndex& index,std::span<const int> 
 void PleTable::gather(const qwen::PleIndex& index,std::span<const int> history,std::span<Tile> dst) {
     const auto begin=history.size()-dst.size();
     auto ids_at=[&](size_t i) { return index.ple_rows(history.first(begin+i+1)); };
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
     if (view_ && dst.size()<=16) {
         // A cold mapped read can block on every page. Gather just this
         // step's misses and interleave each token's heads across readers.
@@ -265,24 +271,46 @@ void PleTable::gather(const qwen::PleIndex& index,std::span<const int> history,s
             else pending_.push_back({id,16*i+j});
         }
     }
+    if (pending_.empty()) return;
     std::ranges::sort(pending_,{},&Row::id);
-    // Every occurrence of a repeated n-gram missed the cache before this
-    // sweep. Decode its first occurrence once, in the destination tile.
+    // Split the existing view budget between independent ranges. Only
+    // workers write destination rows, only the caller updates cache slots.
+    unsigned team=1;
+#if defined(_WIN32) || defined(__linux__)
+    if (pending_.size()>=1024 && window_/2/readers_>=2*ReadView::alignment()) team=readers_;
+#endif
+    const auto* mode=std::getenv("AE_PLE_HINTS");
+    const bool hints=!mode || *mode!='0';
+    auto at=[&](Row r)->Packed& { return dst[r.offset/16][r.offset%16]; };
+    auto read_range=[&](unsigned lane) {
+        const size_t begin=pending_.size()*lane/team,end=pending_.size()*(lane+1)/team;
+        auto rows=std::span(pending_).subspan(begin,end-begin);
+        int last=-1;
+        codec::sparse_views(file_,table_.offset,table_.bytes,stride_,rows,window_/2/team,
+            [&](Row r,const std::byte* src) {
+                if (r.id!=last) pack_row(src,stride_,at(r));
+                last=r.id;
+            },hints);
+    };
+#if defined(_WIN32) || defined(__linux__)
+    if (team>1) {
+        if (!crew_) crew_=std::make_unique<Workers>(readers_);
+        crew_->run(read_range);
+    } else
+#endif
+        read_range(0);
     Row previous{-1,0};
-    codec::sparse_views(file_,table_.offset,table_.bytes,stride_,std::span(pending_),window_/2,
-        [&](Row r,const std::byte* src) {
-            auto& row=dst[r.offset/16][r.offset%16];
-            if (r.id==previous.id) {
-                row=dst[previous.offset/16][previous.offset%16];
-                ++stats.hits;
-                return;
-            }
-            previous=r;
-            pack_row(src,stride_,row);
-            slots_.put(r.id,row.data());
-            const auto off=table_.offset+uint64_t(r.id)*stride_;
-            stats.page_spans+=1+(off%4096+stride_>4096);
-        });
+    for (auto r:pending_) {
+        if (r.id==previous.id) {
+            at(r)=at(previous);
+            ++stats.hits;
+            continue;
+        }
+        previous=r;
+        slots_.put(r.id,at(r).data());
+        const auto off=table_.offset+uint64_t(r.id)*stride_;
+        stats.page_spans+=1+(off%4096+stride_>4096);
+    }
 }
 
 void bench_ple(const Host& host,const Limits& limits,const Model& model,std::span<const int> tokens) {

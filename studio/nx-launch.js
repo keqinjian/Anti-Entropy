@@ -4,46 +4,47 @@
 const nxLaunch = (() => {
     const {key} = nxDeploy;
     const stale = '服务或部署设置已变化，请重新核对方案。';
-    let status = {phase:'idle', message:'', busy:false, error:false}, pending;
+    let status = {phase:'idle', message:'', busy:false, error:false};
     function update(phase, message) {
         status = {phase, message, busy:!['idle','done','error'].includes(phase), error:phase === 'error'};
         if (status.error) nx.notice(message);
         nx.paint();
     }
-    function disconnect() {
-        pending?.(Error('连接中断，已停止后续操作。请重新连接后核对服务状态。'));
-    }
     function step(action, args, message) {
+        const inventory = nxDeploy.inventoryKey(nx.state);
         update(action === 'check_weights' ? 'check' : action, message);
         return new Promise((resolve, reject) => {
-            pending = reject;
             nx.act(action, args, task => {
-                if (task.status === 'done') resolve(task.result);
-                else reject(Object.assign(Error(task.message || '任务未完成。'), {code:task.code}));
+                if (task.status !== 'done') reject(Object.assign(Error(task.message || '任务未完成。'), {code:task.code}));
+                else if (nxDeploy.inventoryKey(nx.state) !== inventory) reject(Error(stale));
+                else resolve(task.result);
             }).then(id => { if (!id) reject(Error(stale)); }, reject);
-        }).finally(() => { pending = null; });
+        });
     }
     // Match the host's RAM headroom. Q6 can split layers, IQ3 needs one GPU.
     function defaults(s, weights = '', variant, modelId) {
         const flash = modelId === nxOpt.FLASH || variant === 'flash_q8g_iq3_s';
         const host = s.host, reserve = 256;
         const free = Math.floor(host.available_bytes / 2**20);
+        // Flash's 48 layers of experts need about 47 GiB before staging.
+        const cap = (flash ? 50 : 26) * 1024;
         const ram = host.available_bytes == null ? Math.min(16384, Math.floor((host.ram_bytes ?? 32 * 2**30) / 2**21)) :
-            Math.max(1, Math.min(26624, Math.max(Math.floor(free / 2), free - 6144)));
+            Math.max(1, Math.min(cap, Math.max(Math.floor(free / 2), free - 6144)));
         const cards = s.devices.map(d => {
             // The inventory can predate a load or reflect a running service.
             // The recommender probes again and prices the actual available room.
             const previous = s.service.config?.gpus.find(g => g.gpu === d.gpu)?.vram_mib || 0;
             const room = Math.max(nxDeploy.gpuRoom(d, reserve), Math.min(previous, Math.floor(d.vram_bytes / 2**20) - reserve));
-            return {gpu:d.gpu, sm:d.sm || 0, vram_mib:room};
+            const caps = nxOpt.deviceCaps(d);
+            return {gpu:d.gpu, sm:d.sm || 0, vram_mib:room, preferred:!!(flash ? caps.flash_boost : caps.qwen_boost)};
         })
-            .filter(d => d.vram_mib > 0 && (!flash || d.sm >= 70))
-            .sort((a,b) => (b.sm >= 70) - (a.sm >= 70) || b.vram_mib - a.vram_mib || b.sm - a.sm);
+            .filter(d => d.vram_mib > 0 && (!flash || d.preferred))
+            .sort((a,b) => b.preferred - a.preferred || b.vram_mib - a.vram_mib || b.sm - a.sm);
         const gpus = [];
         let total = 0;
-        for (const {gpu, sm, vram_mib} of cards) {
+        for (const {gpu, preferred, vram_mib} of cards) {
             if (gpus.length && (flash ? gpus.length >= 2 :
-                variant !== 'q6_k_xl' || sm < 70 || gpus.length === 4 || total >= 30 * 1024)) break;
+                variant !== 'q6_k_xl' || !preferred || gpus.length === 4 || total >= 30 * 1024)) break;
             gpus.push({gpu, vram_mib});
             total += vram_mib;
         }
@@ -137,7 +138,7 @@ const nxLaunch = (() => {
         return title;
     }
     const instance = s => JSON.stringify([s.service.incarnation, s.service.status, s.service.port, key(s.service.config)]);
-    const signature = s => JSON.stringify([key(s.config), s.plan, s.bunny?.scope, s.bunny?.revision]);
+    const signature = s => JSON.stringify([nxDeploy.setupKey(s), s.plan, s.bunny?.scope, s.bunny?.revision]);
     async function launch(s) {
         if (!nxDeploy.current(s)) throw Error('请按当前设置重新预览预算。');
         const issue = nxOpt.problem(s, s.config) || blocked(s);
@@ -186,10 +187,10 @@ const nxLaunch = (() => {
                 config = structuredClone(config);
                 if (!config.weights?.trim()) throw Error('请先选择本机模型。');
                 if (!nxDeploy.clean(s) && key(nxDeploy.base(s)) !== key(config)) {
-                    const draft = key(nxDeploy.base(s));
+                    const draft = nxDeploy.setupKey(s, nxDeploy.base(s));
                     if (!await confirm('替换专业设置中的草稿？', html`<p>预览通过后，简易部署方案会替换尚未预览的专业设置。已保存的配置不受影响。</p>`, '继续预览'))
                         return update('idle', '已保留专业设置。');
-                    if (!nx.state || key(nxDeploy.base(nx.state)) !== draft) throw Error(stale);
+                    if (!nx.state || nxDeploy.setupKey(nx.state, nxDeploy.base(nx.state)) !== draft) throw Error(stale);
                 }
                 const title = await prepare(s, config, mode === 'custom');
                 if (preview) return update('done', title + ' · 预览通过');
@@ -200,5 +201,5 @@ const nxLaunch = (() => {
             update('error', error.message);
         }
     }
-    return {defaults, run, start:() => run(), change, blocked, retainPort, disconnect, get status() { return status; }};
+    return {defaults, run, start:() => run(), change, blocked, retainPort, get status() { return status; }};
 })();

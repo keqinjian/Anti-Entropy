@@ -14,12 +14,12 @@ import tempfile
 if __package__:
     from .gguf_files import gguf_files
     from .compare_engines import identity
-    from .local_service import check_benchmark_host
+    from .local_service import check_benchmark_host, report_mask
     from .quality_gate import path_misses, path_name
 else:
     from gguf_files import gguf_files
     from compare_engines import identity
-    from local_service import check_benchmark_host
+    from local_service import check_benchmark_host, report_mask
     from quality_gate import path_misses, path_name
 
 
@@ -89,7 +89,7 @@ def measure(args):
     report = dict(format='ae.teacher.v1', engine=identity(args.eval, True),
                   weights=[identity(p) for p in gguf_files(args.weights)],
                   prompt_sha256=hashlib.sha256(args.prompt.read_bytes()).hexdigest(),
-                  gpu=args.gpu, cuda_visible_devices=os.getenv('CUDA_VISIBLE_DEVICES'),
+                  gpu=args.gpu, cuda_visible_devices=report_mask(),
                   cuda_device_order=os.getenv('CUDA_DEVICE_ORDER'),
                   ram_mib=args.ram_mib, vram_mib=args.vram_mib, pinned_mib=args.pinned_mib,
                   reference=f'strict@{args.window}',

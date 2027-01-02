@@ -32,7 +32,8 @@ const nxDownload = (() => {
     function budget(s) {
         // Mirror the recommender's single-card choice, including manual limits.
         const c = nxDeploy.base(s), grants = new Map(c.gpus.map(g => [g.gpu, g.vram_mib]));
-        const cards = s.devices.filter(d => d.sm >= 70 && (!grants.size || grants.has(d.gpu)));
+        const mode = model(selected(s.download)) === FLASH ? 'flash_boost' : 'qwen_boost';
+        const cards = s.devices.filter(d => nxOpt.deviceCaps(d)[mode] && (!grants.size || grants.has(d.gpu)));
         const limit = d => Math.min(nxDeploy.gpuRoom(d,c.reserve_mib), grants.get(d.gpu) ?? Infinity);
         const card = cards.sort((a,b) => limit(b) - limit(a))[0];
         const {available_bytes, ram_bytes} = s.host;
@@ -51,7 +52,7 @@ const nxDownload = (() => {
     }
     function advice(s, fallback) {
         const {card,vram,ram,selected:grants} = budget(s);
-        if (!card) return grants ? {status:'warning', message:'所选显卡中未检测到 SM 7.0 及以上设备。请重新探测或换卡。'} : fallback;
+        if (!card) return grants ? {status:'warning', message:'所选显卡缺少此模型的推荐配置。请重新探测或手动预览。'} : fallback;
         if (!vram) return {status:'warning', message:'扣除预留后已无可用显存。请先释放显存或更换显卡。'};
         if (!s.download.variants || model(selected(s.download)) === FLASH) return fallback;
         // The server's general advice uses installed capacity. Use the same

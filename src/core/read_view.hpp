@@ -69,6 +69,9 @@ public:
 #endif
     }
     ReadView(const ReadView&)=delete;
+#ifdef __linux__
+    void random_access() const { madvise(const_cast<void*>(base_),length_,MADV_RANDOM); }
+#endif
     ~ReadView() {
 #ifdef _WIN32
         UnmapViewOfFile(base_);

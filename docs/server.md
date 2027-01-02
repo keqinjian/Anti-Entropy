@@ -62,6 +62,8 @@ Qwen4 允许同一密钥下的请求复用[正在计算的长文前缀](verifica
 
 追问时，重新分词可能改变上一轮回答末尾的 token ID。Qwen4 优先复用完整历史。多路开启前缀缓存、未启用 `duplex` 且每路预填缓冲足以容纳循环状态和待补写的草稿历史时，解码每消费约 512 个 token 就更新一次保存点。完整历史不匹配时，同一账号可从最近的保存点续算，之前的 ID 仍须逐个相同。保存点复用已有显存，原提示的精确重试独立保留。主卡承载全部 40 层时，1024 行缓冲不足，2048 行可容纳循环状态。
 
+`/v1/requests` 的 `health` 与队列在同一时刻采集。服务负载统计涵盖所有账号，具体请求与历史只显示当前账号。需要单独探活时仍可用 `/health`。
+
 在 `/v1/requests` 的 `recent` 中，`history_common_tokens` 是本次输入与实际命中的同账号历史之间从头连续相同的 token 数，`history_gap_tokens` 是其中超出可恢复位置的数量。比如前 33,600 个 ID 相同、命中 33,516 个，差额就是 84，冷读或仅复用在途前缀时两项均为 0。
 
 在上述 CUDA 构建目录用 GPU 0 复核。此用例关闭 MTP，以两次工具返回后的连续解码为参照，逐位核对恢复和精确重试的全词表分数。长分支覆盖预填缓冲并回收 KV 页后，再与另一账号的独立冷算逐位对照。
@@ -75,6 +77,20 @@ cmake --build out/cuda --target ae_replay_test
 [Flash Next Q8G](flash.md#service) 默认单路文本，校准时可指定 `--flash-profile`。双卡 RT 服务可加 [`--flash-duet`](flash.md#duet) 接纳第二路文本，启动计划会报告实际容量和回退原因。或改用 [`--flash-ahead`](flash.md#ahead)，让单个请求提前计算下一批。两项互斥，均默认关闭。下文的并行与投机选项针对 Qwen4。
 
 `--parallel` 默认 1，范围 1–8。每路拥有独立的 `--context` 预算，包含输入、模板、图片和输出。模型权重共享，增加路数会为每条会话额外预留状态。生成与输入计数共用准入额度，另有两个等待位。队列满时两类请求都返回 429，保留管理通道。容量和实测吞吐请分别看启动计划与请求记录。
+
+### STQ 实验入口
+
+Qwen4 STQ 4.0 可通过单独的 `ae_stq` 进程运行。构建时启用 `AE_CUDA`、`AE_CUBLAS`、`AE_DFLASH_CUDA` 与 `AE_SERVER`，显式构建 `ae_stq` 目标。按上文设置 `AE_API_KEY`，用单张可见显卡运行。
+
+```powershell
+ae_stq.exe "D:\Models\model.basalt" 1024 16384 --serve 8080
+```
+
+两个数字依次为预填块大小和上下文上限。模型名为 `qwen4-35b-a3b-stq`，本机单路排队，共用 Chat Completions、Responses、思考档、文本工具、结构化输出与取消接口。不同调用身份独立使用上下文。图像和 Studio 部署继续使用 GGUF 入口。服务占用一个模型进程，退出时用 Ctrl+C。
+
+`/v1/models` 返回 `matmul=stq4-native` 和 `draft_backend=dflash2`。原生 MTP 与独立草稿模型分开记，`mtp_max=0` 时仍可使用 DFlash2。
+
+省略 `--serve 8080` 进入逐行 JSON 模式，默认逐步生成，传入 `"draft":true` 使用 DFlash2。聊天输入可指定 `reasoning_effort`（`off`、`low`、`high`、`xhigh`）与 `preserve_thinking`。固定 `temperature`、`top_p`、`top_k` 与 `seed` 后可以对照不同验证窗的采样结果。见 [M5bx](matrix.md#m5bx)。
 
 <a id="policy"></a>
 

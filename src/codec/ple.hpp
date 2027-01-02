@@ -21,7 +21,7 @@ class PleTable {
     const Tensor& table_;
     size_t stride_;
     size_t window_=0;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
     static constexpr unsigned max_readers=4;
     unsigned readers_=1,hint_steps_=0;
     std::unique_ptr<Workers> crew_;

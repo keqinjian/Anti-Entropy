@@ -12,6 +12,12 @@ const nxDeploy = (() => {
 
     const key = c => c && JSON.stringify([c.weights, c.goal, c.kv_format ?? 'f32', c.codec_policy || 'baseline',
         JSON.stringify(c.inference || {}), ...FIELDS.map(k => c[k] ?? 0), c.gpus.map(g => [g.gpu, g.vram_mib])]);
+    // Bind a draft to physical devices. Free memory changes between probes and is not an identity.
+    const cardKey = d => d?.identity || ((d?.pci || d?.uuid) ?
+        JSON.stringify([d.pci, d.uuid, d.name, d.sm, d.vram_bytes]) : null);
+    const inventoryKey = s => JSON.stringify([s.capabilities.engine, s.host.cuda, s.host.driver,
+        s.devices.map(d => [d.gpu, cardKey(d)])]);
+    const setupKey = (s, c = s.config) => JSON.stringify([key(c), inventoryKey(s)]);
     const base = s => draft || s.config;
     const clean = s => !review && key(base(s)) === key(s.config);
     const current = s => Boolean(s.plan && !planning && clean(s));
@@ -146,11 +152,8 @@ const nxDeploy = (() => {
             if (t.id === 'dp-weights') return picked(t.value.trim().replace(/^"(.+)"$/, '$1'));
             if (t.dataset.field) edit(c => { c[t.dataset.field] = t.valueAsNumber; });
             if (t.dataset.vram) {
-                const gpu = Number(t.dataset.vram), value = t.valueAsNumber;
-                if (!Number.isFinite(value)) return;
-                edit(c => { c.gpus.find(g => g.gpu === gpu).vram_mib = value; });
-                const twin = root.querySelector(`[data-vram="${gpu}"]:not(#${t.id})`);
-                if (twin) twin.value = value;
+                const gpu = Number(t.dataset.vram);
+                edit(c => { c.gpus.find(g => g.gpu === gpu).vram_mib = t.value ? t.valueAsNumber : null; });
             }
             if (t.id === 'dp-helper-split') edit(readHelper);
         });
@@ -249,11 +252,18 @@ const nxDeploy = (() => {
         if (name === 'models') return nxOpt.modelsDialog(s, c);
         if (nx.busy()) return;
         const devices = s.devices;
+        const before = setupKey(s, c);
+        const onCurrent = apply => value => {
+            const now = nx.state;
+            if (!now || nx.busy() || before !== setupKey(now, base(now)))
+                return nx.notice('设备或部署设置已变化，请重新打开选项。');
+            apply(value);
+        };
         const actions = {
-            draft:() => nxOpt.draftDialog(s, quote),
-            flash:() => nxOpt.flashDialog(s, quote),
-            policy:() => nxOpt.policyDialog(s, quote),
-            cuts:() => nxOpt.cutDialog(s, c, s.prefill_advice, canPlan(s, c), cuts),
+            draft:() => nxOpt.draftDialog(s, onCurrent(quote)),
+            flash:() => nxOpt.flashDialog(s, onCurrent(quote)),
+            policy:() => nxOpt.policyDialog(s, onCurrent(quote)),
+            cuts:() => nxOpt.cutDialog(s, c, s.prefill_advice, canPlan(s, c), onCurrent(cuts)),
             'cut-suggest':() => cuts(s.prefill_advice?.candidates[0]?.cuts),
             'cut-auto':() => cuts(null),
             'stage-auto':() => edit(d => {
@@ -320,20 +330,28 @@ const nxDeploy = (() => {
         if (hw?.source === 'local') history.set(hw.gpus.join(','),hw);
     }
     function observe(s) {
-        if (!s) nxLaunch.disconnect();
-        const id = s && JSON.stringify([s.capabilities.engine,s.host.cuda,s.host.driver,s.devices.map(d => [d.gpu,d.pci,d.name,d.sm,d.uuid])]);
+        const id = s && inventoryKey(s);
         if (id !== inventory) {
             inventory = id;
             history.clear();
             // An ordinal can move after widening CUDA visibility, including from a second tab.
             if (draft && s && previousCards) {
                 const grants = draft.gpus.map(g => {
-                    const old = previousCards.find(d => d.gpu === g.gpu);
-                    const card = old?.pci && s.devices.find(d => d.pci === old.pci && d.name === old.name);
-                    return card && {...g, gpu:card.gpu};
+                    const identity = cardKey(previousCards.find(d => d.gpu === g.gpu));
+                    const matches = identity && s.devices.filter(d => cardKey(d) === identity);
+                    if (matches?.length === 1) return {...g, gpu:matches[0].gpu};
                 });
-                if (grants.every(Boolean)) draft.gpus = grants;
-                else { draft.gpus = []; reorder(draft); note = '设备列表已变化，请重新选择显卡。'; }
+                prior = null;
+                if (grants.every(Boolean) && new Set(grants.map(g => g.gpu)).size === grants.length) draft.gpus = grants;
+                else {
+                    const before = draft;
+                    draft = structuredClone(before);
+                    reorder(draft);
+                    draft.gpus = [];
+                    nxOpt.adapt(draft, before, s);
+                    lastError = note = '';
+                    review = '设备列表已变化，已清除旧卡分配。请重新选择显卡并预览。';
+                }
             }
             if (s) previousCards = s.devices;
         }
@@ -360,9 +378,9 @@ const nxDeploy = (() => {
         const s = nx.state, c = base(s);
         if (nxOpt.pinIssue(s,c) || !needsMeasurement(s,c)) return recommend();
         if (!validForm()) return;
-        const before = key(c);
+        const before = setupKey(s,c);
         calibrate(() => {
-            if (nx.view !== 'deploy' || before !== key(base(nx.state))) return;
+            if (nx.view !== 'deploy' || !nx.state || before !== setupKey(nx.state,base(nx.state))) return;
             recommend();
         });
     }
@@ -372,7 +390,7 @@ const nxDeploy = (() => {
         const c = base(s), issue = calibrationIssue(s, c);
         if (issue) return nx.notice(issue);
         return nx.act('calibrate', {config:structuredClone(c)}, task => {
-            if (task.status === 'done') {
+            if (task.status === 'done' && inventoryKey(nx.state) === inventoryKey(s)) {
                 remember(task.result);
                 next?.();
             }
@@ -480,7 +498,8 @@ const nxDeploy = (() => {
         const target = preset?.config || original;
         const config = grant ? {...target, ram_mib:Math.max(grant.ram_mib, target.ram_mib),
             pinned_mib:Math.max(grant.pinned_mib, target.pinned_mib)} : target;
-        const unchanged = () => nx.state && key(base(nx.state)) === key(original);
+        const before = setupKey(nx.state, original);
+        const unchanged = () => nx.state && setupKey(nx.state, base(nx.state)) === before;
         const retry = () => nx.notice('部署设置已变化，请按新设置重新比较。');
         nx.act('recommend', {config}, task => {
             if (task.status !== 'done' || nx.view !== 'deploy') return;
@@ -548,7 +567,7 @@ const nxDeploy = (() => {
         planning = key(base(s));
         lastError = '';
         nx.act('plan', {config}, task => {
-            const edited = draft && key(draft) !== planning;
+            const edited = !nx.state || inventoryKey(nx.state) !== inventoryKey(s) || (draft && key(draft) !== planning);
             planning = null;
             if (edited) return;
             if (task.status === 'done') {
@@ -590,6 +609,8 @@ const nxDeploy = (() => {
             actions:[{label:'取消'}, {label:boost ? '保存 Boost 配置' : '保存', cls:'pri', keep:true, run:() => {
                 const name = $('dp-save-name').value.trim();
                 if (!name) return write('dp-save-error', '请填写配置名称。');
+                if (!nx.state || !current(nx.state) || setupKey(nx.state) !== setupKey(s))
+                    return write('dp-save-error', '设备或预览已变化，请核对后重新保存。');
                 if (nx.state.presets.some(p => p.name === name)) return write('dp-save-error', '本机已保存同名配置，请换一个名称。');
                 $('nx-modal').close();
                 nx.act('save_config', {name, config:nx.state.config, remember_boost:boost});
@@ -687,10 +708,10 @@ const nxDeploy = (() => {
         // Structure only. Live values are filled separately so dragging a slider survives polling.
         const rows = [...c.gpus.map(g => s.devices.find(d => d.gpu === g.gpu)).filter(Boolean),
             ...s.devices.filter(d => !c.gpus.some(g => g.gpu === d.gpu))];
-        if (!rows.length) return html`<div class="empty">${ic('alert')}${s.diagnostics.find(d => d.code === 'no_gpu')?.message || '未发现 CUDA 设备。'}</div>`;
-        const most = String(idOf(s, c)).startsWith('ternary-bonsai-') ? 1 : 4;
+        const most = nxOpt.isIQ3XXS(s,c) || String(idOf(s, c)).startsWith('ternary-bonsai-') ? 1 : 4;
         write('dp-selection', `已选 ${c.gpus.length} / ${rows.length} 张。` +
             (rows.length > most ? `此模型最多选 ${most} 张。` : ''));
+        if (!rows.length) return html`<div class="empty">${ic('alert')}${s.diagnostics.find(d => d.code === 'no_gpu')?.message || '未发现 CUDA 设备。'}</div>`;
         return rows.map(d => {
             const i = c.gpus.findIndex(g => g.gpu === d.gpu), on = i >= 0;
             const free = d.free_bytes != null ? gpuRoom(d, c.reserve_mib) : null;
@@ -712,7 +733,13 @@ const nxDeploy = (() => {
 
     function fill(c) {
         const focus = document.activeElement;
-        const set = (node, value) => { if (node && node !== focus && String(node.value) !== String(value)) node.value = value; };
+        // write() restores focus even when the element was rebuilt by a probe.
+        // Preserve equivalent numeric edits, but populate a newly focused field.
+        const set = (node, value) => {
+            if (!node || (node === focus && (node.id === 'dp-weights' || node.valueAsNumber === value))) return;
+            const text = value == null || Number.isNaN(value) ? '' : String(value);
+            if (node.value !== text) node.value = text;
+        };
         set(root.querySelector('#dp-weights'), c.weights || '');
         for (const k of FIELDS) set(root.querySelector('#dp-' + k), c[k]);
         set(root.querySelector('#dp-kv'), c.kv_format || 'f32');
@@ -1062,7 +1089,7 @@ const nxDeploy = (() => {
 
     return {mount, render, observe, apply, validForm, picked, quote, preview, compute, calibrate, calibrationIssue, measured, readings, hardwareFor,
         needsMeasurement, guideRecommendation, gpuRoom,
-        start, current, launchable, clean, key, base, commands:s => !s ? [] : [
+        start, current, launchable, clean, key, setupKey, inventoryKey, base, commands:s => !s ? [] : [
         {label:'预览预算', hint:'PLAN', keys:'plan preview budget', run:() => { nxQuick.show('pro'); setTimeout(quote); }, off:nx.busy()},
         {label:'启动服务', hint:'START', keys:'start launch', run:start, off:!launchable(s) || nx.busy()},
         {label:'打开配置库', hint:'LIBRARY', keys:'library preset config import export 导入 导出', run:() => { nxQuick.show('pro'); setTimeout(library); }},

@@ -5,6 +5,7 @@
 
 #include <array>
 #include <memory>
+#include <string_view>
 
 namespace ae::qwen {
 
@@ -13,15 +14,21 @@ namespace ae::qwen {
 class PleIndex {
 public:
     explicit PleIndex(const Container& model);
+    PleIndex(int boundary, std::array<std::uint64_t, 3> factors,
+             std::array<int, 16> bases, std::array<int, 16> sizes, int rows);
     std::array<int, 16> ple_rows(std::span<const int> history) const;
 
 private:
+    void validate(int rows) const;
     std::array<std::uint64_t, 3> factors_;
     std::array<int, 16> bases_, sizes_;
     int boundary_;
 };
 
 enum class Effort { off, low, high, xhigh };
+inline constexpr std::array effort_names{"off", "low", "high", "xhigh"};
+constexpr const char* effort_name(Effort value) { return effort_names.at(static_cast<unsigned>(value)); }
+Effort parse_effort(std::string_view name);
 
 struct ToolCall {
     std::string id, name;
@@ -59,6 +66,8 @@ std::vector<const Message*> ordered_history(std::span<const Message> messages);
 class Tokenizer {
 public:
     explicit Tokenizer(const Container& model);
+    Tokenizer(std::string_view pre, std::vector<std::string> pieces,
+              std::vector<std::string> types, std::vector<std::string> pairs);
     Tokenizer(const Tokenizer&) = delete;
     Tokenizer& operator=(const Tokenizer&) = delete;
     Tokenizer(Tokenizer&&) noexcept = default;

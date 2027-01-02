@@ -72,6 +72,15 @@ class StudioFlashRecommendTest(unittest.TestCase):
         cfg["gpus"] = []
         self.assertIn("CPU", recommend_flash(HOST, [], cfg)[0]["reason"])
 
+    def test_balanced_uses_ram_only_for_a_verified_spill_reduction(self):
+        balanced, _, economy = recommend_flash(HOST, [GPU], self.cfg())
+        def preview(cfg):
+            return fixture(cfg, disk=0 if cfg["codec_policy"] == "phase" else 2 << 30)
+        _, selected = preview_flash(balanced, None, preview)
+        self.assertEqual(selected.config, dict(balanced["config"], codec_policy="phase"))
+        _, unchanged = preview_flash(economy, None, preview)
+        self.assertEqual(unchanged.config, economy["config"])
+
     def test_streamed_phase_only_when_native_capacity_improves(self):
         offer = recommend_flash(HOST, [GPU], self.cfg())[1]
         for disk, window, expected in [(0, 1024, "phase"), (0, 512, "baseline"),
@@ -103,6 +112,30 @@ class StudioFlashRecommendTest(unittest.TestCase):
             _, result = preview_flash(offer, None, lambda c: fixture(c), boost=True)
             self.assertFalse(result.plan["mtp_max"])
             self.assertEqual(result.plan["matmul"], "strict")
+
+    def test_fast_preserves_requested_rt_chain_or_explains_single_step(self):
+        cards = [GPU, dict(OTHER, sm=89)]
+        cfg = self.cfg(cards)
+        with TemporaryDirectory() as draft:
+            for name in ("dense.txt", "dense.bin", "experts.txt", "experts.bin"):
+                (Path(draft) / name).touch()
+            cfg["inference"] = dict(model_id=native.FLASH, graph=True, checkpoint_mib=256,
+                                    draft_dir=draft, rt_chain="auto")
+            offer = recommend_flash(HOST, cards, cfg)[1]
+
+            def preview(c):
+                result = fixture(c, full=True)
+                if c["inference"].get("rt_chain"):
+                    result.plan.update(mtp_max=2, adaptive_mtp=True, flash_rt_max_proposals=2,
+                                       resident_expert_layers=48)
+                return result
+
+            _, fast = preview_flash(offer, None, preview, boost=True)
+            self.assertEqual(fast.config["inference"]["rt_chain"], "auto")
+            fallback, fast = preview_flash(offer, None, lambda c: fixture(c, full=True), boost=True)
+            self.assertEqual(fast.plan["mtp_max"], 1)
+            self.assertIn("改试 RT 单步", fallback["reason"])
+            self.assertNotIn("rt_chain", fast.config["inference"])
 
     def test_optional_rejection_not_fatal_failure(self):
         offer = recommend_flash(HOST, [GPU], self.cfg())[1]

@@ -67,6 +67,11 @@ def main(argv=None):
         rows = [inspect(path, args.cuobjdump, args.sm, ptx=args.require_ptx) for path in args.artifacts]
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"CUDA image check failed: {error}", file=sys.stderr)
+        if isinstance(error, subprocess.CalledProcessError):
+            detail = error.stderr or error.stdout
+            if detail:
+                print(detail.strip()[:1024], file=sys.stderr)
+            print("Use --cuobjdump to select the tool from the CUDA toolkit used for this build.", file=sys.stderr)
         return 1
     print(json.dumps(dict(schema="ae.cuda.images/1", required=sorted(set(args.sm), key=int),
                           require_ptx=args.require_ptx, artifacts=rows), ensure_ascii=False))
