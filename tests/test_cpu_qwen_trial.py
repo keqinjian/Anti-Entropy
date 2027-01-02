@@ -22,7 +22,8 @@ class CpuQwenTrialTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("EXPERIMENTAL", result.stdout)
         self.assertIn("not validated on real 35B weights", result.stdout)
-        self.assertIn("--plan", result.stdout)
+        for flag in ("--plan", "--tokens-file", "--trace", "--input-ids", "--output-ids"):
+            self.assertIn(flag, result.stdout)
         self.assertEqual(result.stderr, "")
         for args in [(), ("--cores", "1", "--ram-mib", "1024", "--plan")]:
             with self.subTest(args=args):
@@ -70,6 +71,16 @@ class CpuQwenTrialTests(unittest.TestCase):
                 ((*common, "--tokens", "1", "--prompt-file", "not-read"), "exactly one"),
                 ((*common, "--prompt-file", ""), "exactly one"),
                 ((*common, "--plan", "--output-ids"), "--plan accepts no"),
+                ((*common, "--plan", "--trace"), "--plan accepts no"),
+                ((*common, "--plan", "--input-ids"), "--plan accepts no"),
+                ((*common, "--plan", "--tokens-file", "not-read"), "--plan accepts no"),
+                ((*common, "--tokens-file", ""), "exactly one"),
+                ((*common, "--tokens-file", "not-read", "--tokens", "1"), "exactly one"),
+                ((*common, "--tokens-file", "not-read", "--prompt", "A"), "exactly one"),
+                ((*common, "--tokens-file", "not-read", "--prompt-file", "not-read"), "exactly one"),
+                ((*common, "--tokens-file", "not-read", "--plain"), "--plain applies"),
+                ((*common, "--tokens", "1", "--trace", "--trace"), "duplicate argument"),
+                ((*common, "--tokens", "1", "--input-ids", "--input-ids"), "duplicate argument"),
                 ((*common, "--context", "2", "--window", "1", "--max-tokens", "1",
                   "--tokens", "0,1"), "exceeds the context"),
                 ((*common, "--context", "1", "--window", "1", "--max-tokens", "1",
@@ -113,15 +124,65 @@ class CpuQwenTrialTests(unittest.TestCase):
             self.assertNotIn("--prompt-file", result.stderr)
             self.assertEqual(result.stdout, "")
 
+    def test_bounded_tokens_file_and_context(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = str(pathlib.Path(root) / "missing")
+            tokens = pathlib.Path(root) / "词元 IDs.txt"
+            common = (path, "--cores", "1", "--ram-mib", "1024",
+                      "--context", "8193", "--window", "16", "--max-tokens", "1")
+
+            for filename in (tokens, pathlib.Path(root)):
+                result = self.run_trial(*common, "--tokens-file", str(filename))
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("regular file", result.stderr)
+            for payload, message in (
+                (b"", "empty"),
+                (b"1,", "invalid integer"),
+                (b"1,,2", "invalid integer"),
+                (b",1", "invalid integer"),
+                (b"1, \r\n", "invalid integer"),
+                (b"1\n2", "invalid integer"),
+                (b"-1", "invalid integer"),
+                (b"248320", "invalid integer"),
+                (b"18446744073709551616", "invalid integer"),
+                (b"\xef\xbb\xbf1", "invalid integer"),
+                (b"1\0,2", "invalid integer"),
+                (b" ", "invalid integer"),
+                (b"1" * (1024 * 1024 + 1), "exceeds the planned text-byte budget"),
+                (b",".join([b"1"] * 8193), "exceeds the context"),
+            ):
+                with self.subTest(bytes=len(payload), message=message):
+                    tokens.write_bytes(payload)
+                    result = self.run_trial(*common, "--tokens-file", str(tokens))
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(message, result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertNotIn('"input_ids":', result.stderr)
+                    self.assertNotIn('"top_logprobs":', result.stderr)
+            # Valid exact-capacity 8192-token sequence is longer than the
+            # Windows command line limit. Parser must reach the *missing
+            # model* error, with no inference/trace callback yet.
+            tokens.write_bytes(b",\r\n".join([b" 248319 "] * 8192) + b"\r\n")
+            result = self.run_trial(*common, "--tokens-file", str(tokens), "--trace", "--input-ids")
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertEqual(result.stdout, "")
+            baseline = self.run_trial(*common, "--tokens", "248319")
+            self.assertEqual(result.stderr, baseline.stderr)
+            self.assertNotIn('"input_ids":', result.stderr)
+            self.assertNotIn('"top_logprobs":', result.stderr)
+
     def test_missing_model_refuses_plan_and_run(self):
         with tempfile.TemporaryDirectory() as root:
             path = str(pathlib.Path(root) / "缺失的权重")
-            for opts in [("--plan", "--experts", "stream"), ("--tokens", "0,1", "--output-ids", "--experts", "resident")]:
+            for opts in [("--plan", "--experts", "stream"), ("--tokens", "0,1", "--output-ids", "--experts", "resident"),
+                         ("--tokens", "0,1", "--trace", "--input-ids")]:
                 with self.subTest(opts=opts):
                     result = self.run_trial(path, "--cores", "1", "--ram-mib", "1024", *opts)
                     self.assertEqual(result.returncode, 2, result.stderr)
                     self.assertEqual(result.stdout, "")
                     self.assertNotIn('"kind":"experimental_cpu_qwen_result"', result.stderr)
+                    self.assertNotIn('"input_ids":', result.stderr)
+                    self.assertNotIn('"top_logprobs":', result.stderr)
 
 
 if __name__ == "__main__":

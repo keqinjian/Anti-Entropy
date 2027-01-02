@@ -3,6 +3,7 @@
 #include "planner/inspect.hpp"
 #include "../apps/cli_runtime.hpp"
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <filesystem>
@@ -13,6 +14,7 @@
 #include <limits>
 #include <locale>
 #include <set>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <span>
@@ -39,6 +41,9 @@ void help() {
         "  OR --prompt TEXT [--plain]       (chat template by default)\n"
         "  OR --prompt-file PATH [--plain]  (bounded UTF-8 input file)\n"
         "  OR --tokens ID,ID,...            (exact token IDs, no template)\n"
+        "  OR --tokens-file PATH            (bounded comma-separated token IDs)\n"
+        "  [--input-ids]                    (trace actual encoded input IDs to stderr)\n"
+        "  [--trace]                        (top-five full-vocabulary log probabilities to stderr)\n"
         "  [--output-ids]                   (append IDs to stderr result JSON)\n"
         "No GPU, HTTP, Studio, tools, prefix cache or speculative decoding.\n";
 }
@@ -59,18 +64,44 @@ CpuCoreResidency residency(std::string_view mode,std::string_view key) {
 }
 
 struct Trial {
-    std::filesystem::path path,prompt_file;
+    std::filesystem::path path,prompt_file,tokens_file;
     Limits grant;
     Request request;
     CpuTextOptions options;
-    bool output_ids=false;
+    bool output_ids=false,input_ids=false,trace=false;
 };
+
+// Shared comma-separated numeric grammar for arguments and UTF-8/ASCII
+// files. File editing can introduce surrounding spaces and CRLF, but a
+// line break alone is never a separator. Empty fields remain errors.
+std::string_view trim_id(std::string_view text) {
+    const auto first=text.find_first_not_of(" \t\r\n");
+    if (first==text.npos) return {};
+    return text.substr(first,text.find_last_not_of(" \t\r\n")-first+1);
+}
+
+void parse_ids(std::string_view text,Request& request) {
+    for (;;) {
+        const auto comma=text.find(',');
+        const auto id=int(number(trim_id(text.substr(0,comma)),0,vocab-1));
+        check_context(request.ids.size()+1,request.max_tokens,request.context);
+        request.ids.push_back(id);
+        if (comma==std::string_view::npos) break;
+        text.remove_prefix(comma+1);
+    }
+}
+
+// C++20 filesystem UTF-8 path conversion (also for non-ASCII Windows
+// arguments converted by wmain), without deprecated u8path overloads.
+std::filesystem::path utf8_path(std::string_view text) {
+    return std::filesystem::path(std::u8string(text.begin(),text.end()));
+}
 
 Trial parse(std::span<const std::string> args) {
     if (args.empty() || args.front().empty() || args.front().starts_with("-"))
         throw std::invalid_argument("provide a weights path as the first argument; see --help");
     Trial t;
-    t.path=std::filesystem::u8path(args.front());
+    t.path=utf8_path(args.front());
     t.grant.cores=0; t.grant.ram=0; t.grant.pinned=0;
     t.request.context=2048; t.request.window=16; t.request.max_tokens=64;
     std::set<std::string_view> seen;
@@ -95,11 +126,14 @@ Trial parse(std::span<const std::string> args) {
         else if (key=="--experts") t.options.experts=residency(value(),key);
         else if (key=="--plan") t.request.plan_only=true;
         else if (key=="--prompt") t.request.prompt=value();
-        else if (key=="--prompt-file") t.prompt_file=std::filesystem::u8path(value());
+        else if (key=="--prompt-file") t.prompt_file=utf8_path(value());
         else if (key=="--tokens") token_ids=value();
+        else if (key=="--tokens-file") t.tokens_file=utf8_path(value());
         else if (key=="--plain") t.request.plain=true;
         else if (key=="--gdn-simd") t.options.gdn_simd=true;
         else if (key=="--output-ids") t.output_ids=true;
+        else if (key=="--trace") t.trace=true;
+        else if (key=="--input-ids") t.input_ids=true;
         else throw std::invalid_argument("unknown argument: "+std::string(key));
     }
     if (!t.grant.cores || !t.grant.ram)
@@ -115,27 +149,23 @@ Trial parse(std::span<const std::string> args) {
     if (t.request.max_tokens>t.request.context)
         throw std::invalid_argument("--max-tokens cannot exceed --context");
     const bool prompt=seen.contains("--prompt"), tokens=seen.contains("--tokens"),
-               from_file=seen.contains("--prompt-file");
+               from_file=seen.contains("--prompt-file"),tokens_file=seen.contains("--tokens-file");
     if (t.request.plan_only) {
-        if (prompt || tokens || from_file || t.request.plain || t.output_ids)
+        if (prompt || tokens || from_file || tokens_file || t.request.plain || t.output_ids || t.input_ids || t.trace)
             throw std::invalid_argument("--plan accepts no input or generation-output options");
     } else {
-        if (int(prompt)+int(tokens)+int(from_file)!=1 ||
+        if (int(prompt)+int(tokens)+int(from_file)+int(tokens_file)!=1 ||
             (prompt && t.request.prompt.empty()) || (tokens && token_ids.empty()) ||
-            (from_file && t.prompt_file.empty()))
-            throw std::invalid_argument("provide exactly one nonempty --prompt, --prompt-file or --tokens");
+            (from_file && t.prompt_file.empty()) || (tokens_file && t.tokens_file.empty()))
+            throw std::invalid_argument("provide exactly one nonempty --prompt, --prompt-file, --tokens or --tokens-file");
         if (t.request.max_tokens>=t.request.context)
             throw std::invalid_argument("generation requires context capacity for at least one input token");
-        if (tokens && t.request.plain)
-            throw std::invalid_argument("--plain applies to --prompt or --prompt-file, not fixed --tokens");
+        if ((tokens || tokens_file) && t.request.plain)
+            throw std::invalid_argument("--plain applies to --prompt or --prompt-file, not fixed token IDs");
         if (tokens) {
-            for (;;) {
-                const auto comma=token_ids.find(',');
-                t.request.ids.push_back(int(number(token_ids.substr(0,comma),0,vocab-1)));
-                check_context(t.request.ids.size(),t.request.max_tokens,t.request.context);
-                if (comma==std::string_view::npos) break;
-                token_ids.remove_prefix(comma+1);
-            }
+            if (token_ids.size()>t.options.input_bytes)
+                throw std::invalid_argument("--tokens exceeds the planned text-byte budget");
+            parse_ids(token_ids,t.request);
         } else if (t.request.prompt.size()>t.options.input_bytes) {
             throw std::invalid_argument("prompt exceeds the planned text-byte budget");
         }
@@ -143,25 +173,26 @@ Trial parse(std::span<const std::string> args) {
     return t;
 }
 
-std::string read_prompt(const std::filesystem::path& path,std::size_t limit) {
+std::string read_input_file(const std::filesystem::path& path,std::size_t limit,std::string_view option) {
+    const std::string label(option);
     std::error_code error;
     if (!std::filesystem::is_regular_file(path,error) || error)
-        throw std::invalid_argument("--prompt-file must be a readable regular file");
+        throw std::invalid_argument(label+" must be a readable regular file");
     const auto bytes=std::filesystem::file_size(path,error);
     if (error || !bytes || bytes>limit)
-        throw std::invalid_argument("--prompt-file is empty, unavailable or exceeds the planned text-byte budget");
+        throw std::invalid_argument(label+" is empty, unavailable or exceeds the planned text-byte budget");
     std::ifstream in(path,std::ios::binary);
-    if (!in) throw std::runtime_error("cannot open --prompt-file");
+    if (!in) throw std::runtime_error("cannot open "+label);
     std::string text(std::size_t(bytes),'\0');
     const auto count=static_cast<std::streamsize>(bytes); // limit <= INT_MAX/2.
     in.read(text.data(),count);
     if (in.gcount()!=count || !in)
-        throw std::runtime_error("--prompt-file changed or could not be read");
+        throw std::runtime_error(label+" changed or could not be read");
     // Bound the read even if the file grew after file_size. Never read
     // the new contents or silently accept a changed prefix.
     char extra;
     if (in.get(extra) || !in.eof() || in.bad())
-        throw std::runtime_error("--prompt-file changed or could not be read");
+        throw std::runtime_error(label+" changed or could not be read");
     return text;
 }
 
@@ -228,33 +259,84 @@ public:
     }
 };
 
+// Match ae run's JSONL schema. Diagnostics are opt-in and read-only:
+// five slots, all finite vocabulary logits included in the denominator,
+// ascending ID tie-break (the greedy sampler's convention). Masked -inf
+// entries are excluded; they cannot be sampled or yield valid logprobs.
+void trace_top(std::ostream& out,std::span<const float> logits,int token) {
+    std::array<std::size_t,5> ids{};
+    std::size_t n=0;
+    for (std::size_t i=0;i<logits.size();++i) {
+        if (!std::isfinite(logits[i])) continue;
+        auto j=std::min(n,ids.size()-1);
+        if (n==ids.size() && logits[i]<=logits[ids[j]]) continue;
+        while (j && logits[i]>logits[ids[j-1]]) {
+            ids[j]=ids[j-1];
+            --j;
+        }
+        ids[j]=i;
+        n=std::min(n+1,ids.size());
+    }
+    std::ostringstream text;
+    text.imbue(std::locale::classic());
+    text<<std::setprecision(std::numeric_limits<double>::max_digits10)
+        <<"{\"token\":"<<token<<",\"top_logprobs\":[";
+    if (n) {
+        const double peak=logits[ids[0]];
+        double mass=0;
+        for (float x:logits) if (std::isfinite(x)) mass+=std::exp(double(x)-peak);
+        const double logmass=std::log(mass);
+        for (std::size_t j=0;j<n;++j)
+            text<<(j?",":"")<<'['<<ids[j]<<','<<double(logits[ids[j]])-peak-logmass<<']';
+    }
+    out<<text.str()<<"]}\n";
+}
+
+void trace_input(std::ostream& out,std::span<const int> ids) {
+    std::ostringstream text;
+    text.imbue(std::locale::classic());
+    text<<"{\"input_ids\":[";
+    for (std::size_t i=0;i<ids.size();++i) text<<(i?",":"")<<ids[i];
+    out<<text.str()<<"]}\n";
+}
+
+void configure_trace(Callbacks& cb,const Trial& trial,std::ostream& output) {
+    if (trial.input_ids) cb.on_input=[&output](auto ids) { trace_input(output,ids); };
+    if (trial.trace) cb.on_sample=[&output](auto logits,int token) { trace_top(output,logits,token); };
+}
+
 void metric(std::ostream& out,double value,bool defined=true) {
     if (defined && std::isfinite(value) && value>=0) out<<value;
     else out<<"null";
 }
 
-void report_result(const Completion& result,const CpuTextRuntime& runtime,bool ids) {
+void report_result(const Completion& result,const CpuTextRuntime& runtime,const Trial& trial) {
+    const bool timed=!trial.trace && !trial.input_ids;
     std::cerr<<std::setprecision(std::numeric_limits<double>::max_digits10)
              <<"{\"kind\":\"experimental_cpu_qwen_result\",\"release_validated\":false,\"finish\":"
              <<quote(result.reason)<<",\"prompt_tokens\":"<<result.prompt_tokens
-             <<",\"sampled_tokens\":"<<result.generated.size()<<",\"load_ms\":";
+             <<",\"sampled_tokens\":"<<result.generated.size()
+             <<",\"trace_enabled\":"<<(trial.trace?"true":"false")
+             <<",\"input_ids_enabled\":"<<(trial.input_ids?"true":"false")
+             <<",\"timing_comparable\":"<<(timed && result.reason!="cancelled"?"true":"false")
+             <<",\"load_ms\":";
     metric(std::cerr,runtime.load_ms());
     std::cerr<<",\"prefill_ms\":";metric(std::cerr,result.prompt_ms);
     std::cerr<<",\"ttft_ms\":";metric(std::cerr,result.first_ms,!result.generated.empty());
     std::cerr<<",\"decode_ms\":";metric(std::cerr,result.decode_ms,!result.generated.empty());
     std::cerr<<",\"prefill_tps\":";
     metric(std::cerr,result.prompt_ms>0?result.prompt_tokens*1000.0/result.prompt_ms:0,
-           result.prompt_ms>0 && result.reason!="cancelled");
+           timed && result.prompt_ms>0 && result.reason!="cancelled");
     std::cerr<<",\"decode_tps\":";
     metric(std::cerr,result.decode_ms>0 && result.generated.size()>1 ?
            (result.generated.size()-1)*1000.0/result.decode_ms:0,
-           result.decode_ms>0 && result.generated.size()>1 && result.reason!="cancelled");
+           timed && result.decode_ms>0 && result.generated.size()>1 && result.reason!="cancelled");
     const auto traffic=runtime.last_traffic();
     std::cerr<<",\"request_file_bytes\":"<<traffic.file_bytes
              <<",\"request_file_reads\":"<<traffic.file_reads
              <<",\"request_resident_bytes\":"<<traffic.resident_bytes
              <<",\"ple_rows\":"<<traffic.ple_rows<<",\"ple_hits\":"<<traffic.ple_hits;
-    if (ids) {
+    if (trial.output_ids) {
         std::cerr<<",\"generated_ids\":[";
         for (std::size_t i=0;i<result.generated.size();++i)
             std::cerr<<(i?",":"")<<result.generated[i];
@@ -270,10 +352,13 @@ int run(std::span<const std::string> args) {
     const auto host=probe_limited({},trial.grant.cores);
     if (trial.grant.cores>host.cores)
         throw std::invalid_argument("requested more physical cores than available");
-    if (!trial.prompt_file.empty()) {
+    if (!trial.prompt_file.empty() || !trial.tokens_file.empty()) {
         if (std::uint64_t(trial.options.input_bytes)*128>std::min(trial.grant.ram,host.free_ram))
             throw std::invalid_argument("--input-mib reserve exceeds available RAM");
-        trial.request.prompt=read_prompt(trial.prompt_file,trial.options.input_bytes);
+        if (!trial.prompt_file.empty())
+            trial.request.prompt=read_input_file(trial.prompt_file,trial.options.input_bytes,"--prompt-file");
+        else
+            parse_ids(read_input_file(trial.tokens_file,trial.options.input_bytes,"--tokens-file"),trial.request);
     }
     const auto model=read_model(std::span(&trial.path,1));
     if (cli::interrupted) throw LoadCancelled();
@@ -288,11 +373,12 @@ int run(std::span<const std::string> args) {
     Text text;
     cb.emit=[&](std::string_view piece) { text.emit(piece); };
     cb.cancelled=[] {return cli::interrupted!=0 || !std::cout;};
+    configure_trace(cb,trial,std::cerr);
     CpuTextRuntime runtime(model,host,trial.grant,trial.request,trial.options,cb);
     report_plan(std::cerr,runtime.plan(),trial.grant);
     const auto result=runtime.run(trial.request,cb);
     text.finish();
-    report_result(result,runtime,trial.output_ids);
+    report_result(result,runtime,trial);
     return result.reason=="cancelled"?130:0;
 }
 } // namespace

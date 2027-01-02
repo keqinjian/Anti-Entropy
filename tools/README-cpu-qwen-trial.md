@@ -34,6 +34,31 @@ Windows 使用对应构建目录下的 `ae_cpu_qwen_trial.exe`。目录含空格
 `--tokens` 直接使用所给的原始词元 ID，绝不重新分词，示例 ID 不代表上面文本。
 长输入使用 `--prompt-file PATH`，同样支持 `--plain`，不与其它输入形式混用。
 按 UTF-8 原始字节读取常规文件，读取前检查文件大小并限制实际读取长度。
+固定词元长序列（尤其 Windows 命令行长度不足时）使用 `--tokens-file PATH`。
+文件为十进制 ID 的逗号分隔文本，例如 `123,456,789`。允许数字两侧空格、
+Tab、LF/CRLF；不允许空项、尾逗号、不带逗号的换行分隔、BOM、负数或溢出。
+它与 `--tokens` 完全一样使用原始 ID，不重分词、不开启 chat template，
+不能与 `--plain` 混用。两个文件入口均受 `--input-mib` 限制，
+四种输入形式必须四选一，并为生成预留上下文空间。
+
+同一合成词元序列的 CPU/GPU 数值验收示例：
+
+```sh
+out/cpu/ae_cpu_qwen_trial /path/to/weights --cores 4 --ram-mib 8192 --context 8192 --window 16 --max-tokens 32 --tokens-file /path/to/synthetic-ids.txt --input-ids --trace --output-ids
+```
+
+- `--input-ids`：实际送入模型的 ID，以 `{"input_ids":[...]}` 单行 JSON 写 stderr。
+  仅显式启用，可确认模板、分词及固定输入是否一致。
+- `--trace`：实际采样后以 `{"token":N,"top_logprobs":[[id,logp],...]}`
+  单行 JSON 写 stderr，与现有 `ae run --trace` 样本格式相同。
+  返回最多五个有效词元，按原始 logit 降序（并列按 ID 升序），logp 分母是
+  全词表有限 logit 的稳定 softmax，不是前五个的归一化。它不改变采样配置、
+  logits 或所选词元。不隐式记录输入 ID；如需输入核对请同时开启 `--input-ids`。
+- `--output-ids`：原有完成报告中的 sampled ID。三项开关均默认关闭。
+  数值验收只使用公开/合成输入，词元 ID 同样可以还原文本，请勿上传私有语料或日志。
+  开启输入或采样 trace 会增加计时开销；结果标记 `timing_comparable:false`，
+  速度字段置 null，原始毫秒数保留作调试，不用于性能比较。速度测试须另跑无 trace 的同输入。
+
 
 - `--core` 和 `--experts` 分别控制 packed 核心与路由专家是否保留。
   `stream` 不保留；`fit` 仅在预算容许时保留；`resident` 明确要求保留，
@@ -56,7 +81,8 @@ Windows 使用对应构建目录下的 `ae_cpu_qwen_trial.exe`。目录含空格
 `request_file_bytes` 和 `request_resident_bytes` 是本请求读取的逻辑字节，
 不含初始 resident core/expert 装载，也不等于 SSD/DRAM 的物理流量。
 取消、失败、单词元短流不能当作可比赛的速度。输出 ID 仅显式请求时出现在
-完成 JSON，包含采样的终止词元（如果有）。日志不写输入文本或本机模型目录。
+完成 JSON，包含采样的终止词元（如果有）。正常报告不写输入文本或本机模型目录；
+`--input-ids` 和 `--trace` 仅按上述显式约定记录 ID/概率。
 
 离线 CLI 验收（不下载/读取模型）：
 
