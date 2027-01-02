@@ -1,6 +1,7 @@
 #include "core/resources.hpp"
 #ifdef __linux__
 #include "core/cgroup_memory.hpp"
+#include "core/cpu_affinity.hpp"
 #endif
 #ifndef _WIN32
 #include "core/cpu_topology.hpp"
@@ -91,12 +92,18 @@ static_assert([] {
 }());
 #else
 std::vector<int> core_masks() {
+    std::vector<int> ids;
+#ifdef __linux__
+    ids=detail::read_cpu_mask().ids();
+#else
     cpu_set_t available;
     if (sched_getaffinity(0, sizeof(available), &available))
         throw std::runtime_error("CPU affinity unavailable");
+    for (int id=0;id<CPU_SETSIZE;++id) if (CPU_ISSET(id,&available)) ids.push_back(id);
+#endif
     std::vector<detail::LogicalCpu> visible;
     bool missing=false;
-    for (int id=0;id<CPU_SETSIZE;++id) if (CPU_ISSET(id,&available)) {
+    for (int id:ids) {
         auto path="/sys/devices/system/cpu/cpu"+std::to_string(id)+"/topology/";
         int socket,core;
         std::optional<detail::CoreId> identity;
@@ -138,6 +145,9 @@ static void apply_cores(const auto& cores, unsigned count, bool use_cuda) {
     const auto mask=budget_mask(cores,count,use_cuda);
     if (use_cuda) require_cuda_mask(mask);
     if (!SetProcessAffinityMask(GetCurrentProcess(), mask))
+#elif defined(__linux__)
+    auto mask=detail::selected_cpu_mask(std::span(cores).first(count));
+    if (sched_setaffinity(0,mask.bytes,mask.set.get()))
 #else
     cpu_set_t mask;
     CPU_ZERO(&mask);
