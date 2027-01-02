@@ -22,11 +22,11 @@ COUNTS = (
 )
 SWITCHES = ("adaptive_mtp", "mtp_cost", "graph")
 STRINGS = ("kv_format", "matmul", "codec_policy")
-LAYOUT = (
-    "resident_expert_layers", "expert_cache_slots", "mtp_max", "adaptive_mtp",
-    "mtp_cost", "lookup_max", "prefill_window", "kv_format", "kv_layers",
-    "kv_fp16_layers", "kv_i8_layers", "kv_prefix_tokens", "kv_fp16_prefix_tokens",
-    "matmul", "codec_policy", "graph",
+# Older native reports omit some capacities. Missing does not mean zero.
+PLACEMENT = (
+    "document_slots", "document_bytes", "decode_extra_slots", "expert_down_slots",
+    "cpu_gate_slots", "elastic_slots", "projection_cache_bytes", "mapped_expert_bytes",
+    "mapped_embedding_bytes", "file_embedding_bytes", "ssd_backing_bytes",
 )
 
 
@@ -119,6 +119,9 @@ def plan_point(point):
         layout[field] = value
     for field in STRINGS:
         layout[field] = label(plan.get(field), field)
+    for field in PLACEMENT:
+        if field in plan:
+            layout[field] = natural(plan[field], field)
     if (layout["resident_expert_layers"] > end
             or layout["kv_fp16_layers"] + layout["kv_i8_layers"] > layout["kv_layers"]):
         raise ValueError("invalid resident or KV layer counts")
@@ -150,6 +153,7 @@ def scan(points):
             raise ValueError(f"input #{index}: {exc}") from None
         if reference is None:
             reference = signature
+            fields = row["layout"].keys()
         if signature != reference:
             raise ValueError(f"input #{index}: incompatible provenance, native model/device, or unswept settings (reference #1)")
         key = row["budget_bytes"]
@@ -159,6 +163,8 @@ def scan(points):
                 raise ValueError(f"input #{index}: different native plans at the same effective budget as input #{first}")
             existing["samples"] += 1
             existing["requested_mib"] = sorted(set(existing["requested_mib"] + row["requested_mib"]))
+        elif row["layout"].keys() != fields:
+            raise ValueError(f"input #{index}: inconsistent layout fields (reference #1)")
         else:
             by_budget[key] = (row, fingerprint, index)
     if len(by_budget) < 2:
@@ -167,7 +173,7 @@ def scan(points):
     transitions = []
     for before, after in zip(rows, rows[1:]):
         changes = [dict(field=field, before=before["layout"][field], after=after["layout"][field])
-                   for field in LAYOUT if before["layout"][field] != after["layout"][field]]
+                   for field in fields if before["layout"][field] != after["layout"][field]]
         if changes:
             transitions.append(dict(from_budget_bytes=before["budget_bytes"],
                                     to_budget_bytes=after["budget_bytes"],

@@ -143,7 +143,10 @@ class StudioManagerTest(unittest.TestCase):
                                                      ("fixture +server", observed, HOST)]):
                 app = studio_server.Studio(self.ae, self.root)
                 before = {d["identity"] for d in app.snapshot()["devices"]}
+                app.config["gpus"] = [dict(gpu=previous[-1]["gpu"], vram_mib=6550)]
                 app.refresh()
+                self.assertEqual(app.config["gpus"], [])
+                self.assertIn("gpu_changed", [n["code"] for n in app.notes])
                 after = [d["identity"] for d in app.snapshot()["devices"]]
                 self.assertFalse(before.intersection(after))
                 self.assertEqual(len(set(after)), len(after))
