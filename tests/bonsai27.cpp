@@ -45,7 +45,7 @@ void check_source_lookup() {
 
     // Expand one source token into two. Three unchanged tokens establish
     // the new alignment, so the second occurrence needs no correction.
-    lookup = {};
+    lookup = ae::draft::SourceLookup{};
     prompt[22] = 122;
     prompt[26] = 120;
     ids.assign(prompt.begin(), prompt.end());
@@ -138,6 +138,19 @@ Replay replay(const Model& model, const Host& host, Limits limits, unsigned dept
         require(sample.verified_batches && sample.accepted < sample.proposed && sample.repaired,
                 "27B did not exercise a partial speculative commit");
     result.sampled = sample.generated;
+
+    // The last successful write can be the point at which the reader closes.
+    req.max_tokens = 1;
+    bool disconnected = false;
+    Callbacks closing;
+    closing.emit = [&](auto) { disconnected = true; };
+    closing.cancelled = [&] { return disconnected; };
+    const auto cancelled = runtime.run(req, closing);
+    require(disconnected && cancelled.reason == "cancelled" && cancelled.generated.size() == 1,
+            "27B missed last-write cancellation");
+    const auto retry = runtime.run(req);
+    require(!retry.cached_tokens && retry.generated == cancelled.generated,
+            "27B published cancelled history or changed the seeded retry");
     return result;
 }
 } // namespace

@@ -53,9 +53,11 @@ class StudioTest(unittest.TestCase):
         child = app.service = Mock()
         child.child.poll.return_value = None
         lost = studio_runtime.Error("engine_error", "local service: Connection")
-        child.control.side_effect = [studio_runtime.Error("engine_error", "still draining"), lost, lost]
-        child.call.side_effect = [dict(status="draining", active=1), ConnectionRefusedError()]
-        for _ in range(2):
+        child.control.side_effect = [studio_runtime.Error("engine_error", "still draining"), lost, lost,
+                                     studio_runtime.Error("engine_error", "连接失败")]
+        child.call.side_effect = [dict(status="draining", active=1), dict(status="ok", queued=1),
+                                  TimeoutError(), ConnectionRefusedError()]
+        for _ in range(3):
             app.submit(dict(action="stop"))
             app.worker.join(2)
             self.assertEqual(app.task["code"], "engine_error")
@@ -106,7 +108,7 @@ class StudioTest(unittest.TestCase):
     def test_streamed_flash_tuning_without_rt(self):
         with patch.object(studio_runtime, "inventory", return_value=("fixture +server +cublas", CARDS, HOST)):
             app = studio_server.Studio(self.ae, self.root)
-        app.engine_help = "bunny-service-v2"
+        app.features = studio_runtime.engine_features("bunny-service-v2")
         app.config = self.cfg
         app.plan = dict(model_id=studio_runtime.FLASH, max_expert_h2d_per_step=1024)
         app.select_model(studio_runtime.FLASH)
@@ -156,11 +158,11 @@ class StudioTest(unittest.TestCase):
                           gpus=[dict(gpu=i, vram_mib=6500) for i in (0, 1)])
         app.plan = dict(model_id=studio_runtime.FLASH, matmul="flash-iq", boost_matmul="flash-iq", flash_ahead=True,
                         prefill_window=8192, bunny_capabilities=dict(codec=["phase"], mtp=["auto"], window=[2048, 4096, 8192]))
-        app.engine_help = "boost bunny-service-v2"
+        app.features = studio_runtime.engine_features("boost bunny-service-v2")
         app.select_model(studio_runtime.FLASH)
         self.assertFalse(app.caps["bunny_v2"])
         fallback = dict(app.config, **app.caps["bunny_handoff"])
-        app.engine_help += " bunny-flash-ahead"
+        app.features |= {"bunny-flash-ahead"}
         app.select_model(studio_runtime.FLASH)
         self.assertTrue(app.caps["bunny_v2"])
         with patch.dict(app.config, goal="decode"):
@@ -861,10 +863,10 @@ class StudioTest(unittest.TestCase):
 
         with patch.object(studio_runtime, "inventory", return_value=("fixture +server +cublas", cards, host)):
             app = studio_server.Studio(self.ae, self.root)
-        app.engine_help = "--replica GPUs:lanes:window --replica GPUs:lanes:window"
+        app.features = studio_runtime.engine_features("--replica GPUs:lanes:window --replica GPUs:lanes:window")
         self.assertTrue(app.supports_replicas())
         self.assertFalse(app.supports_replicas(3))
-        app.engine_help = "--replica GPUs:lanes:window ... (2+ groups, strict Qwen4)"
+        app.features = studio_runtime.engine_features("--replica GPUs:lanes:window ... (2+ groups, strict Qwen4)")
         self.assertTrue(app.supports_replicas(3))
         app.store.save("three", cfg, studio_runtime.QWEN, cards)
         self.assertEqual(app.store.load("three", cards)[0]["inference"], opts)

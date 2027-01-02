@@ -17,10 +17,24 @@
 #include <unistd.h>
 #endif
 #ifdef AE_CUDA
+#include "backends/greedy.cuh"
 #include <cuda_runtime_api.h>
 #endif
 
 namespace ae {
+#ifdef AE_CUDA
+std::string device_uuid(const char (&bytes)[16]) {
+    constexpr char hex[]="0123456789abcdef";
+    std::string uuid;
+    uuid.reserve(32);
+    for (unsigned char byte:bytes) {
+        uuid+=hex[byte>>4];
+        uuid+=hex[byte&15];
+    }
+    return uuid;
+}
+#endif
+
 void require_budget(const char* resource, uint64_t needed, uint64_t available) {
     if (needed <= available) return;
     throw std::runtime_error(std::string(resource) + " short by " + std::to_string(needed - available)
@@ -87,6 +101,12 @@ std::vector<int> core_masks() {
             !(std::ifstream(path+"core_id") >> core) || used.emplace(socket,core).second)
             cores.push_back(id);
     }
+#ifdef __linux__
+    // Standalone operator calibration must see the same effective budget as the planner.
+    auto count=static_cast<unsigned>(cores.size());
+    detail::clamp_cgroup_cpu(count);
+    cores.resize(count);
+#endif
     return cores;
 }
 #endif
@@ -102,8 +122,7 @@ void limit_cores(unsigned count) {
     limit_cores(count,true);
 }
 
-void limit_cores(unsigned count, bool use_cuda) {
-    const auto cores = core_masks();
+static void apply_cores(const auto& cores, unsigned count, bool use_cuda) {
     if (!count || count > cores.size()) throw std::runtime_error("invalid physical CPU budget");
 #ifdef _WIN32
 #ifndef AE_CUDA
@@ -121,10 +140,15 @@ void limit_cores(unsigned count, bool use_cuda) {
         throw std::runtime_error("cannot apply CPU budget");
 }
 
+void limit_cores(unsigned count, bool use_cuda) {
+    apply_cores(core_masks(),count,use_cuda);
+}
+
 namespace {
 Host probe_host(const std::vector<int>& gpus, bool inventory, unsigned core_budget) {
     Host host{};
-    host.cores = static_cast<unsigned>(core_masks().size());
+    const auto cores=core_masks();
+    host.cores = static_cast<unsigned>(cores.size());
 #ifdef _WIN32
     MEMORYSTATUSEX mem{sizeof(mem)};
     if (!GlobalMemoryStatusEx(&mem)) throw std::runtime_error("RAM unavailable");
@@ -139,14 +163,13 @@ Host probe_host(const std::vector<int>& gpus, bool inventory, unsigned core_budg
         if (key=="MemAvailable:") { host.free_ram = value*1024; break; }
     }
 #ifdef __linux__
-    detail::clamp_cgroup_cpu(host.cores);
     detail::clamp_cgroup_memory(host.total_ram,host.free_ram);
 #endif
 #endif
     // Keep the original capacity for planning. On Linux, CUDA may create
     // helper threads during its first call; those threads inherit the current
     // affinity, not a mask applied later to the calling thread.
-    if (core_budget && core_budget<=host.cores) limit_cores(core_budget,!gpus.empty());
+    if (core_budget && core_budget<=host.cores) apply_cores(cores,core_budget,!gpus.empty());
     host.gpu_status = "disabled";
 #ifdef AE_CUDA
     if (!inventory && gpus.empty()) return host;
@@ -170,9 +193,18 @@ Host probe_host(const std::vector<int>& gpus, bool inventory, unsigned core_budg
         size_t free=0, total=props.totalGlobalMem;
         if (!inventory) {
             check(cudaSetDevice(id));
+            // The driver resolves native images and PTX. An SM list alone
+            // cannot predict whether this device can load the executable.
+            const auto image=cuda::check_kernel_image();
+            if (image!=cudaSuccess)
+                throw std::runtime_error("CUDA kernel probe failed on GPU "+std::to_string(id)+
+                    " (SM "+std::to_string(props.major*10+props.minor)+"): "+cudaGetErrorName(image));
             check(cudaMemGetInfo(&free,&total));
         }
-        host.devices.push_back({id, props.major*10+props.minor, props.name,pci,total,free,props.multiProcessorCount});
+        auto uuid=device_uuid(props.uuid.bytes);
+        if (uuid.find_first_not_of('0')==std::string::npos) uuid.clear();
+        host.devices.push_back({id, props.major*10+props.minor, props.name,pci,total,free,
+                                props.multiProcessorCount,std::move(uuid)});
     }
 #else
     host.gpu_status = "cpu_build";

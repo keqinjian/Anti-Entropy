@@ -4,6 +4,8 @@
 #include "flash/profile.hpp"
 #include "flash/runtime.hpp"
 #include "execution/engine.hpp"
+#include "model/stq.hpp"
+#include "cli_runtime.hpp"
 #include "planner/vram.hpp"
 #ifdef AE_SERVER
 #include "core/load_progress.hpp"
@@ -34,6 +36,27 @@
 
 namespace {
 using namespace ae;
+
+void print_stq_compat(const stq::Container& pack) {
+    const auto experts=stq::qwen4_w18(pack);
+    for (const char* name:{"meta","dense","dense.index","gguf","tokenizer/vocab.json","tokenizer/merges.txt"})
+        if (!pack.at(name).bytes) throw std::runtime_error("empty Basalt section: "+std::string(name));
+    std::cout << R"({"schema":1,"kind":"stq_weight_compat","format":"basalt","version":2,"parts":1)"
+              << R"(,"metadata_only":true,"runtime_verified":false,"status":"unsupported","variant":null)"
+              << R"(,"profile":"qwen4_stq4_w18","expert_layout":8,"expert_layers":40,"experts_per_layer":256)"
+              << R"(,"expert_bytes":)" << experts.bytes << R"(,"file_bytes":)" << pack.bytes()
+              << R"(,"section_count":)" << pack.sections().size() << R"(,"section_bytes":{)";
+    bool first=true;
+    for (const char* name:{"experts","dense","dense_i8","head_i8","hc_fp8","gguf","dflash2",
+                           "mtp/dense","mtp/experts","mtp/draft_vocab","vision/mmproj"}) {
+        if (!pack.contains(name)) continue;
+        if (!first) std::cout << ',';
+        first=false;
+        std::cout << '"' << name << "\":" << pack.at(name).bytes;
+    }
+    std::cout << R"(},"note":"Use the experimental ae_stq runner for Qwen4 STQ inference. The standard server does not load STQ."})" << '\n';
+}
+
 template<class T=unsigned>
 T number(std::string_view s) {
     T n;
@@ -43,8 +66,7 @@ T number(std::string_view s) {
     return n;
 }
 
-volatile std::sig_atomic_t interrupted=0;
-void on_interrupt(int) { interrupted=1; }
+using ae::cli::interrupted;
 
 struct Selection {
     std::string goal;
@@ -67,11 +89,14 @@ struct Selection {
             throw std::invalid_argument("--matmul boost conflicts with --no-sgemm");
         if (!boost) {
             for (int id:limits.gpus) {
-                const auto gpu=std::ranges::find(host.devices,id,&Device::ordinal);
-                if (gpu!=host.devices.end() && !supports_matmul_mode(gpu->sm,MatmulMode::staged))
+                const auto* gpu=host.device(id);
+                if (!gpu) throw std::invalid_argument("requested GPU not available");
+                if (!supports_matmul_mode(gpu->sm,MatmulMode::staged))
                     throw std::invalid_argument("Pascal (SM60/61) requires --matmul strict; Boost is unsupported");
             }
-            throw std::invalid_argument("boost requires cuBLAS and a compatible GPU plan (Flash Next needs all GPUs SM70+ and at least one SM80+)");
+            if (r.prefill_helper)
+                throw std::invalid_argument("Boost prefill helper needs cuBLAS and a compatible Qwen4 group. Check ae devices and ae --help-matmul.");
+            throw std::invalid_argument("boost requires cuBLAS and a compatible GPU plan. See ae --help-matmul.");
         }
         r.matmul=*boost;
         r.sgemm=true;
@@ -136,13 +161,8 @@ void run_option(qwen::Request& r,const std::string& key,const std::string& v) {
         else throw std::runtime_error("expected PLE source auto, map or file");
     }
     else if (key=="--ple" && (v=="expanded" || v=="compact")) r.compact=v=="compact";
-    else if (key=="--effort") {
-        if (v=="off") r.effort=qwen::Effort::off;
-        else if (v=="low") r.effort=qwen::Effort::low;
-        else if (v=="high") r.effort=qwen::Effort::high;
-        else if (v=="xhigh") r.effort=qwen::Effort::xhigh;
-        else throw std::runtime_error("expected off, low, high or xhigh");
-    } else if (key=="--tokens") {
+    else if (key=="--effort") r.effort=qwen::parse_effort(v);
+    else if (key=="--tokens") {
         std::istringstream in(v);
         for (std::string item;std::getline(in,item,',');) r.ids.push_back(int(number(item)));
         if (r.ids.empty()) throw std::runtime_error("supply comma-separated input ids");
@@ -199,6 +219,7 @@ void report_plan(const qwen::Plan& p,const qwen::Request& r,const Selection& sel
               << ",\"kv_prefix_tokens\":" << (p.kv_prefix8 ? kv_prefix : 0)
               << ",\"kv_fp16_prefix_tokens\":" << (p.kv_prefix16 ? kv_prefix : 0)
               << ",\"expert_cache_bytes\":" << p.expert_cache_bytes
+              << ",\"expert_work_bytes\":" << p.expert_work_bytes
               << ",\"expert_full_bytes\":" << p.expert_full_bytes
               << ",\"kv_pool_tokens\":" << p.kv_pool_tokens << ",\"kv_pool_bytes\":" << p.kv_pool_bytes
               << ",\"flash_turn_cache\":" << (p.flash_turn_cache?"true":"false")
@@ -218,6 +239,7 @@ void report_plan(const qwen::Plan& p,const qwen::Request& r,const Selection& sel
               << ",\"projection_cache_bytes\":" << p.projection_cache_bytes
               << ",\"hc_verify_bytes\":" << p.hc_verify_bytes
               << ",\"iq_lift_bytes\":" << p.iq_lift_bytes
+              << ",\"dflash_reserve_bytes\":" << p.dflash_reserve
               << ",\"iq_mma_bytes\":" << p.iq_mma_bytes
               << ",\"measured_prefill_bytes\":" << p.measured_prefill_bytes
               << ",\"estimated_prefill_saved_us\":" << p.saved_window_us
@@ -360,10 +382,7 @@ int infer(const Model& model,const Host& host,const Limits& limits,const qwen::R
     auto generate=flash::generate;
     constexpr auto model_id="qwen3.8-flash-next-q8g";
 #endif
-    std::signal(SIGINT,on_interrupt);
-#ifdef SIGBREAK
-    std::signal(SIGBREAK,on_interrupt);
-#endif
+    cli::catch_interrupt();
     TextStream text;
     qwen::Callbacks cb;
     cb.emit=std::ref(text);
@@ -450,21 +469,13 @@ int serve_model(std::chrono::steady_clock::time_point load_start,
                 Model& model,const auto& paths,Host host,const Limits& limits,qwen::Request settings,
                 Selection selection,int port,const std::string& name,const std::filesystem::path& reader,
                 const std::filesystem::path& mmproj,unsigned image_tokens) {
-    server::Options options;
-    if (const char* key=std::getenv("AE_API_KEY")) options.key=key;
-    if (!settings.plan_only && options.key.empty())
-        throw std::invalid_argument("set AE_API_KEY before starting a server");
+    auto options=cli::local_options(port,settings.plan_only);
     if (!settings.prompt.empty() || !settings.ids.empty() || settings.plain)
         throw std::invalid_argument("use ae run for command-line prompts");
     if (!selection.replicas.empty() && (selection.profile || selection.flash_duet ||
         !selection.flash_profile.empty() || !selection.goal.empty() || !selection.tune.window ||
         !reader.empty() || !mmproj.empty()))
         throw std::invalid_argument("replicas require explicit text settings and per-group windows");
-    std::signal(SIGINT,on_interrupt);
-#ifdef SIGBREAK
-    std::signal(SIGBREAK,on_interrupt);
-#endif
-    options.port=port;
     options.http_keep_alive=selection.http_keep_alive;
     options.max_tokens=settings.max_tokens;
     options.features=features(model);
@@ -484,7 +495,6 @@ int serve_model(std::chrono::steady_clock::time_point load_start,
     options.cpu_int8=settings.cpu_int8;
     options.sampling=settings.sampling;
     if (!reader.empty() && limits.cores<2) throw std::invalid_argument("the vision reader requires two CPU cores");
-    options.on_ready=[](int p) { std::cerr << "{\"listening\":\"127.0.0.1\",\"port\":" << p << "}\n"; };
     // Publish only a fully loaded plan. A runtime can reduce the requested
     // checkpoint budget or choose a different adaptive draft depth.
     std::mutex plan_mutex;
@@ -613,18 +623,11 @@ int serve_model(std::chrono::steady_clock::time_point load_start,
     select(host,budget);
     options.runtime=runtime_features();
     options.codec_policy=settings.codec_policy;
-    if (const auto* keys=std::getenv("AE_CLIENT_KEYS"); keys && *keys) server::read_clients(options,keys);
     server::validate(options);
     runtime=load_model(host,budget);
     if (settings.plan_only) return 0;
     load_progress::ready();
     options.initial_load_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-load_start).count();
-    std::stop_source stop;
-    std::jthread watch([&](std::stop_token done) {
-        while (!done.stop_requested() && !interrupted)
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        if (interrupted) stop.request_stop();
-    });
     if (replicas) {
         options.count_input=[&](const server::Request& input) { return replicas->input_tokens(input); };
         options.run_replica=[&](const server::Request& input,const Callbacks& cb,int& index) {
@@ -636,9 +639,9 @@ int serve_model(std::chrono::steady_clock::time_point load_start,
             return runtime->run_duet(input.native(),cb,dispatch);
         };
     }
-    server::serve(options,[&](const server::Request& input,const qwen::Callbacks& callbacks) {
+    cli::listen(options,[&](const server::Request& input,const qwen::Callbacks& callbacks) {
         return runtime->run(input.native(),callbacks);
-    },stop.get_token());
+    });
     return 0;
 }
 #endif
@@ -662,12 +665,14 @@ int run(const std::vector<std::string>& args) {
         std::cout << "ae run/serve --matmul strict|boost\n"
                      "  strict   Default. Keep the model's native precision policy.\n"
                      "  boost    Opt in to mixed prefill. Answers can change. Enables SGEMM.\n"
-                     "           Qwen4: one or two SM70+ GPUs. Guarded with SM70 or SM80+, staged otherwise and on helper plans.\n"
+                     "           Qwen4: one or two SM70+ GPUs. Guarded with SM70 or SM80+, staged otherwise.\n"
+                     "           Staged helpers: 2-4 matching SM80+ GPUs, or an SM89 primary with SM70 peers (phase, window 4096).\n"
+                     "           Check capabilities.prefill_helpers on the primary in ae devices. No CPU experts or mapped/adaptive codec.\n"
                      "           Resident SM70 stages use Q6x4 automatically. Pass --codec-policy baseline for native Q6_K on SM70.\n"
                      "           qwen-stream-boost: one lane, phase/elastic/mapped/adaptive. CPU assistance with mapped.\n"
                      "           qwen-sparse-input: Boost can read selected Qwen4 input rows from host memory.\n"
                      "           qwen-iq-pull: UD-IQ3_XXS, one GPU and lane. Use baseline or mapped with --lookup 0 --mtp auto.\n"
-                     "           Flash Next requires at least one SM80+ GPU and a packed IQ plan (window >= 512).\n"
+                     "           Flash Next requires all GPUs SM70+, at least one SM80+ GPU and a packed IQ plan (window >= 512).\n"
                      "           Large tiles use tensor cores on SM80+ and SM70 stages for supported IQ matrices.\n"
                      "           SM70 uses compensated dense projections and FP32 routing. Check stages[].expert_mma.\n"
                      "           Use --plan to check matmul, prefill_window, mtp_max and projection_cache_bytes.\n"
@@ -716,7 +721,7 @@ int run(const std::vector<std::string>& args) {
                      "ae inspect model DIR|SHARDS... [--tensor NAME] [--rows 16] [--json]\n"
                      "  [--gpu ID [--vram-mib N]]... [--reserve-mib 512] [--ram-mib 8192]\n"
                      "  [--cores 4] [--pinned-mib 64] [--disk-mib 0]\n"
-                     "ae inspect model DIR|SHARDS... --compat [--json] (Qwen4 metadata only; no GPU probe)\n";
+                     "ae inspect model DIR|SHARDS...|PACK.basalt --compat [--json] (Qwen4 metadata only; no GPU probe)\n";
         return 0;
     }
 #ifdef AE_SERVER
@@ -904,7 +909,9 @@ int run(const std::vector<std::string>& args) {
     if (compat) {
         if (inspect_plan_options)
             throw std::invalid_argument("--compat accepts only model paths and --json, not hardware or row options");
-        print_compat(read_model(paths));
+        if (paths.size()==1 && paths.front().extension()==".basalt")
+            print_stq_compat(stq::Container(paths.front()));
+        else print_compat(read_model(paths));
         return 0;
     }
     if (request.cpu_int8 && (!cpu || !limits.gpus.empty()))
@@ -922,7 +929,21 @@ int run(const std::vector<std::string>& args) {
         auto host=probe(limits.gpus,inventory);
         if (!inventory && host.devices.size()!=limits.gpus.size())
             throw std::invalid_argument("selected CUDA device is unavailable");
-        print_host(host,inventory);
+        // Build features are independent of whether a particular device or model can use them.
+        static constexpr std::string_view features[] = {
+            "device-probe", "--stage-cut", "--prefill-helper", "--prefill-cut",
+            "--kv-format", "kv-adaptive",
+#ifdef AE_CUBLAS
+            "boost", "guarded", "staged", "flash-iq", "qwen-stream-boost",
+            "qwen-iq-pull", "qwen-sparse-input",
+#endif
+#ifdef AE_SERVER
+            "try-unload", "bunny-service-v2", "codec-residency", "--replica", "replica-groups",
+            "--batch-decode", "--batch-verify", "--flash-duet", "--flash-ahead",
+            "bunny-flash-ahead",
+#endif
+        };
+        print_host(host,inventory ? HostView::inventory : HostView::selected,features);
         std::cout << '\n';
         return 0;
     }

@@ -4,8 +4,10 @@
 #include "codec/transfer.hpp"
 #include "execution/prefix_flights.hpp"
 #include "execution/expert_cache.hpp"
-#include "execution/qwen_plan.hpp"
+#include "execution/qwen_lane.hpp"
+#include "execution/qwen_stage_policy.hpp"
 #include "execution/qwen_verify.hpp"
+#include "execution/qwen_taps.hpp"
 #include "execution/layer_timing.hpp"
 #include "execution/operator_probe.hpp"
 #include "backends/gdn.cuh"
@@ -16,10 +18,8 @@
 #include "codec/distinct_rows.hpp"
 #include "codec/ple.cuh"
 #include "codec/ple.hpp"
-#include "codec/verify_input.cuh"
 #include <algorithm>
 #include <chrono>
-#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -60,8 +60,6 @@ struct PromptCursor {
     size_t min_future,staged_end=0;
     uint64_t revision=0;
 };
-
-enum class Boundary { generation, document };
 
 // During prefill, input is the unseen suffix of history and count rows
 // from that suffix are ready to execute. During decode, history ends in
@@ -117,11 +115,7 @@ class Stage {
     Event rows_free_;
     uint64_t rows_revision_=0;
     Dense dense_;
-    const PrefillSchedule schedule_;
-    const bool slot_mma_,iq_quartets_,iq_down_strip_,turing_q5_dp4a_;
-    const bool volta_decode_,direct_slots_;
-    const bool tiled_attention_;
-    const int first_sparse_mma_;
+    const StagePolicy policy_;
     Weights model_;
     const bool compact_;
     PleIndex index_;
@@ -135,22 +129,7 @@ class Stage {
         ~ResidualBinding() { w.residual=prior; }
     };
     Context state_;
-    struct Lane {
-        Buffer state,prefix,prior,parked;
-        Context layout;
-        Graph graph,verify[max_verify_rows],drafts[2][3]; // depth variant, committed pairs
-        Graph device_only;
-        std::unique_ptr<Mtp> mtp;
-        uint64_t qsa_interval_rows=0;
-        unsigned pending=0;
-        struct Mark { size_t offset=0; unsigned pending=0; };
-        Mark generation,document;
-        Mark& mark(Boundary kind) { return kind==Boundary::document ? document : generation; }
-        Lane(const Request& r,const Context& shape,float* shared,std::byte* scratch,bool interleave)
-            : state(shape.bytes),prefix(r.prefix_cache?shape.recurrent_bytes+(shape.segment.drafts(r)?row_bytes:0):0),
-              prior(shape.segment.drafts(r)?row_bytes*(1+draft_queue(r)):0),
-              parked(interleave?r.window*row_bytes:0),layout(r,shape.segment,shape.packing,state.data(),shared,scratch) {}
-    };
+    using Lane=StageLane;
     std::vector<std::unique_ptr<Lane>> lanes_;
     Lane *lane_=nullptr, *guide_owner_=nullptr;
     std::array<const float*,8> previous_{};
@@ -162,15 +141,11 @@ class Stage {
         unsigned captured=0,previous=0,streak=0;
     } partial_[2],joint_[2];
     const int verify_count_,draft_count_;
-    const int sm_;
-    const verify_input::Plan input_plan_;
-    const bool adaptive_,joint_auto_,solo_,carry_pairs_,draft_from_input_;
+    const bool adaptive_,joint_auto_,solo_;
     bool small_pairs_=false;
     const unsigned queue_limit_,draft_pairs_;
-    const bool progressive_;
-    const float continuation_floor_;
-    const bool calibrate_;
     bool observed_=false;
+    std::unique_ptr<DraftTaps> taps_;
     std::unique_ptr<ExpertCache> cache_;
     Buffer rollback_;
     JointTape journal_;
@@ -193,7 +168,7 @@ class Stage {
     } pending_;
 
     bool pair_batch(int lanes,int steps) const {
-        return carry_pairs_ && steps==2 && (lanes==4 || lanes==8 || (small_pairs_ && (lanes==2 || lanes==3)));
+        return policy_.carry_pairs && steps==2 && (lanes==4 || lanes==8 || (small_pairs_ && (lanes==2 || lanes==3)));
     }
     // Guidance changes only which draft rows are scored. Fixed depth
     // still issues both proposals and the target sees every vocabulary row.
@@ -218,26 +193,14 @@ class Stage {
         return 0;
     }
 
-    void copy_state(Buffer& slot,bool restore,size_t offset=0) {
-        activate();
-        if (!state_.recurrent_bytes) return;
-        auto* live=lane_->state.data();
-        auto* save=slot.data()+offset;
-        check(cudaMemcpyAsync(restore?live:save,restore?save:live,state_.recurrent_bytes,cudaMemcpyDeviceToDevice,stream_));
-    }
-
-    void copy_prior(Buffer& slot,bool restore,unsigned pending,size_t offset=0) {
-        if (restore) { lane_->pending=pending; guide_owner_=nullptr; previous_.fill(nullptr); }
-        auto* saved=slot.data()+offset+state_.recurrent_bytes;
-        auto* prior=lane_->prior.data();
-        check(cudaMemcpyAsync(restore?prior:saved,restore?saved:prior,
-                              (1+pending)*row_bytes,cudaMemcpyDeviceToDevice,stream_));
+    void forget_guidance() {
+        guide_owner_=nullptr;
+        previous_.fill(nullptr);
     }
 
     Predictions project(int n,int rows,Readout read,float* confidence=nullptr) {
         auto [draws,ranked,selection_only]=read;
-        guide_owner_=nullptr;
-        previous_.fill(nullptr);
+        forget_guidance();
         mixer(model_.head,w_,stream_,rows,n-rows);
         const bool greedy_only=!draws.empty() && std::all_of(draws.begin(),draws.end(),[](auto d){return d.greedy();});
         // Selection-only batches all belong to one request. Only their
@@ -381,6 +344,7 @@ class Stage {
             copy_rows(view.low,w.low,w.order,l.attn.down.rows,n,s);
             copy_rows(view.x,w.x,w.order,width,n,s);
         } else mixer(l.attn,w,s,n,0,update,OperatorProbe::active!=nullptr);
+        if (taps_) taps_->capture(i,w.x,n,s);
         if (OperatorProbe::active && group.empty() && prompts.empty())
             OperatorProbe::active->project(i,start,n,l,w,state_,s);
         const auto& projection=l.projection;
@@ -391,7 +355,7 @@ class Stage {
         const int group_steps=group.empty()?0:targets/int(group.size());
         const bool verify=prompts.empty() && !OperatorProbe::active && !distinct &&
             (!group.empty() || (start<0 && n<=4)) &&
-            input_plan_.allows(i%4==3,n,!group.empty());
+            policy_.input.allows(i%4==3,n,!group.empty());
         clock_.mark(s);
         if (i%4==3) {
             auto& a=l.attention;
@@ -407,7 +371,7 @@ class Stage {
                 a.q.format==Encoding::Q8x4 && a.k.format==Encoding::Q8_0 && a.v.format==Encoding::Q8_0 &&
                 a.iq.format==Encoding::BF16 && a.ik.format==Encoding::BF16 &&
                 verify_input::project({a.q.data,a.k.data,a.v.data,a.iq.data,a.ik.data},w.x,
-                                      {w.q,w.k,w.v,state_.index_q,ik},n,s,input_plan_);
+                                      {w.q,w.k,w.v,state_.index_q,ik},n,s,policy_.input);
             if (!joined) {
                 a.q(w.x,w.q,s,n);
                 clock_.projection(a.q,n);
@@ -429,11 +393,11 @@ class Stage {
                     view.position+=lanes+(lanes && pair_batch(lanes,targets/lanes))+j;
                     auto& lane=*lanes_[p->slot];
                     lane.qsa_interval_rows+=lane.layout.attend(a,i,view,p->start(),p->count,s,
-                        nullptr,false,i>=first_sparse_mma_);
+                        nullptr,false,i>=policy_.first_sparse_mma);
                 }
             } else if (group.empty()) {
                 lane_->qsa_interval_rows+=state_.attend(a,i,w,start,n,s,keys,joined,
-                    i>=first_sparse_mma_);
+                    i>=policy_.first_sparse_mma);
             }
             if (!group.empty()) {
                 // One shared projection, separate KV and index history.
@@ -472,12 +436,12 @@ class Stage {
             }
             const bool joined=verify &&
                 a.qkvz.format==Encoding::Q8x4 && a.ba.format==Encoding::Q8_0 &&
-                verify_input::project({a.qkvz.data,a.ba.data},w.x,{q,k},n,s,input_plan_);
+                verify_input::project({a.qkvz.data,a.ba.data},w.x,{q,k},n,s,policy_.input);
             if (!joined && !distinct) {
                 const auto& p=a.qkvz;
                 // PLE has finished. GDN scratch follows both QKVZ and attention
                 // in the arena and the recurrence reuses it on this stream.
-                if (iq_quartets_ && (plan_.volta_decode(sm_) || turing_q5_dp4a_) && n<=3 && p.format==Encoding::Q5_K &&
+                if (policy_.q5_dp4a && n<=3 && p.format==Encoding::Q5_K &&
                     p.cols==2048 && p.rows==12288) {
                     const bool cached=p.verify && (plan_.q5_mask&(1u<<n));
                     volta_q5_qkvz(cached ? p.verify : p.data,w.x,q,n,w.gdn,s,cached);
@@ -495,7 +459,7 @@ class Stage {
                     auto& cell=lanes_[span->slot]->layout.gdn[j];
                     gdn_prefill(q+t*12288,k+t*64,a.conv,a.decay,a.bias,a.norm,cell.history,
                                 cell.state,w.attn+t*4096,span->count,s,w.gdn,w.gdn_rows,
-                                half_weights ? w.x+t*width : nullptr,tiled_attention_);
+                                half_weights ? w.x+t*width : nullptr,policy_.tiled_attention);
                 }
             }
             if (trial || !group.empty()) {
@@ -516,7 +480,7 @@ class Stage {
                 gdn(w.q,w.k,a.conv,a.decay,a.bias,a.norm,r.history,r.state,w.attn,s);
             else if (prompts.empty())
                 gdn_prefill(q,k,a.conv,a.decay,a.bias,a.norm,r.history,r.state,w.attn,n,s,w.gdn,w.gdn_rows,
-                            half_weights ? w.x : nullptr,tiled_attention_);
+                            half_weights ? w.x : nullptr,policy_.tiled_attention);
         }
         clock_.mark(s);
         if (OperatorProbe::active && !half_weights && group.empty() && prompts.empty())
@@ -546,8 +510,8 @@ class Stage {
     }
 
     ExpertPath expert_path(int layer,const std::array<Matrix,3>& bank,int n) const {
-        auto math=schedule_.at(layer).routed;
-        if (!slot_mma_ && bank[0].format==Encoding::Q6_K && (math==RoutedMath::i8x2 || math==RoutedMath::i8x3))
+        auto math=policy_.schedule.at(layer).routed;
+        if (!policy_.slot_mma && bank[0].format==Encoding::Q6_K && (math==RoutedMath::i8x2 || math==RoutedMath::i8x3))
             math=RoutedMath::fp32;
         auto path=dense_.experts(bank[0].format,n,math);
         path.math=effective_expert_math(path.math,plan_.mixed,bank[0].format,bank[1].format,bank[2].format);
@@ -583,15 +547,16 @@ class Stage {
         const bool packed=bank[0].format==Encoding::Q6x4;
         const bool slots_mma=!packed && (path.math==RoutedMath::i8x2 || path.math==RoutedMath::i8x3);
         const bool direct=packed && n<=4 && !probe && path.math==RoutedMath::fp32;
-        const bool volta=volta_decode_ && direct && n<=3;
-        const bool slot_route=direct_slots_ && cache && n>=2 && n<=3 &&
+        const bool volta=policy_.volta_decode && direct && n<=3;
+        const bool slot_route=policy_.direct_slots && cache && n>=2 && n<=3 &&
                               bank[0].format==Encoding::Q6_K && path.math==RoutedMath::fp32;
-        const bool direct_iq_rows=iq_panel && n<=4 && !probe;
+        const bool tiled_iq=policy_.iq_quartets && !streamed && !panel && n<=16 && path.math==RoutedMath::fp32;
+        const bool direct_iq_rows=iq_panel && (n<=4 || tiled_iq) && !probe;
         const bool paired_iq=iq_panel && slots_mma && !streamed;
         const bool short_q6=n>=2 && n<=16 && bank[0].format==Encoding::Q6_K && bank[1].format==Encoding::Q6_K;
         if (auto* observer=OperatorProbe::observer) {
             const char* storage=panel?"panel":pull?"pull":cache?"slots":streamed?"stream":"resident";
-            const char* impl=direct_iq_rows?(iq_quartets_?"direct-iq-quartet":"direct-iq"):
+            const char* impl=direct_iq_rows?(policy_.iq_quartets?"direct-iq-quartet":"direct-iq"):
                 paired_iq?"paired-iq":volta?"volta-q6x4":
                 packed?(direct?"direct-q6x4":"grouped-q6x4"):slot_route?"direct-slots":
                 short_q6?"gated-q6":n==1?"matvec":slots_mma?"slot-mma":"grouped";
@@ -619,7 +584,7 @@ class Stage {
                 else if (slots_mma && !plan_.mixed) path.slot_projection(p,src,in,out,n,w.top,w.offsets,w.order,slots,s);
                 else if (weight.format!=Encoding::Q6_K)
                     grouped_iq(weight.format,src,in,out,weight.cols,weight.rows,n*8,w.offsets,w.order,
-                               slots,p==2?1:8,s,cache?cache->slot_bytes():0);
+                               slots,p==2?1:8,s,cache?cache->slot_bytes():0,policy_.iq_reuse);
                 else path.grouped_raw(src,in,out,weight.cols,weight.rows,n*8,w.offsets,w.order,slots,p==2?1:8,s);
             }
         };
@@ -631,7 +596,7 @@ class Stage {
             }
             direct_iq(bank[0].format,cache?cache->projection(0):bank[0].data,
                       cache?cache->projection(1):bank[1].data,w.x,w.hidden,n,w.top,
-                      cache?w.slots:nullptr,s,cache?cache->slot_bytes():0,iq_quartets_);
+                      cache?w.slots:nullptr,s,cache?cache->slot_bytes():0,policy_.iq_quartets);
         } else if (paired_iq) {
             const bool use_mma=n>=2048 && !panel && l.gate_panel[0];
             path.iq_gate_up(bank[0].format,bank[0].data,bank[1].data,w.x,w.hidden,n,w.offsets,w.order,s,
@@ -656,7 +621,7 @@ class Stage {
             if (!slots_mma) swiglu(w.hidden,w.up,n*4096,s);
         }
         clock_.mark(s);
-        if ((packed || (paired_iq && iq_down_strip_)) && defer && !cache && !fork &&
+        if ((packed || (paired_iq && policy_.iq_down_strip)) && defer && !cache && !fork &&
             path.down_update(bank[2].format,bank[2].data,w.hidden,w.routed,n,w.top,offsets,w.order,
                              w.x,w.shared,w.shared_score,s)) {
             clock_.mark(s,1);
@@ -667,7 +632,7 @@ class Stage {
             const unsigned pairs=bank[2].format==Encoding::Q4_K ? plan_.q4_pairs :
                                  bank[2].format==Encoding::IQ4_XS ? plan_.iq4_pairs : ~0u;
             direct_iq(bank[2].format,cache?cache->projection(2):bank[2].data,nullptr,w.hidden,w.routed,
-                      n,w.top,cache?w.slots:nullptr,s,cache?cache->slot_bytes():0,iq_quartets_ && (pairs&(1u<<n)));
+                      n,w.top,cache?w.slots:nullptr,s,cache?cache->slot_bytes():0,policy_.iq_quartets && (pairs&(1u<<n)));
         } else if (volta) volta_q6x4(bank[2].data,nullptr,w.hidden,w.routed,n,w.top,s);
         else if (packed) path.down(bank[2].data,w.hidden,w.routed,n,w.top,offsets,w.order,s);
         else project(2,w.hidden,w.routed);
@@ -685,7 +650,7 @@ class Stage {
     // still use all 40 layers. Never approximate an output or a trial.
     bool keys_only(int n,int outputs) const {
         if (outputs || n<32 || plan_.segment.end!=blocks || OperatorProbe::active) return false;
-        return !draft_count_ || (draft_from_input_ && n>=1024 && images_.empty());
+        return !draft_count_ || (policy_.draft_from_input && n>=1024 && images_.empty());
     }
     void append_last(int start,int n) {
         const auto& l=model_.layers[blocks-1];
@@ -761,6 +726,12 @@ class Stage {
 
 public:
     PleTable& table;
+    const DraftTaps* taps() const { return taps_.get(); }
+    cudaStream_t tap_stream() const { return stream_; }
+    void dump_taps(int anchor) {
+        taps_->dump(anchor);
+        taps_.reset();
+    }
     uint64_t transferred=0;
     uint64_t payload() const {
         if (!cache_) return transferred;
@@ -781,25 +752,12 @@ public:
     uint64_t prefetched() const { return cache_?cache_->prefetch_bytes:0; }
     uint64_t misses() const { return cache_?cache_->missing_layers+cache_->meter().misses:transferred/bundle_bytes; }
     uint64_t streamed() const { return cache_?cache_->layers+cache_->meter().layers:transferred/bundle_bytes; }
-    Stage(const Model& model,const Assignment& a,const Request& req,unsigned cores,int reference,PleTable& ple,
+    Stage(const Model& model,const Assignment& a,const Request& req,const DraftFiles& draft,
+          unsigned cores,int reference,PleTable& ple,
           const std::function<bool()>& cancelled)
         : device_(a.device),plan_(a.memory),dense_(stream_,req.sgemm,reference,prefill_math(req.matmul)),
-          schedule_(prefill_schedule(req.matmul)),
-          slot_mma_(stream_boost(req.matmul,"AE_Q6_STREAM_MMA")),
-          iq_quartets_(plan_.mixed && stream_boost(req.matmul)),
-          iq_down_strip_(a.sm>=80 && plan_.mixed && stream_boost(req.matmul,"AE_IQ_DOWN_STRIP")),
-          turing_q5_dp4a_(a.sm==75 && iq_quartets_ && [] {
-              const char* value=std::getenv("AE_TURING_Q5_DP4A");
-              return value && std::strcmp(value,"1")==0;
-          }()),
-          volta_decode_(plan_.volta_decode(a.sm) || plan_.volta_stream(a.sm,req.matmul,"AE_VOLTA_STREAM_HEAD")),
-          direct_slots_(plan_.volta_stream(a.sm,req.matmul,"AE_VOLTA_STREAM_DIRECT")),
-          tiled_attention_(req.matmul==MatmulMode::tiled && gdn_block_supported()),
-          // Protect the first two sparse layers. Boost keeps GDN in FP32
-          // and compresses only transient K/V reads, never the saved cache.
-          first_sparse_mma_(tiled_attention_ ? schedule_.half_start :
-                            req.matmul==MatmulMode::guarded && a.sm>=80 ? 8 : blocks),
-          model_(model,plan_,a.device,cancelled,req.sgemm?&dense_:nullptr,req.matmul,volta_decode_),
+          policy_(a,req),
+          model_(model,plan_,a.device,cancelled,req.sgemm?&dense_:nullptr,req.matmul,policy_.volta_decode),
           compact_(req.compact),
           index_(model.parts.front()),rows_(plan_.row_slab),
           upload_(plan_.transfer),bundle_(plan_.transfer),
@@ -809,30 +767,16 @@ public:
           wide_(req.window,scratch_.data(),output_rows(req),false,a.sm),
           narrow_(plan_.borrows_workspace() ? Workspace::decode_view(req.window,scratch_.data(),output_rows(req),a.sm) : wide_),
           w_(narrow_),state_(req,plan_.segment,a.packing),
-          verify_count_(verify_rows(req)),draft_count_(req.mtp),sm_(a.sm),input_plan_(verify_input::plan(a.sm)),
+          verify_count_(verify_rows(req)),draft_count_(req.mtp),
           adaptive_(req.adaptive_mtp),
           joint_auto_(req.batch_verify && adaptive_),solo_(journal_solo(req)),
-          carry_pairs_(a.sm==89 && a.graph && req.batch_verify && !req.prefill_helper && !plan_.slots &&
-                       plan_.resident==blocks && plan_.segment.begin==0 && plan_.segment.end==blocks),
-          draft_from_input_(req.mtp && req.sgemm &&
-                            (req.matmul==MatmulMode::progressive || guarded_prefill(req.matmul)) &&
-                            plan_.resident==blocks && !plan_.slots && !plan_.segment.begin && !req.prefill_helper),
           queue_limit_(plan_.segment.drafts(req)?draft_queue(req):0),
           draft_pairs_(draft_pairs(req)),
-          progressive_(adaptive_ && a.graph && !req.replay && !plan_.segment.begin && plan_.segment.end==blocks &&
-                       (((a.sm==89 || volta_decode_) && !plan_.slots && plan_.resident==blocks) ||
-                        plan_.volta_stream(a.sm,req.matmul,"AE_VOLTA_STREAM_MTP"))),
-          continuation_floor_(progressive_ && req.parallel==1 && plan_.map_bytes &&
-                              plan_.volta_stream(a.sm,req.matmul,"AE_VOLTA_STREAM_CUT") ? .80f : .30f),
-          calibrate_(progressive_ && req.parallel==1 && req.mtp==2),
           rollback_(rollback_bytes(req,state_)),
           journal_(state_,verify_count_,req.batch_verify,req.batch_verify || solo_ ? rollback_.data() : nullptr),
           tape_(state_,replay_rows(req)),table(ple) {
-        if (req.matmul==MatmulMode::guarded && req.window==4096 && !req.prefill_helper && plan_.q6x4 &&
-            !plan_.slots && plan_.resident==blocks && !plan_.segment.begin && plan_.segment.end==blocks) {
-            if (a.sm==70 && !plan_.mixed) dense_.enable_volta_tail();
-            else model_.enable_resident_tiles(dense_);
-        }
+        if (policy_.tiles==StagePolicy::Tiles::volta) dense_.enable_volta_tail();
+        if (policy_.tiles==StagePolicy::Tiles::resident) model_.enable_resident_tiles(dense_);
         if (req.prefill_helper) handoff_stream_=std::make_unique<Stream>();
         if (a.shared_branch) shared_fork_=std::make_unique<SharedFork>();
         if (plan_.slots) {
@@ -842,6 +786,9 @@ public:
             const auto cpu=req.codec_policy==CodecPolicy::mapped ? plan_.host_slots : req.cpu_experts;
             cache_=std::make_unique<ExpertCache>(plan_,model_,req,cpu,std::max(1u,cores-1),spare);
         }
+        const unsigned tap_rows=std::max<unsigned>(req.window,max_verify_rows);
+        // Device taps own stable addresses for the lifetime of every graph.
+        if (draft.device()) taps_=std::make_unique<DraftTaps>(draft.taps,tap_rows,true);
         for (unsigned i=0;i<req.parallel;++i) {
             lanes_.push_back(std::make_unique<Lane>(req,state_,kv_.data<float>(),attention_scratch_.data(),a.interleave));
             attach(i,{});
@@ -878,6 +825,9 @@ public:
                 capture(req.lookup);
             }
         }
+        // Capture after recording CUDA graphs so the diagnostic can detach
+        // without leaving a pinned pointer in a reusable graph.
+        if (draft.host()) taps_=std::make_unique<DraftTaps>(draft.taps,tap_rows,false);
         if (a.graph && req.batch_decode && req.parallel>1) {
             std::array<unsigned,8> order{0,1,2,3,4,5,6,7};
             record_backbone(full_batch_,0,req.parallel,std::span(order).first(req.parallel));
@@ -974,23 +924,18 @@ public:
         activate();
         auto& src=*lanes_[source.slot];
         auto& dst=*lanes_[dest.slot];
-        const auto& ctx=dst.layout;
-        const int layers=ctx.segment.end/4-ctx.segment.begin/4;
-        if (ctx.recurrent_bytes) check(cudaMemcpyAsync(dst.state.data(),src.state.data(),
-                                      ctx.recurrent_bytes,cudaMemcpyDeviceToDevice,stream_));
-        PrefixCopy copy{source.pages,dest.pages,first,last};
-        copy.kv(ctx.keys,src.layout.keys,ctx.physical,2*layers,stream_);
-        copy.pools(ctx.pools,src.layout.pools,ctx.pool_count,layers,stream_);
-        if (dst.mtp) {
-            check(cudaMemcpyAsync(dst.prior.data(),src.prior.data(),row_bytes,cudaMemcpyDeviceToDevice,stream_));
-            dst.mtp->inherit(*src.mtp,copy,ctx.physical,stream_);
-            dst.pending=0;
-        }
+        dst.inherit(src,{source.pages,dest.pages,first,last},stream_);
         previous_[dest.slot]=nullptr;
         if (guide_owner_==&dst) guide_owner_=nullptr;
     }
 
-    void reset() { activate(); guide_owner_=nullptr; previous_.fill(nullptr); lane_->pending=0; state_.reset(stream_); }
+    void reset() {
+        activate();
+        forget_guidance();
+        lane_->pending=0;
+        if (taps_) taps_->clear();
+        state_.reset(stream_);
+    }
     void settle(int start,int n,int kept) {
         activate();
         if (!solo_) {
@@ -1008,60 +953,34 @@ public:
         }
     }
     void rollback(bool restore,int rows) {
-        if (!solo_) return copy_state(rollback_,restore);
         activate();
-        journal_.save_tail(state_,0,rows,stream_);
+        if (solo_) journal_.save_tail(state_,0,rows,stream_);
+        else lane_->copy_state(rollback_,restore,stream_);
     }
     void prefix(bool restore) {
-        copy_state(lane_->prefix,restore);
-        if (!lane_->mtp) return;
-        copy_prior(lane_->prefix,restore,0);
-        if (restore) lane_->mtp->restore(stream_,1);
-        else lane_->mtp->checkpoint(stream_,1);
+        activate();
+        if (restore) {
+            if (taps_) taps_->clear();
+            forget_guidance();
+        }
+        lane_->exact_prefix(restore,stream_);
     }
 
-    // The final prompt tile grows from the start of the residual. Store the
-    // recurrent state at the far end so small appends can retain both.
-    size_t checkpoint_bytes() const {
-        return state_.recurrent_bytes+(lane_->mtp?(1+lane_->pending)*row_bytes+lane_->mtp->tail_bytes():0);
-    }
+    size_t checkpoint_bytes() const { return lane_->checkpoint_bytes(); }
     size_t residual_room(unsigned slot,Boundary kind) const { return lanes_[slot]->mark(kind).offset; }
     bool has_backlog() const { return lane_->pending!=0; }
 
-    // A wide last tile occupies the whole residual. Until the response
-    // starts, the exact-prompt slot can carry the earlier boundary.
     void seal_document(size_t capacity) {
         activate();
-        const size_t bytes=state_.recurrent_bytes+(lane_->mtp?row_bytes:0);
-        lane_->document={capacity-bytes-(lane_->mtp?lane_->mtp->tail_bytes():0),0};
-        auto* mark=lane_->parked.data()+lane_->document.offset;
-        if (bytes) check(cudaMemcpyAsync(mark,lane_->prefix.data(),bytes,cudaMemcpyDeviceToDevice,stream_));
-        if (lane_->mtp) lane_->mtp->copy_saved_tail(mark+bytes,1,stream_);
+        lane_->seal_document(capacity,stream_);
     }
     void checkpoint(Boundary kind,size_t capacity,std::span<const int> rewind={}) {
-        const bool restore=!rewind.empty();
-        auto& slot=lane_->parked;
-        auto& mark=lane_->mark(kind);
-        if (!restore) mark={capacity-checkpoint_bytes(),lane_->pending};
-        copy_state(slot,restore,mark.offset);
-        if (!lane_->mtp) return;
-        copy_prior(slot,restore,mark.pending,mark.offset);
-        auto* tail=slot.data()+mark.offset+state_.recurrent_bytes+(1+mark.pending)*row_bytes;
-        lane_->mtp->copy_tail(tail,restore,stream_);
-        if (restore) flush(*lane_,rewind);
-    }
-
-    // While independent lanes share the main forward pass, defer the MTP
-    // append. A single batched append uses H[0..k-1] and the last k IDs.
-    // H[k] becomes the next draft's prior. No speculative state is queued.
-    void flush(Lane& lane,std::span<const int> history) {
-        const int n=int(lane.pending);
-        if (!n) return;
-        auto* h=lane.prior.data<float>();
-        check(cudaMemcpyAsync(w_.tokens,history.last(n).data(),n*sizeof(int),cudaMemcpyHostToDevice,stream_));
-        lane.mtp->consume(h,w_.tokens,int(history.size())-n-1,n,stream_);
-        check(cudaMemcpyAsync(h,h+n*8192,row_bytes,cudaMemcpyDeviceToDevice,stream_));
-        lane.pending=0;
+        activate();
+        lane_->checkpoint(kind,capacity,!rewind.empty(),stream_);
+        if (!rewind.empty()) {
+            forget_guidance();
+            lane_->flush(rewind,w_.tokens,stream_);
+        }
     }
 
     // Each draft consumes the preceding ID directly. Only the first
@@ -1070,21 +989,21 @@ public:
     // the wide workspace. Capture and read back the same ID/score pair.
     struct DraftPick { int id; float upper; };
     DraftPick* draft_pick() const { return reinterpret_cast<DraftPick*>(w_.tokens); }
-    bool progressive_draft() const { return progressive_; }
+    bool progressive_draft() const { return policy_.progressive; }
 
     void propose(int n,bool guided,int queued) {
         auto& mtp=*lane_->mtp;
-        const int first=progressive_ && n==2 ? 1 : 0;
+        const int first=policy_.progressive && n==2 ? 1 : 0;
         const float* prior=first ? mtp.hidden()+queued*8192 : lane_->prior.data<float>();
-        auto* pick=progressive_?draft_pick():nullptr;
+        auto* pick=policy_.progressive?draft_pick():nullptr;
         auto token=[&](int i) { return pick?&pick->id:w_.tokens+i; };
         for (int i=first;i<n;++i) {
             if (i==1) mtp.checkpoint(stream_);
-            const auto* ids=i?token(i-1):w_.position+(progressive_?2:n)+queued;
+            const auto* ids=i?token(i-1):w_.position+(policy_.progressive?2:n)+queued;
             const auto* positions=w_.position+(i ? queued+i : 0);
             prior=mtp.propose(prior,ids,positions,stream_,guided?w_.logits:nullptr,i?0:queued);
             greedy(mtp.logits(),token(i),vocab,1,stream_,w_.scores,pick?&pick->upper:nullptr);
-            if (calibrate_ && !i) mtp.adjust_forecast(queued,stream_);
+            if (policy_.calibrate && !i) mtp.adjust_forecast(queued,stream_);
         }
         if (n>1) mtp.restore(stream_);
     }
@@ -1097,25 +1016,25 @@ public:
         activate();
         // A batch may shrink to a single active lane. Its committed pairs
         // can travel with the first proposal just like a one-slot server.
-        if (lane_->pending>draft_pairs_) flush(*lane_,history);
+        if (lane_->pending>draft_pairs_) lane_->flush(history,w_.tokens,stream_);
         const int queued=int(lane_->pending);
         lane_->pending=0;
         // The split graphs share the same two positions, even at the last
         // token where the generation limit allows only the first guess.
-        const int n=progressive_?2:int(guesses.size());
+        const int n=policy_.progressive?2:int(guesses.size());
         std::array<int,draft_controls> args{};
         std::iota(args.begin(),args.begin()+n+queued,int(history.size())-1-queued);
         std::copy(history.end()-queued,history.end(),args.begin()+n+queued);
         args[n+2*queued]=pending;
         check(cudaMemcpyAsync(w_.position,args.data(),(n+2*queued+1)*sizeof(int),cudaMemcpyHostToDevice,stream_));
         const bool guided=guide_draft() && guide_owner_==lane_;
-        if (calibrate_ && (!guided || !observed_)) lane_->mtp->clear_bias(stream_);
+        if (policy_.calibrate && (!guided || !observed_)) lane_->mtp->clear_bias(stream_);
         auto run=[&](int end) {
             auto& graph=lane_->drafts[adaptive_ && end==1][queued];
             if (graph && guided==guide_draft() && (end==draft_count_ || adaptive_)) graph.launch(stream_);
             else propose(end,guided,queued);
         };
-        if (!progressive_) {
+        if (!policy_.progressive) {
             run(n);
             check(cudaMemcpyAsync(guesses.data(),w_.tokens,guesses.size_bytes(),cudaMemcpyDeviceToHost,stream_));
             stream_.wait();
@@ -1131,8 +1050,8 @@ public:
             id=checked_id(pick.id);
             // A mapped verification row can require another PCIe transfer.
             // Joint confidence never increases, so skip unreachable continuations.
-            const auto step=result.confidence.append(pick.upper,result.issued==1 ? .20f : continuation_floor_,
-                                                      std::max(.60f,continuation_floor_));
+            const auto step=result.confidence.append(pick.upper,result.issued==1 ? .20f : policy_.continuation_floor,
+                                                      std::max(.60f,policy_.continuation_floor));
             result.retained+=step.keep;
             if (!step.extend || (cost && result.issued<guesses.size() &&
                                  !cost->extend(result.issued,result.confidence))) break;
@@ -1142,10 +1061,11 @@ public:
 
     // Pair H[i] with token[i+1], including the edge between two windows.
     void accept(std::span<const int> history,int n,bool drafted,int offset=0,bool copied=false) {
+        if (taps_) taps_->accept(int(history.size()),n,stream_);
         if (!lane_->mtp || !images_.empty()) return;
         // Row zero is the known input, even if both guesses were rejected.
         // Never pair the first forecast with a speculative or bonus row.
-        if (calibrate_) {
+        if (policy_.calibrate) {
             observed_=drafted;
             if (drafted) lane_->mtp->observe_target(w_.residual+offset*8192,stream_);
         }
@@ -1158,13 +1078,11 @@ public:
             guide_owner_=lane_;
         }
         int start=int(history.size())-n;
-        flush(*lane_,history.first(start));
+        lane_->flush(history.first(start),w_.tokens,stream_);
         // The first pair is already committed by proposal. Keep the accepted
         // suffix in order, ready for either a joint projection or a rewind.
         if (drafted && n>1 && unsigned(n-1)<=draft_pairs_) {
-            check(cudaMemcpyAsync(lane_->prior.data(),w_.residual+offset*8192,n*row_bytes,
-                                  cudaMemcpyDeviceToDevice,stream_));
-            lane_->pending=n-1;
+            lane_->retain(w_.residual+offset*8192,n,stream_);
             return;
         }
         if (n>1 || (start && !drafted)) {
@@ -1178,7 +1096,7 @@ public:
     // A target-only step and a lookup hit both defer the shifted MTP
     // pairs. Flush only when another append would exceed the lane budget.
     void enqueue(Lane& lane,std::span<const int> history,const float* residual,unsigned n) {
-        if (lane.pending+n>queue_limit_) flush(lane,history.first(history.size()-n));
+        if (lane.pending+n>queue_limit_) lane.flush(history.first(history.size()-n),w_.tokens,stream_);
         auto* dst=lane.prior.data()+row_bytes*(lane.pending+1);
         check(cudaMemcpyAsync(dst,residual,n*row_bytes,cudaMemcpyDeviceToDevice,stream_));
         lane.pending+=n;
@@ -1304,7 +1222,7 @@ public:
                 ids[j]=kept?r.trial.result[kept-1]:r.id;
             }
             for (int i=0;i<depth;++i) positions[i*n+j]=int(history.size())-1+i;
-            if (lane.pending>(pairs?2u:1u)) flush(lane,history);
+            if (lane.pending>(pairs?2u:1u)) lane.flush(history,w_.tokens,stream_);
             auto* h=lane.prior.data<float>();
             for (int k=int(lane.pending);k>0;--k) {
                 const int index=k==2?older++:queued++;
@@ -1416,9 +1334,7 @@ public:
             if (forecast || t.copied) {
                 enqueue(lane,t.sequence.first(r.position()+t.kept),w_.residual+j*steps*8192,t.kept);
             } else {
-                check(cudaMemcpyAsync(lane.prior.data(),w_.residual+j*steps*8192,
-                                      t.kept*row_bytes,cudaMemcpyDeviceToDevice,stream_));
-                lane.pending=t.kept-1;
+                lane.retain(w_.residual+j*steps*8192,t.kept,stream_);
             }
         }
     }
@@ -1751,7 +1667,7 @@ public:
         inputs(history,n,incoming);
         if (!incoming) consume_rows(history,n,cursor);
         const int next=cursor && n>=64 ? int(std::min<size_t>(n,cursor->input.size()-history.size())) : 0;
-        const bool replayable=!skip && images_.empty() && (!cache_ || !cache_->sweeping());
+        const bool replayable=(!taps_ || taps_->device()) && !skip && images_.empty() && (!cache_ || !cache_->sweeping());
         if (replayable && n==1 && lane_->graph) {
             auto& graph=lane_->device_only && cache_->device_only() ? lane_->device_only : lane_->graph;
             graph.launch(stream_);

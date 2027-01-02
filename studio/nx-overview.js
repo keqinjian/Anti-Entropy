@@ -63,6 +63,12 @@ const nxFacts = (() => {
     // Driver inventory is informational. Only CUDA devices are selectable.
     function visibility(id, s) {
         const node = $(id), adapters = s.capabilities.adapters || [];
+        if (s.capabilities.inventory_error) {
+            node.hidden = false;
+            write(node, html`<div><b>上次探测 · ${s.devices.length} 张显卡</b>
+                <p>${s.capabilities.inventory_error}</p></div>`);
+            return;
+        }
         const filter = s.diagnostics.find(d => d.code === 'gpu_filter');
         const visible = new Set(s.devices.map(d => d.pci?.toLowerCase()));
         const missing = adapters.filter(d => !visible.has(d.pci));

@@ -2,6 +2,8 @@
 #include <cuda_runtime_api.h>
 
 namespace ae::cuda {
+// Resolve a kernel common to every CUDA build without submitting work.
+cudaError_t check_kernel_image();
 inline constexpr int greedy_parallel_min=32768;
 // Device rows [n,cols] -> device token IDs [n], with ties broken by lower ID.
 // -Inf masks a token. An all-masked row returns -1, NaN or +Inf returns -2.

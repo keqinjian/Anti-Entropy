@@ -42,7 +42,7 @@ def find_engine():
 
 def environment():
     env = local_service.benchmark_environment()
-    env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+    env["CUDA_DEVICE_ORDER"] = local_service.cuda_order()
     if os.name == "nt":
         bins = []
         if env.get("CUDACXX"):
@@ -402,11 +402,11 @@ def weights_check(path, *, require_qwen4=False, require_recommendable=False):
     try:
         if __package__:
             from . import gguf_qwen4, gguf_flash
-            from .gguf_files import gguf_files
+            from .gguf_files import SelectionError, model_files
             from .studio_weights import VARIANTS, shards
         else:
             import gguf_qwen4, gguf_flash
-            from gguf_files import gguf_files
+            from gguf_files import SelectionError, model_files
             from studio_weights import VARIANTS, shards
     except ImportError:
         return check("weights", "blocked", "缺少权重检查模块。请完整解压工具目录后再试。")
@@ -414,11 +414,10 @@ def weights_check(path, *, require_qwen4=False, require_recommendable=False):
     try:
         if not path.is_file() and not path.is_dir():
             return check("weights", "blocked", "未找到权重。请指定本机 GGUF 文件或分片目录。")
-        files = gguf_files(path)
-        if not files or files[0].suffix.lower() != ".gguf":
-            return check("weights", "blocked", "没有完整 GGUF 文件。若仍有 .part 文件，请在原目录继续下载。")
-        if path.is_dir() and set(files) != set(gguf_files(files[0])):
-            return check("weights", "blocked", "目录混有多组权重，请直接指定目标模型的一片 GGUF。")
+        try:
+            files = model_files(path)
+        except SelectionError as error:
+            return check("weights", "blocked", str(error))
         parts = [(file, file.stat().st_size) for file in files]
         named = set()
         for file, length in parts:

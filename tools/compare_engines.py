@@ -14,11 +14,11 @@ import threading
 import time
 
 if __package__:
-    from .gguf_files import gguf_files
-    from .local_service import check_benchmark_host
+    from .gguf_files import model_files
+    from .local_service import check_benchmark_host, cuda_order, visible_ids
 else:
-    from gguf_files import gguf_files
-    from local_service import check_benchmark_host
+    from gguf_files import model_files
+    from local_service import check_benchmark_host, cuda_order, visible_ids
 
 clock = time.perf_counter
 MATMUL_MODES = ('strict', 'boost', 'compensated', 'compensated4', 'mixed3-tail', 'staged', 'cascade', 'progressive', 'guarded', 'fast')
@@ -316,11 +316,40 @@ def llama(a, first_shard, ids, env):
                     child.kill()
 
 
+GPU_HELP = "GPU index within CUDA_VISIBLE_DEVICES, otherwise PCI bus order"
+
+
+def comparison_device(a, *, omit=()):
+    """All engines see the same single device, within the caller's allocation."""
+    if a.gpu < 0:
+        raise ValueError("--gpu must be non-negative")
+    selected, = visible_ids([a.gpu])
+    order = cuda_order() if "CUDA_VISIBLE_DEVICES" in os.environ else "PCI_BUS_ID"
+    env = {k: v for k, v in os.environ.items() if not k.startswith(omit)}
+    env.update(CUDA_DEVICE_ORDER=order, CUDA_VISIBLE_DEVICES=selected, OMP_NUM_THREADS=str(a.cores))
+    check_benchmark_host()
+    host = json.loads(subprocess.check_output([a.ae, "devices"], env=env, timeout=30))
+    if len(host["devices"]) != 1:
+        raise RuntimeError("expected one CUDA device")
+    card = host["devices"][0]
+    card.pop("uuid", None)
+    print(f"GPU {a.gpu} [{card['pci']}] {card['name']}", flush=True)
+    if smi := shutil.which("nvidia-smi"):
+        check_benchmark_host()
+        info = subprocess.run([smi, "--id=" + card["pci"],
+                               "--query-gpu=driver_version", "--format=csv,noheader"],
+                              capture_output=True, env=env, timeout=10)
+        if info.returncode == 0:
+            host["driver"] = info.stdout.decode().strip()
+    pci_index = int(selected) if order == "PCI_BUS_ID" and selected.isdecimal() else None
+    return env, host, pci_index
+
+
 def arguments():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("ae", "llama", "weights", "out"):
         p.add_argument("--" + name, required=True, type=Path)
-    p.add_argument("--gpu", type=int, required=True, help="GPU index in PCI bus order")
+    p.add_argument("--gpu", type=int, required=True, help=GPU_HELP)
     p.add_argument("--cores", type=int, default=4)
     p.add_argument("--context", type=int, default=2048)
     p.add_argument("--matmul", choices=MATMUL_MODES)
@@ -359,32 +388,16 @@ def arguments():
 
 def main():
     a = arguments()
-    env = {k:v for k,v in os.environ.items() if not k.startswith("LLAMA_ARG_")}
-    env.update(CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=str(a.gpu),
-               OMP_NUM_THREADS=str(a.cores))
     a.ae, a.llama = a.ae.resolve(strict=True), a.llama.resolve(strict=True)
-    shards = gguf_files(a.weights)
-    if not shards or len(shards) > 1 and "-00001-of-" not in shards[0].name:
-        raise ValueError("weights directory must contain exactly one GGUF model")
+    shards = model_files(a.weights)
     prompt = a.prompt if a.prompt is not None else a.prompt_file.read_bytes().decode("utf-8-sig")
-    check_benchmark_host()
-    host = json.loads(subprocess.check_output([a.ae, "devices"], env=env, timeout=30))
-    if len(host["devices"]) != 1:
-        raise RuntimeError("expected one CUDA device")
-    print(f"PCI index {a.gpu}: {host['devices'][0]['name']}", flush=True)
+    env, host, pci_index = comparison_device(a, omit="LLAMA_ARG_")
     check_benchmark_host()
     version = subprocess.check_output([a.llama, "--version"], env=env,
                                       stderr=subprocess.STDOUT, timeout=30).decode(errors="replace").strip()
-    if smi := shutil.which("nvidia-smi"):
-        check_benchmark_host()
-        info = subprocess.run([smi, "--id=" + host["devices"][0]["pci"],
-                               "--query-gpu=driver_version", "--format=csv,noheader"],
-                              capture_output=True, env=env, timeout=10)
-        if info.returncode == 0:
-            host["driver"] = info.stdout.decode().strip()
     report = {
         "format": "ae.compare.v1", "status": "inconclusive", "host": host,
-        "gpu_pci_index": a.gpu, "ae_matmul": a.matmul or "strict", "cores": a.cores, "sgemm": a.sgemm, "context": a.context, "window": a.window,
+        "gpu_pci_index": pci_index, "ae_matmul": a.matmul or "strict", "cores": a.cores, "sgemm": a.sgemm, "context": a.context, "window": a.window,
         "weights": [identity(p, a.full_hash) for p in shards],
         "programs": [identity(p, True) for p in (a.ae, a.llama)],
         "sampling": {"temperature": 0, "seed": 1, "draft": False, "max_tokens": a.max_tokens,

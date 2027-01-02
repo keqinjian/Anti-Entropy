@@ -2,16 +2,19 @@
 #include "execution/sweep_space.hpp"
 #include "backends/cpu_features.hpp"
 #include "execution/qwen_mtp.hpp"
+#include "execution/qwen_tap_layout.hpp"
 #include "codec/matvec.cuh"
 #include "codec/bunny_ops.hpp"
 #include "codec/ple.hpp"
 #include "core/resources.hpp"
 #include "planner/stage_cost.hpp"
+#include "planner/device_caps.hpp"
 #include "planner/vram.hpp"
 #include "execution/qwen_recovery.hpp"
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <filesystem>
 
 namespace ae::qwen {
 inline constexpr unsigned max_window=4096;
@@ -105,12 +108,15 @@ constexpr KvPacking residency_kv(KvFormat format,unsigned layers,unsigned capaci
     return {choice.half,choice.i8,choice.prefix};
 }
 
-// A CPU gate slot is transient. Count fixed layers and reusable GPU slots,
-// excluding borrowed KV, workspace, draft weights and prefill replicas.
+// Price stable workspace loans separately. KV loans expire as history grows.
 inline void account_experts(Plan& plan,const Layout& mem) {
     if (mem.mixed) {
         const auto streamed=unsigned(mem.segment.end-mem.resident)*256;
-        const auto cold=streamed ? mem.host_weights*(streamed-mem.slots)/streamed : 0;
+        auto remaining=[&](unsigned slots) {
+            return slots<streamed ? mem.host_weights*(streamed-slots)/streamed : uint64_t{0};
+        };
+        const auto cold=remaining(mem.slots);
+        plan.expert_work_bytes+=cold-remaining(mem.slots+mem.work_slots);
         plan.stages.back().cold_bytes=cold;
         plan.expert_full_bytes+=mem.expert_total;
         plan.expert_cache_bytes+=mem.expert_total-cold;
@@ -120,6 +126,7 @@ inline void account_experts(Plan& plan,const Layout& mem) {
     const auto fixed=(mem.resident-mem.segment.begin)*layer_bytes;
     const auto cached=std::min(full,fixed+3*expert_bytes*(mem.slots-mem.gate_slots));
     plan.stages.back().cold_bytes=full-cached;
+    plan.expert_work_bytes+=std::min(full-cached,3*expert_bytes*mem.work_slots);
     plan.expert_full_bytes+=full;
     plan.expert_cache_bytes+=cached;
 }
@@ -132,7 +139,16 @@ struct BatchControl {
     std::array<int,max_joint_rows> tokens,positions;
 };
 
+// The memory budget, tap buffers and proposer belong to the same plan.
+struct DraftFiles {
+    std::filesystem::path cuda,probe,taps;
+    bool device() const { return !cuda.empty(); }
+    bool host() const { return !probe.empty() || !taps.empty(); }
+};
+DraftFiles draft_files();
+
 struct ExecutionPlan {
+    DraftFiles draft;
     Plan summary{};
     std::vector<Assignment> stages;
     std::vector<Assignment> helpers;
@@ -363,7 +379,7 @@ inline void add_helpers(ExecutionPlan& result,const Model& model,const WeightInd
     }
 }
 
-inline constexpr unsigned max_stages=4;
+inline constexpr unsigned max_stages=planner::max_qwen_stages;
 using StageCuts=std::array<int,max_stages+1>;
 
 // A helper owns a separate prefill route. Its primary keeps all 40 layers.
@@ -402,6 +418,11 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
     if (count<1 || count>max_stages || host.devices.size()!=count || limits.caps.size()!=count)
         throw std::runtime_error("select one to four available GPUs");
     const auto fixed=fixed_stages(req,count);
+    const auto draft=draft_files();
+    if ((draft.device() || draft.host()) && (count!=1 || req.parallel!=1 || req.prefill_helper))
+        throw std::invalid_argument("DFlash2 needs a single GPU and one lane");
+    if (draft.device() && (req.lookup<7 || req.replay))
+        throw std::invalid_argument("DFlash2 CUDA needs --lookup 7 without replay");
     if (req.residency==Residency::prefix && count>1)
         throw std::runtime_error("prefix streaming is the single-GPU reference");
     if (req.adaptive_mtp && req.mtp!=2) throw std::runtime_error("adaptive MTP needs a two-draft budget");
@@ -434,24 +455,22 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
 
     std::array<const Device*,max_stages> devices{};
     for (size_t j=0;j<count;++j) {
-        auto it=std::find_if(host.devices.begin(),host.devices.end(),
-                             [&](auto& d){return d.ordinal==limits.gpus[j];});
-        if (it==host.devices.end()) throw std::runtime_error("requested GPU not available");
-        if (!supports_matmul_mode(it->sm,req.matmul))
+        devices[j]=host.device(limits.gpus[j]);
+        if (!devices[j]) throw std::runtime_error("requested GPU not available");
+        if (!supports_matmul_mode(devices[j]->sm,req.matmul))
             throw std::invalid_argument("Pascal (SM60/61) requires --matmul strict; Tensor Core/Boost recipes are unsupported");
-        devices[j]=&*it;
     }
 
     if (req.matmul==MatmulMode::tiled && (count!=1 || devices[0]->sm<80))
         throw std::invalid_argument("tiled is an experimental Qwen4 recipe for a single SM80+ device");
     if (req.prefill_helper) {
-        const int primary=devices[0]->sm;
-        const bool volta=primary==89 && req.window==4096 && req.sgemm &&
+        const auto primary=planner::matrix_caps(devices[0]->sm);
+        const bool phased=req.window==4096 && req.sgemm &&
                          (req.matmul==MatmulMode::strict || req.matmul==MatmulMode::tail3 ||
                           req.matmul==MatmulMode::staged) &&
                          req.codec_policy==CodecPolicy::phase;
-        auto compatible=[&](auto* d) { return d->sm==primary || (volta && d->sm==70); };
-        if (count<2 || limits.cores<count || req.window<128 || primary<80 ||
+        auto compatible=[&](auto* d) { return primary.accepts_helper(d->sm,phased); };
+        if (count<2 || limits.cores<count || req.window<128 ||
             !std::all_of(devices.begin()+1,devices.begin()+count,compatible))
             throw std::invalid_argument("prefill helper needs 2..4 matching SM80+ devices or strict/mixed3-tail/staged phase SGEMM "
                                         "on SM89 with SM70 helpers (window 4096), one CPU core per GPU and window >=128");
@@ -498,6 +517,7 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
     const auto table=m.find("per_layer_token_embd.weight").bytes;
     auto candidate=[&](StageCuts cuts,bool reverse) {
         ExecutionPlan result;
+        result.draft=draft;
         // A cheaper pipeline can start on the smaller GPU. Keep the FP32
         // reduction contract tied to the user's first GPU across those cuts.
         result.reduction_device=limits.gpus.front();
@@ -534,6 +554,14 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
             const auto j=device_index(i);
             auto& d=*devices[j];
             auto cap=gpu_budget(d,limits.caps[j],limits.reserve);
+            if (draft.device()) {
+                if (d.sm<80) throw std::invalid_argument("DFlash2 CUDA requires SM80 or newer");
+                // The draft model and its tap ring compete with optional panels.
+                // 1945 MiB peak upload, plus graph/BLAS workspace and five hidden layers.
+                p.dflash_reserve=2112*MiB+TapLayout::device_bytes(std::max<unsigned>(req.window,max_verify_rows));
+                if (cap<=p.dflash_reserve) throw std::runtime_error("insufficient GPU budget for DFlash2");
+                cap-=p.dflash_reserve;
+            }
             Segment seg{cuts[i],cuts[i+1]};
             const auto banks=unsigned(seg.end/4-seg.begin/4);
             const auto format=req.kv_format;
@@ -557,6 +585,8 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
             auto mem=index.layout(cap,host_cap-p.host_weights-p.pinned,limits.pinned-p.pinned,
                                   shape.work,req,seg);
             bool resident=mem.resident==seg.end;
+            if (!resident && (draft.device() || draft.host()))
+                throw std::runtime_error("DFlash2 requires resident experts; increase GPU budget or reduce the window");
             const bool streams_here=req.stream_owner==j+1;
             if (req.stream_owner && streams_here!=(mem.resident<seg.end))
                 throw std::runtime_error("streamed experts do not fit on the selected GPU grant");
@@ -659,11 +689,10 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
             // The shared expert reuses the retired K/V projections while
             // the main graph routes and evaluates the selected experts.
             const bool branch=graph && !req.serial_experts &&
-                              (d.sm==89 || mem.volta_decode(d.sm) ||
+                              (d.sm==89 || mem.volta_decode(d.sm) || mem.ampere_overlap(d.sm,req) ||
                                mem.volta_stream(d.sm,req.matmul,"AE_VOLTA_STREAM_FORK"));
-            p.stages.push_back({d.ordinal,seg.begin,seg.end,mem.device_total(),mem.slots,graph,branch});
+            p.stages.push_back({d.ordinal,seg.begin,seg.end,mem.device_total()+p.dflash_reserve,mem.slots,graph,branch});
             p.stages.back().sm=d.sm;
-            account_experts(p,mem);
             const bool mixed_loans=mem.mixed && mem.map_bytes &&
                 packing.storage(banks,0)==packing.storage(banks,banks-1);
             if ((mem.elastic || mixed_loans) && mem.slots && (mem.map_bytes || (req.parallel==1 && !req.cpu_experts)) &&
@@ -692,10 +721,11 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
                 p.stages.back().decode_extra_slots=mem.work_slots;
                 p.decode_extra_slots+=mem.work_slots;
             }
+            account_experts(p,mem);
             result.stages.push_back({d.ordinal,mem,graph,branch,d.sm,false,packing});
             p.resident+=mem.resident-seg.begin;
             p.graph&=graph;
-            p.device_bytes+=mem.device_total();
+            p.device_bytes+=mem.device_total()+p.dflash_reserve;
             p.projection_cache_bytes+=mem.projection_bytes;
             p.workspace+=mem.workspace;
             if (mem.map_bytes) p.mapped_weights+=mem.host_weights;

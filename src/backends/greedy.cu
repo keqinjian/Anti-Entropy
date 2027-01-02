@@ -72,6 +72,11 @@ __global__ void finish(const float* scratch, int* ids, float* upper) {
 }
 }
 
+cudaError_t check_kernel_image() {
+    cudaFuncAttributes attributes{};
+    return cudaFuncGetAttributes(&attributes, finish);
+}
+
 void greedy(const float* logits, int* ids, int cols, int n, cudaStream_t stream, float* scratch, float* upper) {
     if (!n) return;
     if (scratch && cols >= greedy_parallel_min) {

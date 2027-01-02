@@ -205,11 +205,13 @@ static codec::Panel panel_cost(Layout::Projection v,int window) {
 
 uint64_t Layout::plan_iq(const Model& m,uint64_t room,const Request& req,int sm,int device) {
     const auto gains=device<0 ? cuda::bunny::IQGains{} : cuda::bunny::iq_gains(device);
-    // Prefill-first goals and devices without verification measurements
-    // keep their window panels first.
     const bool verified=gains.gate.measured() || gains.down.measured() || gains.q5.measured();
-    const bool joint=verified && req.goal!=Goal::prefill && req.goal!=Goal::ttft && !slots;
-    if (!joint) retain_projections(m,room,req,sm);
+    const bool decode_first=!slots && resident==segment.end && req.goal!=Goal::prefill && req.goal!=Goal::ttft;
+    const bool joint=verified && decode_first;
+    // For single-stream Ampere and Ada verification the compact views save work every step.
+    // Give them first claim on spare VRAM until Bunny has measured costs.
+    const bool compact=decode_first && (sm==86 || (sm==89 && req.mtp)) && req.parallel==1 && !verified;
+    if (!joint && !compact) retain_projections(m,room,req,sm);
     if (slots || resident!=segment.end) return 0;
     // Down-projection granularity consumes no extra space. Only replace
     // the two measured graph shapes, preserving single and four-row paths.
@@ -253,7 +255,7 @@ uint64_t Layout::plan_iq(const Model& m,uint64_t room,const Request& req,int sm,
             if (ns>0 && bytes) offers.push_back({window_panel,i,bytes,double(ns)*windows,&t});
         }
     }
-    if (req.mtp && (sm>=80 || (volta_decode(sm) && gains.q5.measured()))) {
+    if (compact || (req.mtp && (sm>=80 || (volta_decode(sm) && gains.q5.measured())))) {
         q5_row_bytes=volta_decode(sm) ? cuda::q5_dot_row : 8*cuda::q5_panel_bytes;
         q5_mask=gains.q5.measured() ? gains.q5.rows() : 0b1110;
         for (const auto& part:m.parts) for (const auto& t:part.tensors) {
@@ -289,7 +291,7 @@ uint64_t Layout::plan_iq(const Model& m,uint64_t room,const Request& req,int sm,
             used+=o.bytes;
         }
     }
-    if (joint) retain_projections(m,room-used,req,sm);
+    if (joint || compact) retain_projections(m,room-used,req,sm);
     // A second, tensor-ready copy only earns its space on large batches.
     // Compact decode views and retained projections keep first claim.
     if (sm>=80 && gains.prefill_gate>0 && req.goal!=Goal::decode && req.window>=2048 && req.window<=4096 &&

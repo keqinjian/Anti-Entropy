@@ -49,6 +49,14 @@ struct History {
     void invalidate() { discard_live(); document=0; prompt.clear(); logits.clear(); }
 };
 
+// Decide while the lease still owns this slot. A cancelled or throwing
+// turn can leave GPU state ahead of the sequence delivered to the caller.
+struct HistoryCommit {
+    History& state;
+    bool keep=false;
+    ~HistoryCommit() { if (!keep) state.invalidate(); }
+};
+
 // Count the whole request before its first GPU operation. Thus two
 // generative streams can never each be waiting for the other's final page.
 // Idle prefixes retain physical pages, but do not hold admission credits.

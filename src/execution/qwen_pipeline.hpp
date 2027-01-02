@@ -220,8 +220,7 @@ public:
     Pipeline(const Model& m,const ExecutionPlan& plan,const Request& req,unsigned cores,
              const std::function<bool()>& cancelled)
         : table_(m,plan.summary.ple_cache_bytes/PleTable::row_bytes,plan.summary.ple_mapping_bytes,
-                 req.parallel==1 && plan.stages.size()==1 && plan.helpers.empty() &&
-                 plan.summary.resident==blocks ? cores : 1),
+                 req.parallel==1 && plan.stages.size()==1 && plan.helpers.empty() ? cores : 1),
           bridge_(plan.bridge),stride_(req.window*row_bytes),
           handoff_(req.handoff) {
         if (load_progress::enabled) {
@@ -238,7 +237,7 @@ public:
         auto load=[&](const Assignment& a,const Request& options,int ref,const std::function<bool()>& stop) {
             check(cudaSetDevice(a.device));
             // Only the prefill replicas can replay cross-architecture reductions.
-            return std::make_unique<Stage>(m,a,options,cores,a.sm>=80?ref:-1,table_,stop);
+            return std::make_unique<Stage>(m,a,options,plan.draft,cores,a.sm>=80?ref:-1,table_,stop);
         };
         auto load_helper=[&](const std::function<bool()>& stop) {
             auto options=helper_request(req);
@@ -249,7 +248,7 @@ public:
                 // On SM70 the planner admits only FP32 prefix layers. Keep the
                 // reference device for both their projections and their experts.
                 options.matmul=a.sm==70 ? MatmulMode::strict : req.matmul;
-                helpers_.push_back(std::make_unique<Stage>(m,a,options,cores,plan.reduction_device,*helper_table_,stop));
+                helpers_.push_back(std::make_unique<Stage>(m,a,options,plan.draft,cores,plan.reduction_device,*helper_table_,stop));
             }
         };
         if (plan.summary.parallel_load) {
@@ -484,6 +483,17 @@ public:
         },panel);
     }
     void reset() { for (auto& s:stages_) s->reset(); }
+    bool capturing_taps() const {
+        auto* taps=stages_.front()->taps();
+        return taps && !taps->device();
+    }
+    std::span<const float> device_taps() const {
+        auto* taps=stages_.front()->taps();
+        return taps && taps->device() ? taps->device_inputs() : std::span<const float>{};
+    }
+    cudaStream_t tap_stream() const { return stages_.front()->tap_stream(); }
+    std::span<const float> tap_inputs() const { return stages_.front()->taps()->inputs(); }
+    void dump_taps(int anchor) { stages_.front()->dump_taps(anchor); }
     void prefix(bool restore) { for (auto& s:stages_) s->prefix(restore); }
     void settle(int start,int n,int kept) { for (auto& s:stages_) s->settle(start,n,kept); }
     void rollback(bool restore,int rows) { for (auto& s:stages_) s->rollback(restore,rows); }

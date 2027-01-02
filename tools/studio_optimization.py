@@ -58,7 +58,7 @@ class Optimization:
                    and len(cfg["gpus"]) == 1 and cfg["cores"] >= 2)
         result = dict(mode=self.request.mode if self.request else "runtime", armed=bool(self.request),
                       auto=ready, adaptive=bool(plan.get("adaptive_mtp")),
-                      reload=ready and "try-unload" in app.engine_help,
+                      reload=ready and "try-unload" in app.features,
                       kernels=kernels, compiled=kernels and not self.issue,
                       compile_issue=self.issue if kernels else "", selected=False,
                       choices=0, elapsed_ms=0, message="")

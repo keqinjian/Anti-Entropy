@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cmath>
 #include <deque>
+#include <memory>
 
 namespace ae::server::detail {
 
@@ -110,7 +111,7 @@ struct Account {
     Usage usage;
     Observations observations;
     std::atomic<uint64_t> sequence{0};
-    std::deque<Json> recent;
+    std::deque<std::shared_ptr<const Json>> recent;
     draft::ProjectStore drafts;
 };
 } // namespace ae::server::detail

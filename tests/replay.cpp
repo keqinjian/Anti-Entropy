@@ -181,10 +181,17 @@ int main(int argc,char** argv) try {
 #ifdef AE_CUBLAS
     // Projection reuse must remain optional throughout the streaming search.
     four.projection_cache=UINT64_MAX;
+    four.messages.push_back({"user","只读计划。",{}});
+    four.tools={R"({"name":"check","parameters":{"type":"object"}})"};
+    four.effort=qwen::Effort::high;
 #endif
     auto selected=recommend(model,host,small,four,Goal::balanced);
+    if (!selected.ids.empty() || selected.effort!=four.effort || selected.tools!=four.tools ||
+        selected.messages.size()!=four.messages.size() ||
+        (!four.messages.empty() && selected.messages.front().content!=four.messages.front().content))
+        throw std::runtime_error("automatic planning changed the chat input");
     if (selected.context!=4096 || selected.parallel!=4 || selected.window<256 ||
-        selected.batch_decode || selected.mtp || selected.lookup || selected.plan_only)
+        !selected.batch_decode || selected.mtp || selected.lookup || selected.plan_only)
         throw std::runtime_error("small GPU lost its prefill window or capacity");
 
     qwen::Request req;

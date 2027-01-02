@@ -112,6 +112,9 @@ function Test-StudioPython([string] $file, [string[]] $extra = @()) {
 function Find-StudioPython([string] $explicit) {
     if ($explicit) {
         $resolved = $paths.GetUnresolvedProviderPathFromPSPath($explicit)
+        if (-not (Test-Path -LiteralPath $resolved -PathType Leaf)) {
+            $resolved = (Get-Command $explicit -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+        }
         if (-not (Test-StudioPython $resolved)) {
             throw "需要 Python 3.10+。请检查 $explicit 或用 -Python 指定其他版本。"
         }

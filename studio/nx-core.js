@@ -180,12 +180,13 @@ const nx = (() => {
         if (state) nxQuick.restore(state);
         for (const def of Object.values(views)) def.observe?.(state);
         const t = state?.task;
-        // Studio exposes one task at a time. A second tab can replace a finished
-        // task before this tab polls it. Release its preview lock in that case.
-        if (state) for (const [id, done] of callbacks) {
+        // A lost connection or a second tab can break a chain of actions. Settle
+        // it once so reconnecting cannot resume an old preview, trial or launch.
+        for (const [id, done] of callbacks) {
             if (id === t?.id && t.status === 'running') continue;
             callbacks.delete(id);
-            done(id === t?.id ? t : {status:'error', message:'工作台已有新任务，请重新确认配置。'});
+            done(id === t?.id ? t : {status:'error', message:state ? '工作台已有新任务，请重新确认配置。' :
+                '连接中断，已停止后续操作。请重新连接后核对服务状态。'});
         }
         schedule();
         paint();
@@ -305,7 +306,7 @@ const nx = (() => {
             if (!shown) continue;
             const def = views[id];
             if (!node.nxMounted) { def.mount(node); node.nxMounted = true; }
-            def.render(state);
+            def.render?.(state);
         }
         if (!state || view !== 'deploy') {
             nxGuide.render(state);

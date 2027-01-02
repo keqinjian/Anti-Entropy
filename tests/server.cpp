@@ -6,6 +6,7 @@
 #include "execution/lanes.hpp"
 #include "execution/prefix_flights.hpp"
 #include "execution/project_draft.hpp"
+#include "execution/proposal.hpp"
 #include "execution/qwen_verify.hpp"
 #include <cpp-httplib/httplib.h>
 #include <nlohmann/json.hpp>
@@ -462,6 +463,91 @@ void observations() {
 }
 
 void draft_cost() {
+    ae::draft::RecordDraft records;
+    const int digits[]={91,82,63,14,59,21,66,57,78,39};
+    const int series[]={82,1,2,3,4,5,6,7, 63,1,2,3,4,5,6,7, 14,1,2,3,4,5,6,7};
+    auto next=records.propose(series,digits);
+    check(next.size()==7 && next.front()==59 && next.back()==6, "counter uses token IDs as numbers");
+    records.observe(25,1);
+    check(records.propose(series,digits).empty(), "rejected record retried immediately");
+
+    ae::draft::ColumnDraft columns(1,digits);
+    ae::draft::Proposals drafts(1,digits,nullptr,false);
+    std::vector<int> rows{777};
+    for (int i=7;i<=9;++i) rows.insert(rows.end(),{digits[9],digits[i],1,2,3,4,5,6});
+    const int expected[]={digits[1],digits[0],digits[0],1,2,3,4};
+    check(std::ranges::equal(drafts.propose(rows,7,true,false),expected),
+          "column draft failed decimal carry at a field boundary");
+    rows.push_back(digits[1]);
+    auto suffix=columns.propose(rows,7);
+    check(suffix.size()==7 && suffix[0]==digits[0] && suffix[1]==digits[0] && suffix[2]==1,
+          "column draft replayed a committed digit");
+    check(columns.propose(rows,6).empty(),"column draft exceeded the remaining budget");
+
+    ae::draft::VerifyWidth width;
+    check(width.choose()==8,"missing full-window calibration");
+    width.observe(8,2,12);
+    check(width.choose()==4,"missing short-window calibration");
+    width.observe(4,2,9);
+    check(width.choose()==4,"lost cheaper short window");
+    for (int i=0;i<2;++i) width.observe(4,4,9);
+    check(width.choose()==8,"full short windows never probed longer proposals");
+    width.observe(8,8,12);
+    width.observe(8,8,12);
+    check(width.choose()==8,"ignored useful second half");
+
+    ae::draft::DraftYield yield;
+    ae::draft::DraftYield::Margins weak{},strong{};
+    strong.fill(6);
+    for (int i=0;i<12;++i) {
+        yield.observe(weak,0,8);
+        yield.observe(strong,7,8);
+    }
+    check(yield.choose(weak,width)==4 && yield.choose(strong,width)==8 &&
+          yield.bins[0].trials==12,"invalid draft prefix calibration");
+    width.observe(2,1,6);
+    check(yield.select(weak,width,8)==2 && yield.select(strong,width,8)==8 &&
+          yield.select(strong,width,7)==4 && yield.select(strong,width,3)==2,
+          "variable trial exceeded budget or ignored measured cost");
+
+    ae::draft::WindowSchedule windows;
+    ae::draft::BlockSchedule ar;
+    using Backoff=ae::draft::WindowSchedule::Backoff;
+    ar.fallback(24,4);
+    windows.observe(ar,4,1,2,110,8,Backoff::adaptive);
+    check(!ar.pauses && windows.width.choose()==4 && ar.parallel_ms==110,
+          "charged cold proposal to steady state");
+    windows.observe(ar,6,0,1,40,4,Backoff::adaptive);
+    check(!windows.width.short_ms,"charged short graph capture to steady state");
+    for (unsigned i=0;i<6;++i) {
+        const auto rows=windows.width.choose();
+        windows.observe(ar,7+i,0,1,rows==4 ? 11 : 13,rows,Backoff::adaptive);
+    }
+    check(ar.pauses==1 && ar.retry==25 && ar.committed==9,"missed bounded AR recovery");
+    for (unsigned i=0;i<8;++i) windows.observe(ar,25+2*i,1,2,10,4,Backoff::adaptive);
+    check(ar.pauses==1 && windows.width.choose()==4,"rejected profitable short windows");
+
+    ae::draft::BlockSchedule blocks;
+    blocks.observe(19,0,1);
+    blocks.observe(20,1,2);
+    check(!blocks.ready(53,8) && blocks.ready(54,8) && !blocks.ready(54,7),
+          "parallel retry lost track of committed tokens");
+    check(blocks.through==20 && blocks.accepted==1 && blocks.proposed==14,
+          "parallel draft counted unverified positions");
+    blocks.start(100,false);
+    check(!blocks.ready(103,8) && blocks.ready(104,8),"missing autoregressive calibration");
+    blocks.fallback(16,4);
+    for (unsigned i=0;i<8;++i) blocks.observe(104+2*i,1,2,6);
+    check(blocks.ready(120,8) && blocks.saved_ms==16 && !blocks.pauses,
+          "low acceptance silenced a profitable parallel draft");
+    blocks.start(100,true);
+    blocks.fallback(6,1);
+    blocks.fallback(6,5);
+    blocks.observe(112,7,8,28);
+    check(blocks.fallback_ms==2 && blocks.saved_ms==-12 && blocks.pauses==1 &&
+          !blocks.ready(239,8) && blocks.ready(240,8),
+          "expensive full acceptance failed to trigger cost-based backoff");
+
     ae::draft::DraftCost slow, fast;
     ae::draft::PrefixConfidence prefix;
     prefix.append(.75f,0,0);
@@ -1050,6 +1136,50 @@ void cpu_precision() {
     }
 }
 
+// A cancellation acknowledged before release wins even when a tool decoder
+// has already rejected a name. Only close items the client actually saw.
+void cancel_tool_stream() {
+    ae::server::Options options;
+    options.port = 0;
+    options.key = "tool-owner";
+    std::atomic<int> port{};
+    Loopback server(options, [&](const ae::server::Request& req, const ae::Callbacks& cb) {
+        const auto& prompt = req.messages.back().content;
+        if (prompt == "prefix") cb.emit("hello");
+        cb.emit("<tool_call>");
+        cb.emit(prompt == "published" ? "<function=read>" : "<function=unknown>");
+        httplib::Client control("127.0.0.1", port.load());
+        control.set_bearer_token_auth(options.key);
+        body(control.Post("/v1/requests/" + req.id + "/cancel"), 202);
+        return ae::Completion{};
+    });
+    port = server.ready.get_future().get();
+    httplib::Client client("127.0.0.1", port.load());
+    client.set_bearer_token_auth(options.key);
+    const Json tool{{"type", "function"}, {"name", "read"}, {"parameters", {{"type", "object"}}}};
+    for (std::string prompt : {"empty", "prefix", "published"}) {
+        Json input{{"model", options.model}, {"input", prompt}, {"stream", true}, {"tools", Json::array({tool})}};
+        std::istringstream frames(body(client.Post("/v1/responses", input.dump(), "application/json")));
+        Json terminal;
+        unsigned added = 0, done = 0;
+        for (std::string line; std::getline(frames, line);) if (line.starts_with("data: {")) {
+            terminal = Json::parse(line.substr(6));
+            added += terminal.at("type") == "response.output_item.added";
+            done += terminal.at("type") == "response.output_item.done";
+        }
+        const auto& items = terminal.at("response").at("output");
+        check(terminal.at("type") == "response.cancelled" && added == done && done == items.size() &&
+              done == (prompt == "empty" ? 0 : 1), "cancelled stream closed an unpublished item");
+        if (prompt == "prefix")
+            check(items[0].at("type") == "message" && items[0].at("status") == "completed" &&
+                  !items[0].contains("arguments"), "cancelled tool corrupted the preceding message");
+        if (prompt == "published")
+            check(items[0].at("type") == "function_call" && items[0].at("status") == "incomplete",
+                  "cancelled tool left an open item");
+    }
+    server.stop();
+}
+
 // Each choice has its own runtime turn, but the HTTP request keeps one
 // admission and remains cancellable until all choices have finished.
 void multi_choice_handoff() {
@@ -1175,6 +1305,7 @@ int main(int argc, char** argv) try {
     duet_handoff();
     cpu_precision();
     multi_choice_handoff();
+    cancel_tool_stream();
 #ifdef AE_HTTP_QUEUE_TEST
     ae::server::detail::test_choice_handoff();
 #endif

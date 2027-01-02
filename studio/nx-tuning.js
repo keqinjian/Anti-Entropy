@@ -130,8 +130,7 @@ const nxTuning = (() => {
     }
 
     // The server supplies the compatible changes. Keep the original only for this card order and preview.
-    const setupKey = (s, c = s.config) => JSON.stringify([nxDeploy.key(c), s.capabilities.engine,
-        c.gpus.map(g => s.devices.find(d => d.gpu === g.gpu)?.pci)]);
+    const setupKey = nxDeploy.setupKey;
     function targetConfig(s, restore) {
         if (!s || !idle(s) || !nxDeploy.clean(s) || multi(s) || !s.capabilities.server) return null;
         if (restore) return handoff?.key === setupKey(s) ? handoff.original : null;
@@ -386,11 +385,17 @@ const nxTuning = (() => {
                 <p class="note">层数按选卡顺序显示。逐题核对均衡分层的回答。结果保留在本页，输出变化的方案请结合自己的任务复核。</p>` : ''}`;
     }
     function runLayouts(s) {
-        const config = structuredClone(s.config), key = setupKey(s);
+        const key = setupKey(s);
         nx.confirm('开始分层实测', '依次对照均衡、标定或手选、可用的社区候选及主卡独立方案。最多启动 4 个临时服务，逐个加载并卸载。期间请暂停其它 GPU 任务。',
-            '开始实测', () => nx.act('layout_trial', {config}, t => {
-                if (t.status === 'done') layoutResult = {key, runs:t.result.runs};
-            }));
+            '开始实测', () => {
+                const now = nx.state;
+                if (!now || key !== setupKey(now) || nx.busy() || !idle(now) ||
+                    !nxDeploy.clean(now) || !nxDeploy.measured(now.hardware, now.config))
+                    return nx.notice('部署或标定状态已变化，请重新确认分层实测。');
+                nx.act('layout_trial', {config:now.config}, t => {
+                    if (t.status === 'done') layoutResult = {key, runs:t.result.runs};
+                });
+            });
     }
     function budget(s) {
         if (!s.plan || !nxDeploy.clean(s)) return '';

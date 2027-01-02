@@ -196,7 +196,9 @@ python tools/quality_gate.py --ae $ae --weights $weights --source-rev f690ce3 --
 
 ## 运行比较工具
 
-使用 Python 3.10+ 标准库、已有的 CUDA 版本 `ae` 和本地 `llama-server`。权重目录只放同一套 GGUF 分片。两套程序轮流独占所选卡，显卡序号按 PCI 总线排序。需要控制台环境能加载各自的运行库。
+使用 Python 3.10+ 标准库、已有的 CUDA 版本 `ae` 和本地 `llama-server`。权重目录只放同一套 GGUF 分片，两套程序轮流独占所选卡。需要控制台环境能加载各自的运行库。
+
+`compare_engines.py`、`compare_strata.py` 和 `compare_qwen.py` 的 `--gpu` 默认按 PCI 总线排序。已设置 `CUDA_VISIBLE_DEVICES` 时，编号从筛选后的列表起算。例如列表为 `3,0` 时，`--gpu 1` 选择原列表中的 0 号卡。可按报告中的 PCI 地址核对设备。
 
 ```sh
 python tools/compare_engines.py --ae out/cuda/ae.exe --llama /path/to/llama-server.exe --weights /path/to/gguf --gpu 0 --cores 4 --context 2048 --window 128 --prompt-file prompt.txt --max-tokens 128 --llama-repeat --out out/compare/pair.json

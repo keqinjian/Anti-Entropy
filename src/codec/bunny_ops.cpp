@@ -1,5 +1,6 @@
 #include "codec/bunny_ops.hpp"
 #include "codec/matvec.cuh"
+#include "core/resources.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -35,12 +36,7 @@ std::string binding(int device) {
     int driver=0;
     if (cudaGetDeviceProperties(&props,device)!=cudaSuccess ||
         cudaDriverGetVersion(&driver)!=cudaSuccess) return {};
-    std::string uuid;
-    for (unsigned char byte:props.uuid.bytes) {
-        constexpr char hex[]="0123456789abcdef";
-        uuid+=hex[byte>>4];
-        uuid+=hex[byte&15];
-    }
+    const auto uuid=device_uuid(props.uuid.bytes);
     static const auto revision=driver_revision();
     return "bunny-ops-v1/sm"+std::to_string(10*props.major+props.minor)+"/"+uuid+"/"+
            std::to_string(driver)+"-"+revision+"/"+std::to_string(CUDART_VERSION)+"/"+

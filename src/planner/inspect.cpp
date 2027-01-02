@@ -1,8 +1,10 @@
 #include "planner/inspect.hpp"
+#include "planner/device_caps.hpp"
 #include "codec/ple.hpp"
 #include "model/qwen4_profile.hpp"
 #ifdef AE_CUDA
 #include "codec/matrix_path.cuh"
+#include "flash/kernels.cuh"
 #endif
 #include <algorithm>
 #include <charconv>
@@ -160,24 +162,66 @@ uint64_t gpu_budget(const Device& d, uint64_t cap, uint64_t reserve) {
     return std::min(cap, d.free > reserve ? d.free-reserve : 0);
 }
 
-void print_host(const Host& h, bool inventory) {
-    cout << "{\"physical_cores\":" << h.cores << ",\"ram_bytes\":" << h.total_ram
-         << ",\"available_bytes\":" << h.free_ram << ",\"cuda\":" << quote(h.gpu_status)
-#ifdef AE_CUDA_TARGETS
-         << ",\"cuda_targets\":" << quote(AE_CUDA_TARGETS)
+static void print_capabilities(int sm) {
+#ifdef AE_CUBLAS
+    const auto caps=planner::matrix_caps(sm);
+#else
+    const planner::MatrixCaps caps{};
 #endif
-         << ",\"devices\":[";
+    cout << ",\"capabilities\":{\"qwen_boost\":"
+         << (caps.qwen_boost ? quote(matmul_name(*caps.qwen_boost)) : "null")
+         << ",\"flash_boost\":";
+    switch (caps.flash_boost) {
+        case planner::FlashRole::primary: cout << "\"primary\""; break;
+        case planner::FlashRole::peer: cout << "\"peer\""; break;
+        case planner::FlashRole::none: cout << "null"; break;
+    }
+    cout << ",\"prefill_helpers\":[";
+    if (caps.helpers[0]) cout << caps.helpers[0];
+    if (caps.helpers[1]) cout << ',' << caps.helpers[1];
+    cout << "],\"flash_rt_peers\":{";
+#ifdef AE_CUDA
+    auto peers=planner::flash_rt_peers(sm,flash::gpu::has_iq_pairs());
+    if (peers.automatic) cout << "\"auto\":" << peers.automatic;
+    if (peers.fixed_phase) cout << ",\"phase\":" << peers.fixed_phase;
+#endif
+    cout << "}}";
+}
+
+void print_host(const Host& h, HostView view, std::span<const std::string_view> features) {
+    cout << "{\"physical_cores\":" << h.cores << ",\"ram_bytes\":" << h.total_ram
+         << ",\"available_bytes\":" << h.free_ram << ",\"cuda\":" << quote(h.gpu_status);
+#ifdef AE_CUDA_TARGETS
+    cout << ",\"cuda_targets\":" << quote(AE_CUDA_TARGETS);
+#endif
+    if (!features.empty()) {
+        cout << ",\"features\":[";
+        bool first=true;
+        for (auto name : features) {
+            if (!first) cout << ',';
+            first=false;
+            cout << quote(name);
+        }
+        cout << ']';
+    }
+    cout << ",\"devices\":[";
     bool first=true;
     for (const auto& d : h.devices) {
         if (!first) cout << ',';
         first=false;
         cout << "{\"gpu\":" << d.ordinal << ",\"name\":" << quote(d.name)
              << ",\"pci\":" << quote(d.pci) << ",\"sm\":" << d.sm;
+        if (view!=HostView::plan) {
+            // Keep stable local identity out of exported inspection reports.
+            if (!d.uuid.empty()) cout << ",\"uuid\":" << quote(d.uuid);
+            if (d.sms) cout << ",\"sms\":" << d.sms;
+            print_capabilities(d.sm);
+        }
 #ifdef AE_CUDA
         if (d.sm==75) cout << ",\"turing_tensor_device\":" << (cuda::turing_tensor_device(d.name)?"true":"false");
 #endif
         cout << ",\"vram_bytes\":" << d.total << ",\"free_bytes\":"
-             << (inventory ? "null" : std::to_string(d.free)) << '}';
+             << (view==HostView::inventory ? "null" : std::to_string(d.free)) << '}';
     }
     cout << "]}";
 }
@@ -195,7 +239,7 @@ void print_plan(const Host& host, const Limits& b, const Model& m, std::string_v
     const auto& t=part.at(name);
     auto file=part.path.filename().u8string();
     cout << "{\"host\":";
-    print_host(host,false);
+    print_host(host,HostView::plan);
     cout << ",\"limits\":{\"cores\":" << b.cores << ",\"ram_bytes\":" << b.ram
          << ",\"pinned_bytes\":" << b.pinned << ",\"scratch_disk_bytes\":" << b.disk
          << ",\"reserve_per_gpu\":" << b.reserve << "},\"format\":" << quote(m.parts.front().format)

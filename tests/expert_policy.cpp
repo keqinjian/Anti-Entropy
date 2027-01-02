@@ -1,4 +1,5 @@
 #include "codec/matrix_path.cuh"
+#include "planner/device_caps.hpp"
 #include <iostream>
 
 using namespace ae::cuda;
@@ -60,7 +61,26 @@ static_assert(p40.select(RoutedMath::i8x3,Encoding::Q6_K,2048)==RoutedMath::fp32
 static_assert(mixed_iq_panel(Encoding::IQ3_P,Encoding::IQ3_P,Encoding::IQ4_XS));
 static_assert(!mixed_iq_panel(Encoding::IQ3_S,Encoding::IQ3_XXS,Encoding::IQ4_XS));
 
+static bool device_policy() {
+    using namespace ae;
+    using planner::qwen_boost;
+    static_assert(!planner::matrix_caps(61).qwen_boost);
+    static_assert(!planner::matrix_caps(89).accepts_helper(70,false));
+    // Probe order can differ from both the grant order and the CUDA ordinals.
+    Host h{};
+    h.devices={{2,70},{9,89},{5,75},{4,61},{3,89}};
+    return qwen_boost(h,std::array{5},false)==MatmulMode::staged &&
+           qwen_boost(h,std::array{5,2},false)==MatmulMode::guarded &&
+           qwen_boost(h,std::array{9,2,3},true)==MatmulMode::staged &&
+           !qwen_boost(h,std::array{2,9},true) && !qwen_boost(h,std::array{9,5},true) &&
+           !qwen_boost(h,std::array{9,4},false) && !qwen_boost(h,std::array{9,0},false);
+}
+
 int main() {
+    if (!device_policy()) {
+        std::cerr<<"device capability selection mismatch\n";
+        return 1;
+    }
     if (!mixed_panel_policy()) {
         std::cerr<<"mixed expert arithmetic selection mismatch\n";
         return 1;

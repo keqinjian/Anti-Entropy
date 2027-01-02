@@ -207,9 +207,10 @@ void mixed_slots(Stream& stream) {
 // Compare both the packed rank map and the full 256-entry reverse map.
 void short_iq(Stream& stream) {
     constexpr int experts=13, stride=144*4096;
-    struct Map { Routes top[4]; int slots[256], ids[32]; } map{};
+    constexpr int rows=16, routes=rows*8;
+    struct Map { Routes top[rows]; int slots[256], ids[routes]; } map{};
     for (int i=0;i<experts;++i) map.slots[i]=experts-1-i;
-    for (int i=0;i<32;++i) {
+    for (int i=0;i<routes;++i) {
         const int id=(i/8*2+i%8)%experts;
         map.top[i/8].ids[i%8]=id;
         map.ids[i]=map.slots[id];
@@ -217,26 +218,27 @@ void short_iq(Stream& stream) {
     std::vector<uint16_t> w(experts*stride);
     unsigned seed=37;
     for (auto& x:w) x=uint16_t(((seed=1664525*seed+1013904223)>>16)&0xabff);
-    std::vector<float> x(4*2048);
+    std::vector<float> x(rows*2048);
     for (size_t i=0;i<x.size();++i) x[i]=float(int(i*19%73)-36)/128;
-    Buffer table(sizeof(map)), bank(w.size()*2), in(x.size()*4), expanded(32*2048*4);
-    Buffer raw(32*2048*4), up(32*512*4), result(32*2048*4);
+    Buffer table(sizeof(map)), bank(w.size()*2), in(x.size()*4), expanded(routes*2048*4);
+    Buffer raw(routes*2048*4), up(routes*512*4), result(routes*2048*4);
     check(cudaMemcpyAsync(table.data(),&map,sizeof(map),cudaMemcpyHostToDevice,stream));
     check(cudaMemcpyAsync(bank.data(),w.data(),w.size()*2,cudaMemcpyHostToDevice,stream));
     check(cudaMemcpyAsync(in.data(),x.data(),x.size()*4,cudaMemcpyHostToDevice,stream));
-    for (int r=0;r<32;++r)
+    for (int r=0;r<routes;++r)
         check(cudaMemcpyAsync(expanded.data<float>()+r*2048,in.data<float>()+(r/8)*2048,2048*4,cudaMemcpyDeviceToDevice,stream));
     auto* p=table.data<Map>();
     for (auto type:{Encoding::IQ3_XXS,Encoding::IQ3_S,Encoding::IQ4_XS,Encoding::Q4_K}) {
         const bool fused=type==Encoding::IQ3_S || type==Encoding::IQ3_XXS;
         const int k=fused?2048:512, m=fused?512:2048;
         const auto* other=fused?bank.data()+experts*stride:nullptr;
-        matvec(type,bank.data(),expanded.data<float>(),raw.data<float>(),k,m,stream,32,p->ids,k,m,stride);
+        matvec(type,bank.data(),expanded.data<float>(),raw.data<float>(),k,m,stream,routes,p->ids,k,m,stride);
         if (fused) {
-            matvec(type,other,expanded.data<float>(),up.data<float>(),k,m,stream,32,p->ids,k,m,stride);
-            swiglu(raw.data<float>(),up.data<float>(),32*m,stream);
+            matvec(type,other,expanded.data<float>(),up.data<float>(),k,m,stream,routes,p->ids,k,m,stride);
+            swiglu(raw.data<float>(),up.data<float>(),routes*m,stream);
         }
-        for (int n:{1,3,4}) {
+        for (int n:{1,3,4,5,8,9,13,16}) {
+            check(cudaMemsetAsync(result.data(),0xff,n*8*m*sizeof(float),stream));
             direct_iq(type,bank.data(),other,fused?in.data<float>():expanded.data<float>(),result.data<float>(),
                       n,p->top,n==1?p->ids:p->slots,stream,stride);
             std::vector<float> a(n*8*m),b(a.size());
@@ -245,6 +247,7 @@ void short_iq(Stream& stream) {
             stream.wait();
             if (a!=b) throw std::runtime_error("direct IQ route differs from independent rows");
             if (!fused && type!=Encoding::IQ3_S) continue;
+            check(cudaMemsetAsync(result.data(),0xff,n*8*m*sizeof(float),stream));
             direct_iq(type,bank.data(),other,fused?in.data<float>():expanded.data<float>(),result.data<float>(),
                       n,p->top,n==1?p->ids:p->slots,stream,stride,true);
             check(cudaMemcpyAsync(b.data(),result.data(),b.size()*4,cudaMemcpyDeviceToHost,stream));

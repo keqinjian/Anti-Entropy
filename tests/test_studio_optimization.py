@@ -15,7 +15,7 @@ class MaintenanceTest(TestCase):
         self.addCleanup(clock.stop)
         self.tune = Optimization("missing/ae")
         self.app = SimpleNamespace(
-            plan={"adaptive_mtp": True}, engine_help="try-unload", lock=RLock(),
+            plan={"adaptive_mtp": True}, features={"try-unload"}, lock=RLock(),
             caps=dict(bunny_v2=True, quick=True, quick_min_context=8192),
             config=dict(cores=4, max_tokens=1024, goal="balanced", kv_format="f32", context=8192),
             bunny=dict(scope="weights", revision="v2"), observer=SimpleNamespace(cancelled=False),
@@ -68,10 +68,10 @@ class MaintenanceTest(TestCase):
 
     def test_consent_does_not_follow_restarts_or_revisions(self):
         service = self.serve()
-        self.app.engine_help = ""
+        self.app.features = set()
         with self.assertRaises(Error):
             self.tune.arm(self.app, "reload")
-        self.app.engine_help = "try-unload"
+        self.app.features = {"try-unload"}
         self.tune.arm(self.app, "reload")
         service.incarnation = "second"
         self.clock.return_value += 200

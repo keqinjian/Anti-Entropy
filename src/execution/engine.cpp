@@ -1,14 +1,17 @@
 #include "execution/engine.hpp"
 #include "execution/engine_model.hpp"
+#include "execution/qwen_io.hpp"
 #include "execution/window_choice.hpp"
 #include <cstdlib>
 #include <string_view>
 #include "planner/vram.hpp"
+#include "planner/device_caps.hpp"
 #include "bonsai/runtime.hpp"
 #include "flash/runtime.hpp"
 #include <algorithm>
 #include <optional>
 #include <stdexcept>
+#include <utility>
 #include <variant>
 
 namespace ae {
@@ -56,33 +59,15 @@ std::optional<MatmulMode> boost_matmul(const Model& model,const Host& host,const
     const auto family=identify(model);
     if (family==Family::flash_next && !r.cpu_experts && flash::iq_devices(host,limits))
         return MatmulMode::flash_iq;
-    if (family!=Family::qwen4 || limits.gpus.empty()) return {};
-    auto capability=[&](int id) {
-        const auto d=std::ranges::find(host.devices,id,&Device::ordinal);
-        return d==host.devices.end() ? 0 : d->sm;
-    };
-    if (std::ranges::any_of(limits.gpus,[&](int id) {
-        return !supports_matmul_mode(capability(id),MatmulMode::staged);
-    })) return {};
+    if (family!=Family::qwen4) return {};
     if (r.prefill_helper) {
-        // The helper planner also admits a Volta device for the FP32 prefix.
-        if (!r.cpu_experts && !mapped_policy(r.codec_policy) && capability(limits.gpus.front())>=80)
-            return MatmulMode::staged;
-        return {};
+        if (r.cpu_experts || mapped_policy(r.codec_policy)) return {};
+    } else {
+        if ((limits.gpus.size()>1 || mapped_policy(r.codec_policy) || r.codec_policy==CodecPolicy::elastic) &&
+            r.parallel!=1) return {};
+        if (r.cpu_experts && r.codec_policy!=CodecPolicy::mapped) return {};
     }
-    if (limits.gpus.size()>2) return {};
-    if ((limits.gpus.size()>1 || mapped_policy(r.codec_policy) || r.codec_policy==CodecPolicy::elastic) &&
-        r.parallel!=1) return {};
-    if (r.cpu_experts && r.codec_policy!=CodecPolicy::mapped) return {};
-    // Each stage resolves the guarded schedule against its own kernels:
-    // Volta uses paired FP16, Ampere and newer use integer digits.
-    auto mode=MatmulMode::staged;
-    for (int id:limits.gpus) {
-        const auto sm=capability(id);
-        if (sm<70) return {};
-        if (sm==70 || sm>=80) mode=MatmulMode::guarded;
-    }
-    return mode;
+    return planner::qwen_boost(host,limits.gpus,r.prefill_helper);
 #endif
     return {};
 }
@@ -94,8 +79,8 @@ Completion infer_once(const Model& m,const Host& h,const Limits& l,const Request
     return generate(m,h,l,r,cb);
 }
 
-Request recommend(const Model& model, const Host& host, const Limits& limits, Request r,
-                  Goal goal, Tuning tune) {
+static Request search(const Model& model, const Host& host, const Limits& limits, Request r,
+                      Goal goal, Tuning tune) {
     const auto family=identify(model);
     r.goal=goal;
     const bool q4=family==Family::qwen4;
@@ -155,6 +140,9 @@ Request recommend(const Model& model, const Host& host, const Limits& limits, Re
     std::string reason;
     for (unsigned window=first; window; window=tune.window ? window/2 : 0) {
         if (batch && window<r.parallel) break;
+        // Smaller tiles cannot fit an explicit verification window. Preserve
+        // the placement error from the last viable width for the caller.
+        if (q4 && window<first && window<=std::max(r.mtp,r.lookup)) break;
         if (flash_next && r.mtp && tune.window && window<=(r.adaptive_mtp?1:r.mtp)) break;
         for (int attempt=int(draft && window>=3);attempt>=0;--attempt) {
             Request candidate=r;
@@ -240,9 +228,30 @@ Request recommend(const Model& model, const Host& host, const Limits& limits, Re
     // lane count and serialize its GPU steps if batching was only suggested.
     if (batch) {
         tune.batch=false;
-        return recommend(model,host,limits,std::move(r),goal,tune);
+        return search(model,host,limits,std::move(r),goal,tune);
     }
     throw std::runtime_error("no feasible strategy: "+reason);
+}
+
+Request recommend(const Model& model,const Host& host,const Limits& limits,Request r,Goal goal,Tuning tune) {
+    // Every projection-cache candidate prices the same sequence. Encode it
+    // once, including chat framing and tools, across window and batch retries.
+    if (!r.projection_cache || (r.prompt.empty() && r.messages.empty()) || identify(model)!=Family::qwen4)
+        return search(model,host,limits,std::move(r),goal,tune);
+    auto ids=qwen::encode(qwen::Tokenizer(model.parts.front()),r);
+    qwen::check_context(ids.size(),r.max_tokens,r.context);
+    auto prompt=std::exchange(r.prompt,{});
+    auto messages=std::exchange(r.messages,{});
+    auto tools=std::exchange(r.tools,{});
+    const auto effort=std::exchange(r.effort,qwen::Effort::off);
+    r.ids=std::move(ids);
+    auto chosen=search(model,host,limits,std::move(r),goal,tune);
+    chosen.ids=std::vector<int>{};
+    chosen.prompt=std::move(prompt);
+    chosen.messages=std::move(messages);
+    chosen.tools=std::move(tools);
+    chosen.effort=effort;
+    return chosen;
 }
 
 struct Engine::Impl {

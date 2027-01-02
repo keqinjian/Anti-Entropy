@@ -14,7 +14,8 @@ import tempfile
 import time
 
 if __package__:
-    from .gguf_files import gguf_files
+    from . import device_inventory
+    from .gguf_files import model_files
     from .local_lock import exclusive
     from . import bunny_policy as policy, bunny_search as search
     from . import bunny_validation as validation
@@ -24,9 +25,10 @@ if __package__:
     from . import bunny_service as service
     from .bunny_cost import report_cost
     from .compare_engines import identity, sha
-    from .local_service import check_benchmark_host
+    from .local_service import benchmark_environment as engine_environment, check_benchmark_host, cuda_order, visible_ids
 else:
-    from gguf_files import gguf_files
+    import device_inventory
+    from gguf_files import model_files
     from local_lock import exclusive
     import bunny_policy as policy
     import bunny_search as search
@@ -38,7 +40,7 @@ else:
     import bunny_service as service
     from bunny_cost import report_cost
     from compare_engines import identity, sha
-    from local_service import check_benchmark_host
+    from local_service import benchmark_environment as engine_environment, check_benchmark_host, cuda_order, visible_ids
 
 # Cold trials use only the recipes below. Service recipes live in apps/bunny.hpp.
 LARGE = ("--window", "512")
@@ -143,10 +145,7 @@ def file_ids(files):
 
 
 def weights_id(path):
-    files = gguf_files(path)
-    if not files or any(p.suffix.lower() != ".gguf" for p in files):
-        raise ValueError("expected a GGUF file or a directory of GGUF shards")
-    return file_ids(files)
+    return file_ids(model_files(path))
 
 
 def draft_files(directory):
@@ -160,12 +159,8 @@ class BudgetEnd(Exception):
 
 
 def benchmark_environment(visible, cores):
-    env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID",
-               CUDA_VISIBLE_DEVICES=",".join(map(str, visible)), OMP_NUM_THREADS=str(cores))
-    # CLI-only experiments are not registered Bunny profiles.
-    for name in ("AE_TURING_MMA", "AE_TURING_Q5_DP4A", "AE_QWEN_PROMPT_WINDOW", "AE_TEST_EXPECT_TURING", "AE_BUNNY_DEMAND"):
-        env.pop(name, None)
-    return env
+    return dict(engine_environment(), CUDA_DEVICE_ORDER=cuda_order(),
+                CUDA_VISIBLE_DEVICES=",".join(map(str, visible)), OMP_NUM_THREADS=str(cores))
 
 
 class Session:
@@ -175,8 +170,7 @@ class Session:
         self.end = self.started + a.seconds - min(10, a.seconds * .1)
         helper = getattr(a, "helper_gpu", None)
         selected = [a.gpu] if helper is None else [a.gpu, helper]
-        # Studio grants use ordinals within its inherited CUDA visibility mask.
-        visible = getattr(a, "visible_devices", selected)
+        visible = getattr(a, "visible_devices", None) or visible_ids(selected)
         self.env = benchmark_environment(visible, a.cores)
         if hasattr(a, "operator_table"):
             self.env.pop("AE_BUNNY_OPS", None)
@@ -197,8 +191,6 @@ class Session:
             self.options.append("--flash-ahead")
         if self.service:
             self.limits.update(parallel=a.parallel, kv_pool_tokens=a.kv_pool_tokens)
-            for k in ("AE_API_KEY", "AE_CLIENT_KEYS", "AE_CONTROL_KEY"):
-                self.env.pop(k, None)
         else:
             self.options = ["--temperature", "0", "--seed", "1", "--ple-source", "auto"]
         for k, v in self.limits.items():
@@ -211,12 +203,14 @@ class Session:
         self.command = [str(a.ae.resolve(strict=True)), "serve" if self.service else "run",
                         str(a.weights.resolve(strict=True)), "--gpu", "0", "--context", str(a.context), *self.options]
         version = self.invoke([self.command[0], "--version"]).stdout.decode().strip()
-        devices = json.loads(self.invoke([self.command[0], "devices"]).stdout)["devices"]
+        inventory = json.loads(self.invoke([self.command[0], "devices"]).stdout)
+        devices = inventory["devices"]
+        self.features = inventory.get("features")
         if ([d["gpu"] for d in devices] != list(range(len(selected))) or
                 len({d["pci"] for d in devices}) != len(selected)):
             raise ValueError("expected the selected GPUs in CUDA order")
         if ((getattr(a, "expected_pci", None) and [d["pci"] for d in devices] != a.expected_pci)
-                or any(not service.same_card(old, new) for old, new in zip(getattr(a, "expected_cards", ()), devices))):
+                or any(not device_inventory.same_card(old, new) for old, new in zip(getattr(a, "expected_cards", ()), devices))):
             raise ValueError("selected GPU identity changed; refresh the device inventory")
         smi = shutil.which("nvidia-smi")
         self.scope = {"limits": self.limits, "version": version,
@@ -269,6 +263,8 @@ class Session:
 
     @cached_property
     def stream_boost(self):
+        if self.features is not None:
+            return "qwen-stream-boost" in self.features
         return b"qwen-stream-boost" in self.invoke([self.command[0], "--help"]).stdout
 
     def plan(self, profile):

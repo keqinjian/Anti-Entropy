@@ -12,7 +12,7 @@ else:
 
 def layouts(app, config, rows, changed):
     """Only benchmark configurations the ordinary Studio preview can reproduce."""
-    probe = native.probe_selected(app.ae, config, app.devices, app.engine_help)
+    probe = native.probe_selected(app.ae, config, app.devices, app.features)
 
     def preview(cfg):
         app.observer.check()

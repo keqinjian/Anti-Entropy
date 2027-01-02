@@ -7,7 +7,7 @@ const nxQuick = (() => {
     const modes = {auto:'自动部署', custom:'指定资源', pro:'专业配置'};
     let mode = 'auto', choice, restored = false, lastSaved, dismissed;
     const professional = () => nx.view === 'deploy' && mode === 'pro';
-    const signature = s => JSON.stringify([nxDeploy.key(s.config), s.devices.map(d => [d.gpu,d.uuid,d.pci,d.name])]);
+    const signature = nxDeploy.setupKey;
     function restore(s) {
         if (restored || window.nxDemo?.active) return;
         restored = true;

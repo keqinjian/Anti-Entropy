@@ -54,13 +54,45 @@ def check_benchmark_host():
         raise RuntimeError('Windows CUDA requires at least two logical CPUs. Restore normal CPU affinity.')
 
 
-def benchmark_environment(env=None):
-    """Keep a private benchmark independent of accounts set up for a public API."""
-    child = dict(os.environ if env is None else env)
-    for key in ('AE_API_KEY', 'AE_CLIENT_KEYS', 'AE_CONTROL_KEY', 'AE_BUNNY_DEMAND',
-                'AE_TURING_MMA', 'AE_TURING_Q5_DP4A', 'AE_QWEN_PROMPT_WINDOW', 'AE_TEST_EXPECT_TURING'):
-        child.pop(key, None)
-    return child
+def cuda_order(env=None):
+    # A numeric mask belongs to its parent's enumeration. Changing that order
+    # can turn the same number into a different GPU before the first probe.
+    env = os.environ if env is None else env
+    mask = env.get("CUDA_VISIBLE_DEVICES", "").lstrip()
+    default = "FASTEST_FIRST" if mask[:1].isdigit() else "PCI_BUS_ID"
+    return env.get("CUDA_DEVICE_ORDER") or default
+
+
+def report_mask(env=None):
+    """Preserve ordinal filters in benchmark reports, never stable GPU or MIG IDs."""
+    mask = (os.environ if env is None else env).get("CUDA_VISIBLE_DEVICES")
+    if not mask:
+        return mask
+    items = (item.strip() for item in mask.split(","))
+    return ",".join(item if item.isdecimal() or item == "-1" else "<device>" for item in items)
+
+
+def visible_ids(ordinals):
+    """Translate child ordinals without losing an enclosing CUDA device mask."""
+    mask = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if mask is None:
+        return list(map(str, ordinals))
+    visible = []
+    for item in mask.split(","):
+        item = item.strip()
+        if not item or item == "-1":
+            break
+        visible.append(item)
+    if any(not 0 <= gpu < len(visible) for gpu in ordinals):
+        raise ValueError("GPU ordinal outside CUDA_VISIBLE_DEVICES")
+    return [visible[gpu] for gpu in ordinals]
+
+
+def benchmark_environment(env=None, *, inherit_operators=True):
+    """New CLI experiments stay outside managed deployments unless explicitly admitted."""
+    source = os.environ if env is None else env
+    allowed = ('AE_BUNNY_OPS', 'AE_Q8_MATRIX') if inherit_operators else ()
+    return {k: v for k, v in source.items() if not k.startswith('AE_') or k in allowed}
 
 
 def report_devices(ae, plan, *, env=None):

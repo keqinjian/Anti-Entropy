@@ -1,10 +1,12 @@
 """Exercise the deployment contract without running CUDA or a model."""
+import json
 import os
 from pathlib import Path
 import unittest
 from unittest.mock import patch
 
 from tools import studio_runtime as native
+from tools.studio_plan import changed_layout
 
 
 HOST = dict(physical_cores=8)
@@ -20,6 +22,72 @@ def setup(gpus, codec="baseline", **opts):
 
 
 class StudioRuntimeTest(unittest.TestCase):
+    def test_strict_can_use_a_subset_but_not_borrow_another_cards_grant(self):
+        config = setup([0, 1])
+        plan = dict(model_id=native.QWEN, stages=[dict(gpu=1, bytes=8 << 30)])
+        native.check_inference(config, plan)
+        for invalid in ([dict(gpu=2, bytes=1)], [dict(gpu=1, bytes=9 << 30)], plan["stages"] * 2):
+            with self.assertRaises(native.Error):
+                native.check_inference(config, dict(plan, stages=invalid))
+
+    def test_reload_checks_each_replica_even_when_total_resources_match(self):
+        group = dict(parallel=2, mtp_cost=True, prefix_cache=True)
+        plan = dict(parallel=4, replicas=[group, group])
+        self.assertFalse(changed_layout(plan, dict(plan, load_ms=500)))
+        for key in ("mtp_cost", "prefix_cache"):
+            actual = dict(plan, replicas=[group, dict(group, **{key: False})])
+            self.assertTrue(changed_layout(plan, actual))
+
+    def test_unmask_uses_same_order_as_the_subsequent_launch(self):
+        for order in (None, "FASTEST_FIRST", "PCI_BUS_ID"):
+            with patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "1,0"}, clear=True):
+                if order:
+                    os.environ["CUDA_DEVICE_ORDER"] = order
+                probe = native.environment(all_gpus=True)
+                self.assertEqual(os.environ.pop("CUDA_VISIBLE_DEVICES"), "1,0")
+                self.assertEqual(probe, native.environment())
+
+    def test_engine_features_do_not_depend_on_help_or_substrings(self):
+        features = native.engine_features(["device-probe", "qwen-stream-boost"])
+        self.assertNotIn("boost", features)
+        with patch.object(native, "run", return_value=unittest.mock.Mock(
+                stdout=json.dumps({"devices": [CARDS[1]]}))) as run:
+            _, reported = native.probe_selected("ae", setup([1]), CARDS, features)
+            run.assert_called_once_with(["ae", "devices", "--gpu", "1"])
+            self.assertEqual(reported, features)
+        legacy = native.engine_features("devices [--gpu N] qwen-stream-boost --kv-format f32\n--codec adaptive")
+        self.assertIn("device-probe", legacy)
+        self.assertNotIn("boost", legacy)
+        self.assertNotIn("kv-adaptive", legacy)
+
+    def test_queue_snapshot_needs_only_one_poll(self):
+        service = unittest.mock.Mock(model={"id": "example"})
+        service.child.poll.return_value = None
+        service.call.return_value = dict(health={"status": "ok", "active": 1}, requests=[{"id": "a"}], recent=[])
+        snapshot = native.Service.snapshot(service)
+        service.call.assert_called_once_with("/v1/requests")
+        self.assertEqual(snapshot["service"]["active"], len(snapshot["requests"]))
+        self.assertNotIn("health", snapshot)
+
+    def test_kernel_probe_distinguishes_missing_image_from_driver_failure(self):
+        def explain(status):
+            return native.explain(native.Error("engine_error", f"CUDA kernel probe failed on GPU 2 (SM 75): {status}"))
+        self.assertIn("ARCHITECTURES=75", str(explain("cudaErrorNoKernelImageForDevice")))
+        self.assertEqual(explain("cudaErrorUnsupportedPtxVersion").code, "kernel_ptx")
+        self.assertNotEqual(explain("cudaErrorUnknown").code, "kernel_image")
+
+    def test_partial_gpu_probe_cannot_reuse_a_missing_device(self):
+        cfg = setup([1, 2])
+        with patch.object(native, "run") as run:
+            for ids in ([1], [1, 1], [1, 3]):
+                run.return_value.stdout = json.dumps(dict(devices=[CARDS[i] for i in ids]))
+                with self.assertRaisesRegex(native.Error, "显卡探测"):
+                    native.probe_selected("ae", cfg, CARDS, {"device-probe"})
+            run.return_value.stdout = json.dumps(dict(devices=[CARDS[2], CARDS[1]]))
+            cards, _ = native.probe_selected("ae", cfg, CARDS, {"device-probe"})
+            self.assertEqual([c["gpu"] for c in cards], [0, 1, 2, 3])
+            self.assertIsNone(cards[0]["free_bytes"])
+
     def test_cli_only_experiments_do_not_leak_to_studio(self):
         flags = ("AE_TURING_MMA", "AE_TURING_Q5_DP4A", "AE_QWEN_PROMPT_WINDOW", "AE_TEST_EXPECT_TURING")
         with patch.dict(os.environ, {key: "1" for key in flags}):
@@ -52,6 +120,27 @@ class StudioRuntimeTest(unittest.TestCase):
         self.assertNotIn("wide_cache", native.qwen_tuning_base(cfg, dict(projection_cache_bytes=0))["inference"])
         self.assertNotIn("wide_cache", native.qwen_tuning_base(cfg, keep_cache=False)["inference"])
         self.assertEqual(native.qwen_initial_layout(cfg), dict(codec="phase", cache="auto", window=4096))
+
+    def test_strict_relay_and_staged_boost_have_distinct_requirements(self):
+        cfg = setup([1, 0], "phase", prefill_helper=True, window=4096)
+        self.assertEqual(native.matmul(cfg), "strict")
+        with self.assertRaises(native.Error):
+            setup([1, 2], prefill_helper=True)
+        peer = dict(CARDS[0], capabilities=dict(qwen_boost=None, prefill_helpers=[], flash_boost="peer"))
+        cards = [peer, CARDS[1]]
+        native.configuration(cfg, HOST, cards)
+        with self.assertRaises(native.Error):
+            native.configuration(dict(cfg, inference=dict(cfg["inference"], matmul="staged")), HOST, cards)
+
+    def test_strict_same_sm_obeys_primary_helper_capability(self):
+        cfg = setup([1, 0], "phase", prefill_helper=True, window=4096)
+        primary = dict(CARDS[1], capabilities=dict(qwen_boost="guarded", prefill_helpers=[], flash_boost="primary"))
+        cards = [primary, dict(CARDS[0], sm=89)]
+        with self.assertRaises(native.Error) as caught:
+            native.configuration(cfg, HOST, cards)
+        self.assertEqual(caught.exception.code, "helper_devices")
+        primary["capabilities"]["prefill_helpers"] = [89]
+        native.configuration(cfg, HOST, cards)
 
     def test_single_lane_trial_keeps_native_layout_and_manual_options_local(self):
         cfg = setup([1], "mapped", matmul="guarded", cpu_experts=3, mtp="1", lookup=0)

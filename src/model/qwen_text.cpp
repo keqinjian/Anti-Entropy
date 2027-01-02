@@ -134,8 +134,18 @@ PleIndex::PleIndex(const Container& model) {
     load(model, prefix + "layer_multipliers", factors_);
     load(model, prefix + "head_offsets", bases_);
     load(model, prefix + "head_vocab_sizes", sizes_);
+    validate(std::numeric_limits<int>::max());
+}
+
+PleIndex::PleIndex(int boundary, std::array<std::uint64_t, 3> factors,
+                   std::array<int, 16> bases, std::array<int, 16> sizes, int rows)
+    : factors_(factors), bases_(bases), sizes_(sizes), boundary_(boundary) {
+    validate(rows);
+}
+
+void PleIndex::validate(int rows) const {
     for (int i = 0; i < 16; ++i)
-        if (!sizes_[i] || bases_[i] > std::numeric_limits<int>::max() - sizes_[i])
+        if (sizes_[i] <= 0 || bases_[i] < 0 || bases_[i] > rows - sizes_[i])
             throw std::runtime_error("invalid Qwen4 PLE range");
 }
 
@@ -159,12 +169,15 @@ std::array<int, 16> PleIndex::ple_rows(std::span<const int> history) const {
     return rows;
 }
 
-Tokenizer::Tokenizer(const Container& model) {
-    const auto& pre = model.meta.at("tokenizer.ggml.pre");
+Tokenizer::Tokenizer(const Container& model)
+    : Tokenizer(model.meta.at("tokenizer.ggml.pre"), strings(model, "tokenizer.ggml.tokens"),
+                strings(model, "tokenizer.ggml.token_type"), strings(model, "tokenizer.ggml.merges")) {}
+
+Tokenizer::Tokenizer(std::string_view pre, std::vector<std::string> pieces,
+                     std::vector<std::string> types, std::vector<std::string> pairs)
+    : pieces_(std::move(pieces)) {
     if (pre != "qwen4" && pre != "qwen35")
         throw std::runtime_error("expected Qwen4 or Qwen3.5 byte BPE");
-    pieces_ = strings(model, "tokenizer.ggml.tokens");
-    auto types = strings(model, "tokenizer.ggml.token_type");
     if (types.size() != pieces_.size()) throw std::runtime_error("invalid Qwen token types");
     words_.reserve(pieces_.size());
     for (int i = 0; i < size(); ++i) words_.emplace(pieces_[i], i);
@@ -178,7 +191,6 @@ Tokenizer::Tokenizer(const Container& model) {
     if (words_.at("<|vision_start|>") != vision_start || words_.at("<|vision_end|>") != vision_end ||
         words_.at("<|image_pad|>") != image_pad) throw std::runtime_error("unexpected Qwen image vocabulary");
 
-    auto pairs = strings(model, "tokenizer.ggml.merges");
     // At most half full. A vacant slot also ends an unsuccessful lookup.
     merges_.resize(std::bit_ceil(std::max<std::size_t>(2, 2 * pairs.size())));
     int rank = 0;
@@ -264,6 +276,12 @@ std::vector<int> Tokenizer::encode(std::string_view text) const {
         for (int i = 0; i < n; i = nodes[i].next) result.push_back(nodes[i].token);
     });
     return result;
+}
+
+Effort parse_effort(std::string_view name) {
+    for (size_t i=0;i<effort_names.size();++i)
+        if (name==effort_names[i]) return static_cast<Effort>(i);
+    throw std::invalid_argument("expected off, low, high or xhigh");
 }
 
 std::vector<int> Tokenizer::chat(std::string_view prompt, Effort effort) const {
@@ -356,7 +374,6 @@ std::vector<int> Tokenizer::assistant_text(std::span<const int> generated) const
 std::vector<int> Tokenizer::chat(std::span<const Message> messages, Effort effort,
                                  std::span<const std::string> tools, bool preserve_thinking) const {
     if (messages.empty()) throw std::invalid_argument("empty chat history");
-    static constexpr std::array names{"off", "low", "high", "xhigh"};
     std::vector<int> result;
     auto append = [&](std::string_view text) {
         auto ids = encode(text);
@@ -372,7 +389,7 @@ std::vector<int> Tokenizer::chat(std::span<const Message> messages, Effort effor
         result.push_back(end_tool_);
     };
     result.push_back(start_);
-    std::string system = std::string("system\nReasoning effort is set to ") + names.at(static_cast<int>(effort)) + ".";
+    std::string system = std::string("system\nReasoning effort is set to ") + effort_name(effort) + ".";
     if (tools.empty()) append(system);
     else {
         system += "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"

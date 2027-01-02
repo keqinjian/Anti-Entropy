@@ -72,6 +72,18 @@ async function check(browser) {
     await find('#nq-launch').waitFor();
     await click('#nx-quick [data-mode=pro]');
     assert.equal(await find('#dp-context').inputValue(), '16384');
+    // Rebuilding a device row must populate the refocused input, even after a memory change.
+    const grant = find('#dp-vram-0'), limit = await grant.inputValue();
+    await grant.focus();
+    await page.evaluate(() => {
+        const s = structuredClone(nx.state);
+        s.devices[0].free_bytes -= 2**30;
+        nxDeploy.render(s);
+    });
+    assert.equal(await grant.inputValue(), limit);
+    await grant.fill('');
+    assert.equal(await page.evaluate(() => nxDeploy.base(nx.state).gpus[0].vram_mib), null);
+    await grant.fill(limit);
     await go('overview');
     const popup = page.waitForEvent('popup');
     await click('#nx-guide a[href*="lesson"]');
@@ -100,6 +112,45 @@ async function check(browser) {
     await find('#nq-start').waitFor();
     await go('tuning');
     assert.doesNotMatch(await find('#tn-quick').innerText(), /undefined/);
+    // A completed task discovered after reconnection must not resume the previous action chain.
+    const actions = await page.evaluate(async () => {
+        const {request} = nxDemo, s = nx.state, results = [];
+        const task = {id:'interrupted', action:'calibrate', status:'done', events:[]};
+        try {
+            nxDemo.request = async endpoint => {
+                if (endpoint === 'action') return {task_id:task.id};
+                throw TypeError('offline');
+            };
+            await nx.act(task.action, {config:s.config}, t => results.push(t.status));
+            nxDemo.request = async () => ({...s, task});
+            await nx.sync();
+            return results;
+        } finally {
+            nxDemo.request = request;
+            await nx.sync();
+        }
+    });
+    assert.deepEqual(actions, ['error']);
+    await go('archive');
+    const flow = await page.evaluate(() => JSON.stringify(observedFlow));
+    await find('#ar-file').setInputFiles({name:'flow.json', mimeType:'application/json', buffer:Buffer.from(flow)});
+    await click('#ar-clear');
+    assert.equal(await find('#ar-clear').count(), 0);
+
+    // An ordinal-only change must preserve the budget. A replacement at the same slot must not.
+    const grants = await page.evaluate(() => {
+        const state = structuredClone(nx.state);
+        state.devices.forEach(d => d.identity = 'card-' + d.gpu);
+        nxDeploy.observe(state);
+        nxDeploy.apply({...state.config, gpus:[{gpu:0,vram_mib:12345}]});
+        state.devices = state.devices.map(d => ({...d, gpu:1-d.gpu}));
+        nxDeploy.observe(state);
+        const moved = nxDeploy.base(state).gpus;
+        state.devices = state.devices.map(d => ({...d, identity:'replacement-' + d.gpu}));
+        nxDeploy.observe(state);
+        return [moved, nxDeploy.base(state).gpus];
+    });
+    assert.deepEqual(grants, [[{gpu:1,vram_mib:12345}], []]);
     assert.deepEqual(errors, []);
 }
 

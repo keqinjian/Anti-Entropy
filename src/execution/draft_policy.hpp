@@ -89,6 +89,44 @@ public:
     }
 };
 
+// Fixed-width records can agree on most columns while their values change.
+// Look only at committed output. The target still verifies every prediction.
+class RecordDraft {
+    using Ids=std::span<const int>;
+    std::array<int,7> guesses_{};
+    std::size_t retry_=0;
+
+    static int predict(Ids ids,std::size_t j,std::size_t p,Ids digits) {
+        const int last=ids[j];
+        if (last==ids[j-p]) return last;
+        // Learn cyclic fields from the most recent matching transition.
+        for (std::size_t k=1;k<=10 && k*p<=j;++k)
+            if (ids[j-k*p]==last) return ids[j-(k-1)*p];
+        // Extrapolate counters in digit space, independent of token numbering.
+        auto digit=[&](int id) { return std::find(digits.begin(),digits.end(),id)-digits.begin(); };
+        const auto a=digit(last),b=digit(ids[j-p]),c=digit(ids[j-2*p]);
+        const auto next=a+(a-b);
+        return a<10 && b<10 && c<10 && a-b==b-c && next>=0 && next<10 ? digits[next] : last;
+    }
+
+public:
+    Ids propose(Ids ids,Ids digits) {
+        if (ids.size()<retry_ || digits.size()!=10) return {};
+        const auto n=ids.size();
+        for (std::size_t p=8;p<=std::min<std::size_t>(96,n/3);++p) {
+            std::size_t changes=0;
+            for (auto j=n-p;j<n;++j)
+                if ((ids[j]!=ids[j-p] || ids[j]!=ids[j-2*p]) && ++changes>p/4) break;
+            if (!changes || changes>p/4) continue;
+            for (std::size_t i=0;i<guesses_.size();++i)
+                guesses_[i]=predict(ids,n-p+i,p,digits);
+            return guesses_;
+        }
+        return {};
+    }
+    void observe(std::size_t n,int kept) { if (kept<3) retry_=n+32; }
+};
+
 // An output can follow a source passage except for local edits. Remember
 // substitutions by index into this request's committed history. Once three
 // following tokens align, learn the width on both sides of the edit.

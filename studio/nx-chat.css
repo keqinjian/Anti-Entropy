@@ -62,14 +62,16 @@
 #rt-budget { margin-top: var(--gap) }
 
 @media (max-width: 1240px) {
+    /* Keep focused controls clear of both the navigation and the view switch. */
+    html:has(#v-runtime:not([hidden])) { --rt-bar-top: var(--top-h); scroll-padding-top: calc(var(--rt-bar-top) + 44px) }
     #rt-side { order: 1; grid-template-columns: repeat(2, minmax(0, 1fr)) }
     #rt-side .p:last-child { grid-column: 1 / -1 }
     #rt-main { order: 2 }
     #rt-svc .controls { max-width: 242px }
-    #rt-switch { position: sticky; top: var(--top-h); z-index: 4; background: var(--bg); padding: 3px 0 }
+    #rt-switch { position: sticky; top: var(--rt-bar-top); scroll-margin-top: 0; z-index: 4; background: var(--bg); padding: 3px 0 }
 }
 @media (max-width: 900px) {
-    #rt-switch { top: calc(var(--top-h) + 74px) }
+    html:has(#v-runtime:not([hidden])) { --rt-bar-top: calc(var(--top-h) + 74px) }
     #rt-main .chat { --inset: 12px; height: max(416px, 100dvh - 368px) }
     #rt-main .ph { padding: 9px 12px; gap: 6px }
     #rt-svc { grid-template-columns: auto minmax(0, 1fr); gap: 8px; padding: 10px 12px }
@@ -81,6 +83,10 @@
     #rt-form .opts .inline { gap: 5px }
     #rt-prompt { font-size: 16px }
     #rt-send-box .b { min-width: 0; padding-right: 9px; padding-left: 14px }
+}
+@media (max-width: 900px) and (max-height: 480px) {
+    html:has(#v-runtime:not([hidden])) { scroll-padding-top: calc(var(--top-h) + 12px) }
+    body:has(#v-runtime:not([hidden])) .nx-rail, #rt-switch { position: static }
 }
 @media (max-width: 680px) {
     #rt-side { grid-template-columns: minmax(0, 1fr) }

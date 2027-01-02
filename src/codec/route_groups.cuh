@@ -16,10 +16,11 @@ __device__ __forceinline__ int bucket(const int* offsets, int key) {
     return e + __popc(__ballot_sync(0xffffffffu, lane < 8 && boundary <= key));
 }
 
-// Up to four tokens fit in one warp. Only the first route for each expert
-// computes, preserving token/rank order across hits. Top-8 IDs are distinct.
-__device__ __forceinline__ int direct_order(const Routes* top, int& expert, int (&order)[4]) {
-    const int lane = threadIdx.x, first = blockIdx.y;
+// Each warp groups four tokens' top-8 routes. Tiles are independent and
+// write absolute token/rank slots, so a partial last tile needs no padding.
+__device__ __forceinline__ int direct_order(const Routes* top, int& expert, int (&order)[4], int base=0) {
+    const int first = blockIdx.y - base;
+    const int lane = base + threadIdx.x;
     const int id = lane < gridDim.y ? top[lane / 8].ids[lane % 8] : -1;
     expert = __shfl_sync(0xffffffffu, id, first);
     unsigned mask = __ballot_sync(0xffffffffu, id == expert);
@@ -27,7 +28,31 @@ __device__ __forceinline__ int direct_order(const Routes* top, int& expert, int 
     const int n = __popc(mask);
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        order[i] = __ffs(mask) - 1;
+        order[i] = base + __ffs(mask) - 1;
+        mask &= mask - 1;
+    }
+    return n;
+}
+
+// Join the two halves of an eight-token window when all hits fit the
+// four-dot microkernel. Hot experts keep one owner per half. No sorting,
+// cross-CTA coordination or additional workspace.
+__device__ __forceinline__ int window_order(const Routes* top, int& expert, int (&order)[4]) {
+    const int base = blockIdx.y & ~63u, first = blockIdx.y - base;
+    const int lane = base + threadIdx.x;
+    const int a = lane < gridDim.y ? top[lane / 8].ids[lane % 8] : -1;
+    const int b = lane + 32 < gridDim.y ? top[lane / 8 + 4].ids[lane % 8] : -1;
+    expert = __shfl_sync(~0u, first < 32 ? a : b, first & 31);
+    const unsigned lo = __ballot_sync(~0u, a == expert);
+    const unsigned hi = __ballot_sync(~0u, b == expert);
+    unsigned long long mask = lo | (static_cast<unsigned long long>(hi) << 32);
+    if (__popcll(mask) > 4)
+        mask &= first < 32 ? 0xffffffffull : 0xffffffff00000000ull;
+    if (__ffsll(mask) - 1 != first) return 0;
+    const int n = __popcll(mask);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        order[i] = base + __ffsll(mask) - 1;
         mask &= mask - 1;
     }
     return n;

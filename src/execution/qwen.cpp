@@ -1,7 +1,8 @@
-#include "execution/qwen_pipeline.hpp"
-#include "execution/draft_policy.hpp"
-#include "execution/project_draft.hpp"
+#include "execution/dflash_window.hpp"
+#include "execution/verified_prefix.hpp"
 #include "execution/json_filter.hpp"
+#include "execution/qwen_io.hpp"
+#include "execution/target_draws.hpp"
 #include "execution/lanes.hpp"
 #include "execution/stream_health.hpp"
 #include <atomic>
@@ -13,6 +14,27 @@
 #include <utility>
 
 namespace ae::qwen {
+
+DraftFiles draft_files() {
+    auto path=[](const std::filesystem::path& name) {
+#ifdef _WIN32
+        const auto* value=_wgetenv(name.c_str());
+#else
+        const auto* value=std::getenv(name.c_str());
+#endif
+        return value ? std::filesystem::path(value) : std::filesystem::path{};
+    };
+    DraftFiles files{path("AE_DFLASH_CUDA"),path("AE_DFLASH_PROBE"),path("AE_DFLASH_TAPS")};
+#ifndef AE_DFLASH_CUDA
+    if (files.device()) throw std::invalid_argument("rebuild with -DAE_DFLASH_CUDA=ON for DFlash2 CUDA");
+#endif
+#ifndef AE_DFLASH_PROBE
+    if (!files.probe.empty()) throw std::invalid_argument("rebuild with -DAE_DFLASH_PROBE=ON for DFlash2");
+#endif
+    if (files.device() && files.host()) throw std::invalid_argument("use DFlash2 CUDA or host diagnostics separately");
+    return files;
+}
+
 namespace {
 using Clock=std::chrono::steady_clock;
 double ms(Clock::time_point start) {
@@ -20,18 +42,6 @@ double ms(Clock::time_point start) {
 }
 
 using draft::DraftDepth;
-using draft::SourceLookup;
-
-std::vector<int> encode(const Tokenizer& tok,const Request& r) {
-    int inputs=int(!r.messages.empty())+int(!r.prompt.empty())+int(!r.ids.empty());
-    if (inputs!=1) throw std::invalid_argument("supply exactly one prompt, message history or token list");
-    if ((r.plain || !r.ids.empty()) && r.effort!=Effort::off)
-        throw std::invalid_argument("effort only applies to chat");
-    auto ids=!r.messages.empty()?tok.chat(r.messages,r.effort,r.tools,r.preserve_thinking):
-             !r.ids.empty()?r.ids:r.plain?tok.encode(r.prompt):tok.chat(r.prompt,r.effort);
-    for (int id:ids) if (unsigned(id)>=vocab) throw std::invalid_argument("invalid token id");
-    return ids;
-}
 
 Request prepare_runtime(Request r) {
     if (r.cpu_int8) throw std::invalid_argument("CPU INT8 requires Flash Next");
@@ -49,6 +59,7 @@ struct Runtime::Impl {
     ExecutionPlan plan;
     Tokenizer tokenizer;
     detail::Pipeline session;
+    detail::DFlashWindow drafter{plan};
     detail::StreamHealth health;
     detail::Lanes lanes;
     detail::PrefixFlights flights;
@@ -320,99 +331,102 @@ struct Runtime::Impl {
         });
     }
 
-    Completion run(const Request& r,const Callbacks& cb,std::vector<int> history={}) {
-        health.require();
-        // Include peers still tokenizing. The queue owns all synchronization;
-        // this count only bounds the initial wait for a prompt that can fit.
-        struct Intake {
-            std::atomic<unsigned>& count;
-            explicit Intake(std::atomic<unsigned>& n):count(n) { count.fetch_add(1,std::memory_order_relaxed); }
-            ~Intake() { count.fetch_sub(1,std::memory_order_relaxed); }
-        } intake(callers);
-        JsonFilter grammar(tokenizer,r);
-        const bool constrained=grammar.active()!=nullptr;
-        Sampler sampler(r.sampling,grammar.active());
-        if (history.empty()) history=encode(tokenizer,r);
-        check_context(history.size(),r.max_tokens,config.context);
-        history.reserve(history.size()+r.max_tokens);
-        if (cb.on_input) cb.on_input(history);
-        auto images=find_images(r.messages,history);
-        const bool visual=!images.empty();
-        if (constrained && visual) throw std::invalid_argument("JSON output requires text input");
-        const bool cache=config.prefix_cache && !visual;
-        auto* project=cb.project_draft;
-        if (project && (cache || visual || config.parallel!=1 || !config.lookup || !config.mtp ||
-                        r.effort!=Effort::off || r.messages.empty() || !r.tools.empty() ||
-                        (r.sampling.temperature && r.sampling.top_k!=1)))
-            throw std::invalid_argument("Project draft unavailable for this request.");
-        std::array<cuda::Draw,max_verify_rows> tickets;
-        const bool gpu_scores=!config.cpu_sampling && !r.cpu_sampling && !cb.on_sample;
-        const bool device=gpu_scores && !r.sampling.host_selection();
-        const bool guarded=constrained && device && (r.sampling.temperature==0 || r.sampling.top_k==1);
-        std::vector<detail::RankedRow> candidates;
-        if (gpu_scores && !guarded && (constrained || !device) && r.sampling.can_rank())
-            candidates.resize(verify_rows(config));
-        auto draws=[&](unsigned count,bool direct=false) -> std::span<const cuda::Draw> {
-            if (!count || !device || (constrained && !direct)) return {};
-            const auto& policy=r.sampling;
-            cuda::Draw d{policy.temperature,policy.top_p,policy.top_k,0};
-            if (d.greedy()) std::fill_n(tickets.begin(),count,d);
-            else {
-                auto state=sampler.preview();
-                for (unsigned i=0;i<count;++i) {
-                    d.uniform=Sampler::uniform(state);
-                    tickets[i]=d;
-                }
-            }
-            return std::span(tickets).first(count);
-        };
-        static_assert(detail::KvPool::page==cuda::qsa_page_tokens);
-        Completion out;
-        out.prompt_tokens=unsigned(history.size());
-        auto start=Clock::now(),first=start;
-        const unsigned need=config.kv_pool_tokens?detail::KvPool::pages(history.size()+r.max_tokens):0;
-        bool waiting=false;
-        auto waiting_cancelled=[&] {
-            if (!waiting && cb.on_kv_wait) cb.on_kv_wait(true);
-            waiting=true;
-            return cb.cancelled && cb.cancelled();
-        };
-        detail::Lanes::Lease lease(lanes,history,r.principal,need,waiting_cancelled,
-                                   cache?&out.history_common_tokens:nullptr);
-        if (waiting && cb.on_kv_wait) cb.on_kv_wait(false);
-        if (need) {
-            out.kv_wait_ms=ms(start);
-            if (!lease) { out.reason="cancelled"; return out; }
-            out.kv_reserved_tokens=need*detail::KvPool::page;
-            out.kv_evicted_tokens=lease.evicted*detail::KvPool::page;
-        }
-        // An admission may have waited for a pooled page lease. Reject a
-        // retired runtime even if this request could use cached host logits.
-        health.require();
-        auto& saved=lease.history();
-        // The lease keeps this slot across scheduler yields and packed turns.
-        // With concurrent requests, read the helper only while borrowing it.
-        const auto screened=[&] {
-            return session.qsa_interval_rows(lease.slot);
-        };
-        const auto before_screening=screened();
-        // Unless the step loop completes, leave no usable cursor. Image pads
-        // alone are not a cache identity, even if the text is unchanged.
-        struct Commit {
-            detail::History& state;
-            bool keep=false;
-            ~Commit() { if (!keep) state.invalidate(); }
-        } commit{saved};
-        out.reason="length";
-        out.cached_tokens=cache?unsigned(lease.matched):0;
-        auto cancelled=[&] {
-            if (out.reason=="cancelled") return true;
-            if (!cb.cancelled || !cb.cancelled()) return false;
-            out.reason="cancelled";
-            return true;
-        };
+    struct Sequence;
+    Completion run(const Request&,const Callbacks&,std::vector<int> history={});
+};
 
-        detail::RequestRow row{lease.slot,out};
+// One admitted request. The lease, sampling state and output belong to run();
+// the pipeline and cohort queues are shared across concurrent sequences.
+struct Runtime::Impl::Sequence {
+    Impl& engine;
+    const Request& r;
+    const Callbacks& cb;
+    detail::Lanes::Lease& lease;
+    std::vector<int>& history;
+    std::span<const ImageView> images;
+    JsonFilter& grammar;
+    Sampler& sampler;
+    Completion& out;
+    Clock::time_point start;
+
+    const Request& config=engine.config;
+    const ExecutionPlan& plan=engine.plan;
+    detail::Pipeline& session=engine.session;
+    detail::History& saved=lease.history();
+    detail::RequestRow row{lease.slot,out};
+    const bool visual=!images.empty(), cache=config.prefix_cache && !visual;
+    const bool constrained=grammar.active()!=nullptr;
+    const bool paced=engine.short_first && !visual;
+    TargetDraws draws{r.sampling,sampler,constrained,!config.cpu_sampling && !r.cpu_sampling && !cb.on_sample};
+    OutputCursor output{engine.tokenizer,out,cb};
+    Clock::time_point first=start;
+    size_t end=out.cached_tokens;
+    unsigned pool_end=0;
+
+    // Yield the device between layer groups while retaining the request's slot.
+    void with_turn(bool decode,auto&& run) {
+        const auto start_row=end;
+        const auto prior=out.scheduler_ms;
+        auto queued=Clock::now();
+        detail::Lanes::Turn access(engine.lanes,lease.slot,decode);
+        engine.execute([&] {
+            if (decode && config.kv_pool_tokens && plan.summary.mapped_weights)
+                pool_end=access.borrow_tail(config.kv_pool_tokens);
+            out.scheduler_ms+=ms(queued);
+            session.attach(row,images);
+            auto before=session.counters();
+            const bool prefill=!decode && out.generated.empty();
+            const double admitted=out.scheduler_ms;
+            auto yield=[&](unsigned layer,bool bulk) {
+                const bool finishing=session.interleaves() && end==history.size() && !lease.decoding_on_arrival;
+                const bool front=paced && !lease.decoding_on_arrival && (engine.adaptive || finishing) && end>start_row;
+                if (front) {
+                    const auto active=engine.callers.load(std::memory_order_relaxed);
+                    if (active==1) return false;
+                    const auto [rows,oldest]=engine.prompts.short_batch();
+                    // Gather arrivals while advancing this read. Charge all
+                    // previous handoffs, including the short answers' decode.
+                    const auto busy=ms(queued)-(out.scheduler_ms-prior);
+                    const auto band=session.band_ms;
+                    const auto age=rows ? ms(oldest) : 0.;
+                    if (engine.adaptive) {
+                        const auto per_row=busy*blocks/(layer*double(end-start_row));
+                        const auto total=per_row*(history.size()-out.cached_tokens);
+                        const auto left=per_row*(history.size()-start_row)-busy;
+                        // On a multi-window read, other large readers still
+                        // get ordinary turns. Never delay queued decodes.
+                        access.decode_only=rows ? !detail::PrefillPace{band}.admit(total,left,out.scheduler_ms,
+                            per_row*rows,age,active>=config.parallel) : finishing;
+                    } else {
+                        // The explicit short-first policy also dispatches at
+                        // five bands or full occupancy, regardless of cost.
+                        const auto paid=out.scheduler_ms-admitted;
+                        const auto cost=band+busy*blocks*rows/(layer*(end-start_row));
+                        const bool due=age>=5*band || (age>=std::max(2*band,paid+band) && busy>=paid+cost);
+                        access.decode_only=!rows || (!due && active<config.parallel);
+                    }
+                }
+                if (!access.waiting(finishing && !front)) return false;
+                session.counters().credit(out,before,prefill);
+                auto parked=Clock::now();
+                access.staged=engine.park_full && bulk;
+                access.requeue(layer,bulk && !finishing);
+                engine.health.require();
+                out.scheduler_ms+=ms(parked);
+                session.attach(row,images);
+                before=session.counters();
+                return true;
+            };
+            const bool measure=decode && engine.mixed_limit && !visual;
+            const auto issued=measure?Clock::now():Clock::time_point{};
+            run(access.active,yield);
+            if (measure) engine.cohorts.note_solo(Clock::now()-issued);
+            session.counters().credit(out,before,prefill);
+        });
+    }
+
+    void read_prompt(const auto& cancelled,const auto& turn) {
+        const auto before_screening=session.qsa_interval_rows(lease.slot);
         row.pages=saved.pages;
         if (cache && saved.document<=lease.matched) row.document=unsigned(saved.document);
         if (cache && lease.document) row.rewind_from=detail::Boundary::document;
@@ -420,92 +434,10 @@ struct Runtime::Impl {
         detail::PromptCursor cursor{history,config.prefill_slice+1};
         const bool ahead=plan.summary.ple_mapping_bytes && !plan.summary.expert_h2d &&
                          (config.parallel==1 || session.interleaves());
-        // A resident layer can park its residual at the original window size.
-        // Give the live decode batch a turn between layers instead of shrinking
-        // every projection and changing the numerical boundaries mid-request.
-        const bool paced=short_first && !visual;
-        size_t end=out.cached_tokens;
         auto progress=[&] {
             if (cb.on_prefill) cb.on_prefill(history.size(),out.cached_tokens,end);
         };
         progress();
-        unsigned pool_end=0;
-        auto turn=[&](bool decode,auto&& run) {
-            const auto start_row=end;
-            const auto prior=out.scheduler_ms;
-            auto queued=Clock::now();
-            detail::Lanes::Turn access(lanes,lease.slot,decode);
-            execute([&] {
-                if (decode && need && plan.summary.mapped_weights)
-                    pool_end=access.borrow_tail(config.kv_pool_tokens);
-                out.scheduler_ms+=ms(queued);
-                session.attach(row,images);
-                auto before=session.counters();
-                const bool prefill=!decode && out.generated.empty();
-                const double admitted=out.scheduler_ms;
-                auto yield=[&](unsigned layer,bool bulk) {
-                    const bool finishing=session.interleaves() && end==history.size() && !lease.decoding_on_arrival;
-                    const bool front=paced && !lease.decoding_on_arrival && (adaptive || finishing) && end>start_row;
-                    if (front) {
-                        const auto active=callers.load(std::memory_order_relaxed);
-                        if (active==1) return false;
-                        const auto [rows,oldest]=prompts.short_batch();
-                        // Gather arrivals while advancing this read. Charge all
-                        // previous handoffs, including the short answers' decode.
-                        const auto busy=ms(queued)-(out.scheduler_ms-prior);
-                        const auto band=session.band_ms;
-                        const auto age=rows ? ms(oldest) : 0.;
-                        if (adaptive) {
-                            const auto per_row=busy*blocks/(layer*double(end-start_row));
-                            const auto total=per_row*(history.size()-out.cached_tokens);
-                            const auto left=per_row*(history.size()-start_row)-busy;
-                            // On a multi-window read, other large readers still
-                            // get ordinary turns. Never delay queued decodes.
-                            access.decode_only=rows ? !detail::PrefillPace{band}.admit(total,left,out.scheduler_ms,
-                                per_row*rows,age,active>=config.parallel) : finishing;
-                        } else {
-                            // The explicit short-first policy also dispatches at
-                            // five bands or full occupancy, regardless of cost.
-                            const auto paid=out.scheduler_ms-admitted;
-                            const auto cost=band+busy*blocks*rows/(layer*(end-start_row));
-                            const bool due=age>=5*band || (age>=std::max(2*band,paid+band) && busy>=paid+cost);
-                            access.decode_only=!rows || (!due && active<config.parallel);
-                        }
-                    }
-                    if (!access.waiting(finishing && !front)) return false;
-                    session.counters().credit(out,before,prefill);
-                    auto parked=Clock::now();
-                    access.staged=park_full && bulk;
-                    access.requeue(layer,bulk && !finishing);
-                    health.require();
-                    out.scheduler_ms+=ms(parked);
-                    session.attach(row,images);
-                    before=session.counters();
-                    return true;
-                };
-                const bool measure=decode && mixed_limit && !visual;
-                const auto issued=measure?Clock::now():Clock::time_point{};
-                run(access.active,yield);
-                if (measure) cohorts.note_solo(Clock::now()-issued);
-                session.counters().credit(out,before,prefill);
-            });
-        };
-        size_t sent=0;
-        auto emit=[&] {
-            while (sent<out.generated.size()) {
-                // Verification can produce several IDs before the first write.
-                // A cancelled write must not release the rest of that window.
-                if (cancelled()) {
-                    out.generated.resize(sent);
-                    return false;
-                }
-                int id=out.generated[sent++];
-                if (tokenizer.is_stop(id)) { out.reason="stop"; return false; }
-                if (cb.emit) cb.emit(tokenizer.decode(id));
-            }
-            return sent<r.max_tokens;
-        };
-
         const bool pooled_pair=config.parallel==2 && config.kv_pool_tokens && plan.summary.mapped_weights;
         auto start_answer=[&](detail::Predictions head) {
             out.prompt_ms=ms(start);
@@ -525,20 +457,20 @@ struct Runtime::Impl {
         // second pipeline reader interruptible across that transition.
         const bool contested=plan.stages.size()==2 && session.interleaves() &&
             history.size()-end>config.prefill_slice && history.size()-end<=config.window &&
-            callers.load(std::memory_order_relaxed)>1;
+            engine.callers.load(std::memory_order_relaxed)>1;
         const bool pack=config.batch_decode && config.parallel>1 && !visual && !contested;
         out.prefill_relay.decoding_on_arrival=lease.decoding_on_arrival;
         const auto helper_minimum=plan.summary.helper_minimum(lease.decoding_on_arrival);
         const bool fits=history.size()-end<=config.window;
         // A lone long prompt has no peers to pack with. Keep its full
         // projection width but allow later arrivals between layer groups.
-        const bool park_alone=park_full && ((config.park_refills && end) || paced) &&
-                              history.size()-end>config.prefill_slice && callers.load(std::memory_order_relaxed)==1;
+        const bool park_alone=engine.park_full && ((config.park_refills && end) || paced) &&
+                              history.size()-end>config.prefill_slice && engine.callers.load(std::memory_order_relaxed)==1;
         const bool burst=fits && !lease.decoding_on_arrival && !park_alone;
         // A second burst may arrive while the first answer is streaming.
         // Queue its complete, fresh prompts at the next decode boundary.
         const bool join=fits && !end && !park_alone && plan.stages.size()==1 && session.interleaves();
-        const auto* arrivals=(burst || join) && config.goal!=Goal::ttft && config.goal!=Goal::decode ? &callers : nullptr;
+        const auto* arrivals=(burst || join) && config.goal!=Goal::ttft && config.goal!=Goal::decode ? &engine.callers : nullptr;
         bool share=plan.summary.share_prefix && !visual && !lease.matched;
         unsigned panel_tail=0;
         auto note=[&](unsigned rows) {
@@ -564,18 +496,18 @@ struct Runtime::Impl {
             // Only the first cold window can borrow the replica. An unrelated
             // arrival never waits on it, and a cache hit always stays local.
             const bool eligible=!plan.helpers.empty() && !end && !visual && history.size()>=helper_minimum;
-            std::unique_lock borrow(helper,std::defer_lock);
+            std::unique_lock borrow(engine.helper,std::defer_lock);
             // When independent readers meet on an identical full window, run
             // it once and only copy the resulting state. No artificial delay.
             detail::PrefixFlights::Window flight;
             row.flight=nullptr;
             const bool candidate=share && history.size()-end>config.window && (plan.stages.size()<=2 || !end);
             const bool writing=candidate && plan.helpers.empty() && lease.writing();
-            if (candidate && (!writing || live_share)) {
+            if (candidate && (!writing || engine.live_share)) {
                 const auto remaining=unsigned(history.size()-end);
                 const auto n=plan.stages.size()==2 ? config.window : session.prefill_limit(config.window,remaining,unsigned(end));
                 const auto queued=Clock::now();
-                const auto copied=flight.join(flights,{lease.slot,saved.pages},r.principal,
+                const auto copied=flight.join(engine.flights,{lease.slot,saved.pages},r.principal,
                                               std::span(history).first(history.size()-1),
                                               unsigned(end),n,config.window,cancelled,eligible?&borrow:nullptr,writing);
                 if (copied) {
@@ -595,7 +527,7 @@ struct Runtime::Impl {
                     continue;
                 }
                 row.flight=&flight;
-            } else if (eligible) borrow=std::unique_lock(helper,std::try_to_lock);
+            } else if (eligible) borrow=std::unique_lock(engine.helper,std::try_to_lock);
             if (borrow) {
                 row.history=history;
                 row.draw=draws(!cache);
@@ -621,7 +553,7 @@ struct Runtime::Impl {
             // A single ordinary slice is cheaper to run directly on
             // interactive cache hits. Keep the tail of a parked read with
             // its writers, even if it no longer fills an entire grant.
-            const bool mix=pack && !panel_tail && (wide_limit || remaining<=mixed_limit) &&
+            const bool mix=pack && !panel_tail && (engine.wide_limit || remaining<=engine.mixed_limit) &&
                            (!initial || remaining>config.prefill_slice) && lease.writing();
             if (queued || mix) {
                 row.history=history;
@@ -635,7 +567,7 @@ struct Runtime::Impl {
             }
             bool issued=false;
             if (mix) {
-                row.count=remaining<=mixed_limit ? remaining : std::min(remaining,wide_limit);
+                row.count=remaining<=engine.mixed_limit ? remaining : std::min(remaining,engine.wide_limit);
                 // Leave a fifth of a grant to writer-only layers. A cold
                 // PLE gather consumes another quarter of the first band.
                 // Keep at least layers 0 and 1 together for the PLE upload.
@@ -646,7 +578,7 @@ struct Runtime::Impl {
                 const bool ready=row.prepared.revision && row.prepared.start==row.start() &&
                                  row.prepared.count==int(row.count);
                 if (!ready && passes>=4) row.stride=std::max(2,3*row.stride/4);
-                issued=cohorts.offer(row);
+                issued=engine.cohorts.offer(row);
                 if (!issued && !queued) out.scheduler_ms+=ms(row.queued);
                 // A partial window belongs to this lane. A departing writer
                 // leaves the next unread layer ready for ordinary dispatch.
@@ -654,7 +586,7 @@ struct Runtime::Impl {
                     --passes;
                     row.stride=(blocks-row.layer+passes-1)/passes;
                     row.queued=Clock::now();
-                    if (cohorts.offer(row)) continue;
+                    if (engine.cohorts.offer(row)) continue;
                     out.scheduler_ms+=ms(row.queued);
                     turn(false,[&](unsigned,const auto& yield) {
                         session.resume(row,cancelled,yield);
@@ -665,9 +597,9 @@ struct Runtime::Impl {
             }
             if (issued || queued) {
                 if (!issued &&
-                    !prompts.submit(lanes,row,[&](detail::Rows rows){ prefill(rows); },burst,session.interleaves(),
-                                     [&](detail::Rows rows,auto& wave){ prefill(rows,&wave); },arrivals,plan.summary.slots!=0,
-                                     adaptive && burst && !end && remaining<=config.prefill_slice)) {
+                    !engine.prompts.submit(engine.lanes,row,[&](detail::Rows rows){ engine.prefill(rows); },burst,session.interleaves(),
+                                     [&](detail::Rows rows,auto& wave){ engine.prefill(rows,&wave); },arrivals,plan.summary.slots!=0,
+                                     engine.adaptive && burst && !end && remaining<=config.prefill_slice)) {
                     arrivals=nullptr; // Yield to a shorter arrival at most once.
                     out.scheduler_ms+=ms(row.queued);
                     continue;
@@ -705,7 +637,7 @@ struct Runtime::Impl {
                 const bool writer=active>1 && (pooled_pair || session.interleaves()) && lease.writing();
                 if (active>1 && !session.interleaves() && (!pooled_pair || writer))
                     tile=std::min(tile,config.prefill_slice);
-                else if (writer && !park_full && !tail) {
+                else if (writer && !engine.park_full && !tail) {
                     // A parked pipeline yields between layers. A single layer
                     // may spend one slice, so keep the last tile together.
                     const auto layers=contested?blocks:blocks/2;
@@ -723,7 +655,7 @@ struct Runtime::Impl {
                     auto head=session.prefill(chunk,n,tile,end==history.size(),draws(!cache && end==history.size()),
                                               cancelled,yield,ahead && active==1?&cursor:nullptr,
                                               tile==config.window && plan.stages.size()>2?row.flight:nullptr,paced,panel);
-                    if (out.reason=="cancelled" || (paced && adaptive && cancelled())) return false;
+                    if (out.reason=="cancelled" || (paced && engine.adaptive && cancelled())) return false;
                     for (unsigned j=0;j<n;j+=tile) {
                         const auto rows=std::min(tile,n-j);
                         session.account(out,rows,panel?config.window:rows,end==history.size() && j+rows==n);
@@ -734,12 +666,12 @@ struct Runtime::Impl {
                 };
                 if (!advance(tail?tail:std::min(limit,remaining),tail!=0)) return;
                 if (!row.flight || plan.stages.size()>2) return;
-                const auto panel=prefix_panel && share && (live_share || !lease.writing()) ? prefix_panel : 0u;
+                const auto panel=engine.prefix_panel && share && (engine.live_share || !lease.writing()) ? engine.prefix_panel : 0u;
                 const auto extra=session.publish(flight,end,panel);
                 if (extra && !cancelled()) {
                     // sections() only checks between layer groups. Do not
                     // run the last and first groups back to back over a writer.
-                    if (live_share && lease.writing()) {
+                    if (engine.live_share && lease.writing()) {
                         yield(blocks,true);
                         if (cancelled()) return;
                     }
@@ -749,27 +681,47 @@ struct Runtime::Impl {
             });
         }
         out.expert_prefill=out.expert_bytes;
-        out.qsa_interval_rows+=screened()-before_screening;
+        out.qsa_interval_rows+=session.qsa_interval_rows(lease.slot)-before_screening;
+        row.lookahead=nullptr;
+        row.flight=nullptr;
+    }
 
+    void generate_answer(const auto& cancelled,const auto& turn) {
+        auto* project=cb.project_draft;
+        const bool device=draws.device, guarded=draws.guarded;
+        std::vector<detail::RankedRow> candidates;
+        if (draws.ranked) candidates.resize(verify_rows(config));
         DraftDepth depth;
         const bool progressive=session.progressive_draft();
         const bool use_history=config.adaptive_mtp && !progressive;
         const bool extend=detail::extend_pair(config) && plan.stages.size()==1 && plan.stages.front().graph &&
             plan.summary.resident==blocks && !config.replay && (progressive || !config.adaptive_mtp) &&
             device && !constrained && !visual && !project && (r.sampling.temperature==0 || r.sampling.top_k==1);
-        SourceLookup lookup(extend);
+        const bool parallel_draft=config.lookup>=7 && !visual && !constrained && !project &&
+            (r.sampling.temperature==0 || r.sampling.top_k==1);
+        const bool record_draft=parallel_draft && config.mtp && config.parallel==1 && plan.summary.resident==blocks;
+        const auto digits=record_draft ? engine.tokenizer.encode("0123456789") : std::vector<int>{};
+        draft::Proposals proposals_for_request(out.prompt_tokens,digits,project,extend);
+        auto& lookup=proposals_for_request.source;
+        draft::BlockSchedule schedule;
+        // Sample the native path before charging a parallel block.
+        if (engine.drafter.enabled()) schedule.start(history.size(),config.mtp!=0);
         while (out.reason!="cancelled") {
             // Even the final write can fail. Observe it before publishing the prefix.
             if (!out.decode_warmup.steps && out.generated.size()>=33 && out.expert_bytes>out.expert_prefill)
                 out.decode_warmup={unsigned(out.generated.size()-1),ms(first),out.expert_bytes-out.expert_prefill};
-            const bool more=emit();
-            if (cancelled() || !more) break;
+            if (!output.flush(r.max_tokens)) break;
             const int forecast=std::exchange(row.trial.forecast,-1);
             size_t pos=history.size(),left=r.max_tokens-out.generated.size();
             history.push_back(out.generated.back());
+            const bool price=parallel_draft && engine.drafter.enabled();
+            const auto block_start=price ? Clock::now() : Clock::time_point{};
+            std::span<const int> prepared;
+            if (session.capturing_taps())
+                prepared=engine.drafter.propose(session,schedule,history,left,parallel_draft);
             const auto brief=out.prompt_tokens<=config.prefill_slice ? unsigned(out.generated.size()) : 0u;
             if (config.batch_decode && !visual && (lease.has_decode_peer(brief) ||
-                                                   (mixed_limit && cohorts.has_reader()))) {
+                                                   (engine.mixed_limit && engine.cohorts.has_reader()))) {
                 // Proposal storage is private to this request. Other members
                 // of the cohort may consume a shorter prefix or no draft.
                 auto& t=row.trial;
@@ -798,18 +750,18 @@ struct Runtime::Impl {
                 row.draw=draws(unsigned(history.size()-pos));
                 row.queued=Clock::now();
                 if (plan.summary.duplex) {
-                    cohorts.submit<duplex_min>(lanes,row,[&](detail::Rows batch,detail::Lanes::Turn& turn,bool stripe) {
+                    engine.cohorts.submit<duplex_min>(engine.lanes,row,[&](detail::Rows batch,detail::Lanes::Turn& turn,bool stripe) {
                         if (!stripe || std::any_of(batch.begin(),batch.end(),[](auto* r){return r->restore;})) {
                             turn.join();
-                            return decode(batch,turn.active);
+                            return engine.decode(batch,turn.active);
                         }
                         for (auto* r:batch) r->stats.scheduler_ms+=ms(r->queued);
-                        session.striped_decode(batch,turn,tokenizer);
+                        session.striped_decode(batch,turn,engine.tokenizer);
                     });
                 } else {
                     const auto mixed=out.mixed_decode_rows;
-                    cohorts.submit(lanes,row,[&](detail::Rows batch,auto& turn,detail::RequestRow* reader) {
-                        decode(batch,turn.active,reader);
+                    engine.cohorts.submit(engine.lanes,row,[&](detail::Rows batch,auto& turn,detail::RequestRow* reader) {
+                        engine.decode(batch,turn.active,reader);
                     });
                     if (out.mixed_decode_rows!=mixed && cancelled()) break;
                 }
@@ -834,14 +786,13 @@ struct Runtime::Impl {
             }
             const auto limit=use_history?depth.next():config.mtp;
             size_t proposals=visual?0:std::min<size_t>(limit,left-1);
-            bool copied=false,retrieved=false;
+            bool copied=false;
             if (!visual && config.lookup) {
                 const auto width=std::min<size_t>(config.lookup,left-1);
-                auto guess=lookup.propose(history,width,out.prompt_tokens,config.mtp!=0,progressive);
-                if (project && guess.empty()) {
-                    guess=project->propose(std::span<const int>(history).subspan(out.prompt_tokens),width);
-                    retrieved=!guess.empty();
-                }
+                auto guess=proposals_for_request.propose(history,width,config.mtp!=0,progressive,prepared);
+                // Accepted local predictions cost no extra model pass.
+                if (price && guess.empty())
+                    guess=prepared=engine.drafter.propose(session,schedule,history,left,true);
                 if (!guess.empty()) {
                     copied=true;
                     proposals=guess.size();
@@ -899,17 +850,14 @@ struct Runtime::Impl {
                     grammar.commit(id);
                     return id;
                 };
-                const unsigned accepted_before=out.accepted;
-                int kept=0;
-                while (kept<rows) {
-                    int id=choose(kept++);
+                const auto [kept,matches]=draft::verify_prefix(std::span(history).subspan(pos,rows),[&](int i) {
+                    int id=choose(i);
                     out.generated.push_back(id);
-                    if (kept==rows || id!=history[pos+kept]) break;
-                    ++out.accepted;
-                    out.lookup_accepted+=unsigned(kept)>native;
-                    if (tokenizer.is_stop(id)) break;
-                }
-                const auto hits=std::min(native,out.accepted-accepted_before);
+                    return id;
+                },[&](int id) { return engine.tokenizer.is_stop(id); });
+                const auto hits=std::min(native,unsigned(matches));
+                out.accepted+=matches;
+                out.lookup_accepted+=matches-hits;
                 out.confidence.record(confidence,native,hits);
                 if (kept!=rows) {
                     history.resize(pos+kept);
@@ -925,24 +873,34 @@ struct Runtime::Impl {
                 // Even when all guesses were trimmed, MTP has consumed the
                 // first shifted pair. Do not append it again in accept().
                 session.accept(history,kept,drafted,progressive && copied);
+                if (!prepared.empty())
+                    schedule.observe(pos,matches,kept,price?ms(block_start):0);
+                else if (price && !copied) schedule.fallback(ms(block_start),kept);
                 if (drafted && config.adaptive_mtp)
                     out.draft_cost.record(issued,native,hits,ms(started),confidence);
-                if (retrieved) {
-                    project->observe(unsigned(proposals),unsigned(kept));
-                    lookup.pause();
-                } else if (copied) lookup.observe(history,std::span(out.generated).last(kept));
+                if (copied) proposals_for_request.observe(history,std::span(out.generated).last(kept));
                 else if (use_history && !visual) depth.observe(unsigned(proposals),kept);
             });
         }
+        if (schedule.batches)
+            std::fprintf(stderr,"DFlash2 batches=%u proposed=%u accepted=%u committed=%u discarded=%u"
+                         " parallel_ms=%.3f native_tokens=%u native_ms=%.3f pauses=%u estimated_saved_ms=%.3f\n",
+                         schedule.batches,schedule.proposed,schedule.accepted,schedule.committed,
+                         schedule.proposed+schedule.batches-schedule.committed,schedule.parallel_ms,
+                         schedule.native_tokens,schedule.native_ms,schedule.pauses,schedule.saved_ms);
+    }
+
+    bool finish(const auto& cancelled,const auto& turn) {
+        auto* project=cb.project_draft;
         if (cache && config.history_repair && out.reason=="stop" && !r.messages.empty() &&
             r.effort==Effort::off && !row.restore) {
             const auto begin=Clock::now();
-            prepare_history(row,history,cancelled,turn);
+            engine.prepare_history(row,history,cancelled,turn);
             out.history_repair_ms=ms(begin);
         }
         if (project && out.reason=="stop") {
             auto text=std::span<const int>(out.generated).first(out.generated.size()-1);
-            if (std::ranges::all_of(text,[&](int id) { return !tokenizer.text_bytes(id).empty(); }))
+            if (std::ranges::all_of(text,[&](int id) { return !engine.tokenizer.text_bytes(id).empty(); }))
                 project->stage(text);
         }
         if (!out.generated.empty()) out.decode_ms=ms(first);
@@ -953,11 +911,78 @@ struct Runtime::Impl {
                 saved.document=row.document;
             }
             out.document_prefix.retained_tokens=unsigned(saved.document);
-            commit.keep=true;
+            return true;
         }
-        return out;
+        return false;
+    }
+
+    bool execute() {
+        auto cancelled=[this] { return output.cancelled(); };
+        auto turn=[this](bool decode,auto&& work) { with_turn(decode,work); };
+        read_prompt(cancelled,turn);
+        generate_answer(cancelled,turn);
+        return finish(cancelled,turn);
     }
 };
+
+Completion Runtime::Impl::run(const Request& r,const Callbacks& cb,std::vector<int> history) {
+    health.require();
+    // Include peers still tokenizing. The queue owns all synchronization;
+    // this count only bounds the initial wait for a prompt that can fit.
+    struct Intake {
+        std::atomic<unsigned>& count;
+        explicit Intake(std::atomic<unsigned>& n):count(n) { count.fetch_add(1,std::memory_order_relaxed); }
+        ~Intake() { count.fetch_sub(1,std::memory_order_relaxed); }
+    } intake(callers);
+    JsonFilter grammar(tokenizer,r);
+    const bool constrained=grammar.active()!=nullptr;
+    Sampler sampler(r.sampling,grammar.active());
+    if (history.empty()) history=encode(tokenizer,r);
+    check_context(history.size(),r.max_tokens,config.context);
+    history.reserve(history.size()+r.max_tokens);
+    if (cb.on_input) cb.on_input(history);
+    auto images=find_images(r.messages,history);
+    const bool visual=!images.empty();
+    if (constrained && visual) throw std::invalid_argument("JSON output requires text input");
+    const bool cache=config.prefix_cache && !visual;
+    auto* project=cb.project_draft;
+    if (project && (cache || visual || config.parallel!=1 || !config.lookup || !config.mtp ||
+                    r.effort!=Effort::off || r.messages.empty() || !r.tools.empty() ||
+                    (r.sampling.temperature && r.sampling.top_k!=1)))
+        throw std::invalid_argument("Project draft unavailable for this request.");
+    static_assert(detail::KvPool::page==cuda::qsa_page_tokens);
+    Completion out;
+    out.prompt_tokens=unsigned(history.size());
+    auto start=Clock::now();
+    const unsigned need=config.kv_pool_tokens?detail::KvPool::pages(history.size()+r.max_tokens):0;
+    bool waiting=false;
+    auto waiting_cancelled=[&] {
+        if (!waiting && cb.on_kv_wait) cb.on_kv_wait(true);
+        waiting=true;
+        return cb.cancelled && cb.cancelled();
+    };
+    detail::Lanes::Lease lease(lanes,history,r.principal,need,waiting_cancelled,
+                               cache?&out.history_common_tokens:nullptr);
+    if (waiting && cb.on_kv_wait) cb.on_kv_wait(false);
+    if (need) {
+        out.kv_wait_ms=ms(start);
+        if (!lease) { out.reason="cancelled"; return out; }
+        out.kv_reserved_tokens=need*detail::KvPool::page;
+        out.kv_evicted_tokens=lease.evicted*detail::KvPool::page;
+    }
+    // An admission may have waited for a pooled page lease. Reject a
+    // retired runtime even if this request could use cached host logits.
+    health.require();
+    auto& saved=lease.history();
+    // Unless the step loop completes, leave no usable cursor. Image pads
+    // alone are not a cache identity, even if the text is unchanged.
+    detail::HistoryCommit commit{saved};
+    out.reason="length";
+    out.cached_tokens=cache?unsigned(lease.matched):0;
+    Sequence sequence{*this,r,cb,lease,history,images,grammar,sampler,out,start};
+    commit.keep=sequence.execute();
+    return out;
+}
 
 Runtime::Runtime(const Model& m,const Host& h,const Limits& l,const Request& r,const Callbacks& cb)
     : impl_(std::make_unique<Impl>(m,h,l,prepare_runtime(r),cb,Tokenizer(m.parts.front()))) {}
@@ -970,7 +995,11 @@ size_t Runtime::input_tokens(const Request& r) const {
 }
 
 size_t count_input_tokens(const Model& m,const Request& r) {
-    if (!r.ids.empty()) return r.ids.size();
+    if (!r.ids.empty()) {
+        validate_input(r);
+        check_ids(r.ids,vocab);
+        return r.ids.size();
+    }
     return encode(Tokenizer(m.parts.front()),r).size();
 }
 
@@ -986,9 +1015,13 @@ Completion generate(const Model& m,const Host& h,const Limits& l,const Request& 
     // plans before admission and never sizes its cache from its first client.
     auto config=prepare_runtime(r);
     std::optional<Tokenizer> tok;
-    if (!r.plan_only || (r.projection_cache && (!r.prompt.empty() || !r.messages.empty()))) {
+    if (r.plan_only && !r.ids.empty()) {
+        check_context(count_input_tokens(m,r),r.max_tokens,config.context);
+    } else if (!r.plan_only || (r.projection_cache && (!r.prompt.empty() || !r.messages.empty()))) {
         config.ids=encode(tok.emplace(m.parts.front()),r);
         check_context(config.ids.size(),r.max_tokens,config.context);
+    } else if (!r.prompt.empty() || !r.messages.empty()) {
+        validate_input(r);
     }
     auto plan=resolve(m,h,l,config);
     if (r.plan_only) {

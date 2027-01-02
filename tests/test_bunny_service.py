@@ -29,6 +29,7 @@ class ServiceTest(unittest.TestCase):
     def test_mapped_adaptive_requires_engine_support_before_planning(self):
         session = object.__new__(bunny.Session)
         session.command = ["ae", "serve"]
+        session.features = None
         profile = "v2:codec=mapped,cpu_experts=4,lookup=0,mtp=auto"
         with patch.object(session, "invoke", return_value=SimpleNamespace(stdout=b"old engine")) as run:
             with self.assertRaisesRegex(RuntimeError, "qwen-stream-boost"):
@@ -248,6 +249,7 @@ class ServiceTest(unittest.TestCase):
         first["handoff_bytes"] = 0
         self.assertIsNone(bunny_service.balanced_prefix(row))
 
+    @patch.dict("os.environ", CUDA_VISIBLE_DEVICES="0,1,2,3")
     def test_subset_binds_both_gpu_caps_by_id(self):
         devices = [{"gpu": 0, "pci": "03:00.0"}, {"gpu": 1, "pci": "01:00.0"}]
         with tempfile.TemporaryDirectory() as temp, patch.object(bunny.Session, "invoke") as invoke, \
@@ -259,8 +261,10 @@ class ServiceTest(unittest.TestCase):
                                 ram_mib=64, cores=2, pinned_mib=4, reserve_mib=1, context=49152,
                                 max_tokens=1792, parallel=1, kv_pool_tokens=0)
             invoke.side_effect = [SimpleNamespace(stdout=b"stub"),
-                                  SimpleNamespace(stdout=json.dumps({"devices": devices}).encode())]
+                                  SimpleNamespace(stdout=json.dumps({"devices": devices, "features": ["qwen-stream-boost"]}).encode())]
             session = bunny.Session(a)
+            self.assertTrue(session.stream_boost)
+            self.assertEqual(invoke.call_count, 2)
         self.assertEqual(session.env["CUDA_VISIBLE_DEVICES"], "3,0")
         self.assertEqual(session.options[-4:], ["--gpu", "1", "--vram-mib", "8"])
         self.assertEqual(session.scope["limits"]["helper_gpu"], 0)

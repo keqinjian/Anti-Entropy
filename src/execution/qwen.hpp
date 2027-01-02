@@ -218,6 +218,7 @@ struct Plan {
     uint64_t kv_pool_bytes=0, attention_scratch_bytes=0, projection_cache_bytes=0;
     uint64_t hc_verify_bytes=0; // Included in the projection cache.
     uint64_t iq_lift_bytes=0,iq_mma_bytes=0,q5_verify_bytes=0;
+    uint64_t dflash_reserve=0;
     uint64_t measured_prefill_bytes=0;
     double saved_window_us=0, saved_verify_us=0;
     uint64_t winner_bytes=0;    // Also included in the projection cache.
@@ -234,7 +235,7 @@ struct Plan {
     bool kv_prefix8=false, kv_prefix16=false;
     unsigned kv_replica_begin=0, kv_replica_end=0; // Second physical copy, in KV-bank ordinals.
     unsigned kv_capacity=0; // Physical positions across lanes, or context for unpadded banks.
-    uint64_t expert_cache_bytes=0, expert_full_bytes=0;
+    uint64_t expert_cache_bytes=0, expert_full_bytes=0, expert_work_bytes=0;
     KvStorage kv_storage(unsigned layer) const {
         if (layer>=kv_layers-kv_i8_layers) return kv_prefix8 ? KvStorage::prefix8 : KvStorage::i8;
         if (layer<kv_layers-kv_i8_layers-kv_half_layers) return KvStorage::f32;

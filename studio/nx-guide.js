@@ -117,13 +117,13 @@ const nxGuide = (() => {
             chosen || fmt.tokens(c.context) + ' · ' + c.parallel + ' 路', nxDeploy.current(s) ? fmt.mem(s.plan.vram_bytes) : '待核算', '本机服务'];
         const previous = page > 1 ? button('back','上一步',false,nx.busy()) : '';
         const message = !valid && checked?.message;
-        const problem = page === 2 && !count ? '至少选择一张显卡才能继续。' : page === 3 ? nxOpt.problem(s,c) : message;
+        const problem = page === 2 ? nxOpt.gpuIssue(s,c) : page === 3 ? nxOpt.problem(s,c) : message;
         const summary = page === 1 ? '核对分片、文件头与已支持的模型布局。' :
             page === 2 ? (count ? '主卡 · ' + primary(s,c) : '') : page === 3 ? (chosen ? '已填入 · ' + chosen : '预览后仍可调整') :
             tier + ' · ' + fmt.tokens(c.context) + ' 上下文 · ' + c.parallel + ' 路';
         const actions = [
             button('check', nx.busy() ? '正在处理…' : '检查权重并继续',true,nx.busy() || !c.weights),
-            button('budget','配置预算',true,nx.busy() || !count),
+            button('budget','配置预算',true,nx.busy() || !!problem),
             html`${recommended ? button('compare',firstMeasure ? '测量并推荐' : count > 1 ? '比较推荐方案' : '比较三档推荐',!chosen,nx.busy()) : ''}
                 ${button('preview', '预览预算',!recommended || chosen,nx.busy() || !!problem)}`,
             html`${button('start',quick ? '直接启动' : '启动服务',!quick,$('dp-start').disabled)}
@@ -176,8 +176,10 @@ const nxGuide = (() => {
     function render(s) {
         help.hidden = !s;
         const deploy = nx.view === 'deploy', runtime = nx.view === 'runtime';
+        if (s && selected && selected.inventory !== nxDeploy.inventoryKey(s)) selected = null;
         if (s && page === 5 && nxFacts.canStart(s)) { page = 0; receipt = null; }
         if (s && page === 4 && !nxDeploy.current(s)) page = 3;
+        if (s && page === 3 && nxOpt.gpuIssue(s,nxDeploy.base(s))) page = 2;
         const focus = s && !hidden && deploy && page > 0 && page < 5 &&
             (nxFacts.canStart(s) || (page === 4 && s.task?.action === 'start' && nx.busy()));
         if (focus) main.dataset.setup = ['','model','cards','budget','plan'][page];
@@ -205,7 +207,7 @@ const nxGuide = (() => {
             return move(2);
         }
         nx.act('check_weights',{weights:path}, task => {
-            if (page !== 1 || nx.view !== 'deploy' || hidden || path !== nxDeploy.base(nx.state).weights) return;
+            if (!nx.state || page !== 1 || nx.view !== 'deploy' || hidden || path !== nxDeploy.base(nx.state).weights) return;
             report = {path,...(task.status === 'done' ? task.result : {message:task.message})};
             if (report.status === 'ok') {
                 if (report.model_id === nxOpt.FLASH) {
@@ -236,7 +238,7 @@ const nxGuide = (() => {
         const config = nxDeploy.base(nx.state);
         // The native recommendation canonicalizes the checked path on Windows.
         if (report && report.path === originalPath) report.path = config.weights;
-        selected = {name,path:config.weights,key:nxDeploy.key(config)};
+        selected = {name, path:config.weights, inventory:nxDeploy.inventoryKey(nx.state), key:nxDeploy.key(config)};
         render(nx.state);
         $('ng-actions').querySelector('[data-go="preview"]').focus();
         return true;

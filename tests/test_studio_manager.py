@@ -79,6 +79,71 @@ class StudioManagerTest(unittest.TestCase):
             self.app.refresh()
             self.assertNotIn("gpu_filter", [d["code"] for d in self.app.snapshot()["diagnostics"]])
 
+    def test_ordinary_refresh_preserves_physical_grants_not_ordinals(self):
+        large = dict(GPU, vram_bytes=24 << 30, uuid="A")
+        small = dict(GPU, gpu=1, pci="01:00.0", uuid="B")
+        moved = [dict(small, gpu=0), dict(large, gpu=1)]
+        with patch.object(native, "inventory", side_effect=[
+                ("fixture +server", cards, HOST) for cards in ([large, small], moved, [moved[0]])]):
+            app = studio_server.Studio(self.ae, self.root)
+            before = app.snapshot()["devices"][0]
+            self.assertNotIn("uuid", before)
+            old = app.config
+            app.refresh()
+            self.assertEqual(app.config["gpus"], [dict(gpu=1, vram_mib=24320)])
+            self.assertEqual(app.snapshot()["devices"][1]["identity"], before["identity"])
+            with self.assertRaises(native.Error) as err:
+                native.configuration(old, HOST, moved, require_weights=False)
+            self.assertEqual(err.exception.code, "invalid_budget")
+            app.refresh()
+            self.assertEqual(app.config["gpus"], [])
+            self.assertIn("gpu_changed", [n["code"] for n in app.notes])
+
+    def test_failed_probe_keeps_grants_for_retry_but_invalidates_preview(self):
+        self.app.config["gpus"][0]["vram_mib"] = 4321
+        self.app.plan = MIXED
+        with patch.object(native, "inventory", side_effect=[
+                TimeoutError("timeout"),
+                ("fixture +cuda +server", [], dict(HOST, cuda="initialization error")),
+                ("fixture +cuda +server", [GPU], HOST)]):
+            for _ in range(2):
+                self.act("refresh", error="inventory_stale")
+                self.assertIsNone(self.app.plan)
+                self.assertTrue(self.app.snapshot()["capabilities"]["inventory_error"])
+                self.act("plan", error="inventory_stale", config=self.config)
+            self.act("refresh")
+        self.assertNotIn("inventory_error", self.app.caps)
+        self.assertEqual(self.app.config["gpus"], [dict(gpu=0, vram_mib=4321)])
+
+    def test_first_successful_probe_selects_a_card_but_replacement_needs_consent(self):
+        cards = [dict(GPU, uuid="A"), dict(GPU, uuid="B")]
+        with patch.object(native, "inventory", side_effect=[
+                ("fixture +server", ds, HOST) for ds in ([], [cards[0]], [cards[1]], [cards[1]])]):
+            app = studio_server.Studio(self.ae, self.root, str(self.weights))
+            app.refresh()
+            self.assertEqual(app.config["gpus"], self.config["gpus"])
+            app.store.save("local", app.config, native.QWEN, app.devices)
+            app.refresh()
+            app.refresh()
+            self.assertFalse(app.config["gpus"])
+            self.assertFalse(app.store.load("local", app.devices)[0]["gpus"])
+            self.assertNotIn("uuid", str(app.store.catalog()))
+
+    def test_native_capability_veto_survives_legacy_sm_fallback(self):
+        self.assertEqual(native.qwen_boost_mode(self.config, [GPU]), "guarded")
+        card = dict(GPU, capabilities=dict(qwen_boost=None, flash_boost=None, prefill_helpers=[]))
+        self.assertIsNone(native.qwen_boost_mode(self.config, [card]))
+
+    def test_losing_prefill_helper_leaves_editable_options(self):
+        opts = dict(model_id=native.QWEN, prefill_helper=True, split=16, window=1024,
+                    matmul="staged", mtp="auto")
+        config = dict(self.config, inference=opts)
+        recovered = native.unbind_devices(config, [])
+        self.assertEqual(native.normalize(recovered), recovered)
+        self.assertNotIn("prefill_helper", recovered["inference"])
+        self.assertEqual(recovered["inference"]["mtp"], "auto")
+        self.assertEqual(config["inference"]["split"], 16)
+
     def test_widen_desktop_visibility_preserves_physical_grants(self):
         cards = [dict(GPU, pci="01:00.0"), dict(GPU, gpu=1)]
         with patch.dict(studio_server.os.environ, CUDA_VISIBLE_DEVICES="1"), \
@@ -175,6 +240,18 @@ class StudioManagerTest(unittest.TestCase):
         with patch.object(native, "inventory", return_value=("fixture +server", [dict(GPU, pci="03:00.0")], HOST)):
             self.app.refresh()
         self.assertEqual(self.app.config["kv_format"], "f32")
+
+    def test_start_rechecks_binding_before_acquiring_gpu(self):
+        self.app.devices = [dict(GPU, uuid="expected")]
+        self.probe.return_value = (self.app.devices, HELP)
+        self.act("plan", config=self.config)
+        with patch.object(native, "run") as query:
+            query.return_value.stdout = json.dumps(dict(devices=[dict(GPU, uuid="replacement")]))
+            self.act("start", config=self.config, error="device_changed")
+            query.assert_called_once_with([self.ae, "devices"])
+        self.service.assert_not_called()
+        self.assertIsNone(self.app.plan)
+        self.assertIsNone(self.app.command)
 
     def test_flash_mixed_pair_keeps_kv_in_both_layouts(self):
         self.app.devices = [GPU, dict(GPU, gpu=1, pci="03:00.0", sm=70)]

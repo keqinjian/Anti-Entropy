@@ -2,6 +2,8 @@
 #include "execution/draft_index.hpp"
 #include "execution/json_filter.hpp"
 #include "execution/lanes.hpp"
+#include "execution/request_io.hpp"
+#include "execution/verified_prefix.hpp"
 #include <algorithm>
 #include <chrono>
 #include <stdexcept>
@@ -90,16 +92,12 @@ std::vector<int> chat(const qwen::Tokenizer& tok, const Request& r, unsigned* ch
 }
 
 std::vector<int> encode(const qwen::Tokenizer& tok, const Request& r, unsigned* checkpoint = nullptr) {
-    if (int(!r.messages.empty()) + int(!r.ids.empty()) + int(!r.prompt.empty()) != 1)
-        throw std::invalid_argument("supply exactly one prompt, message history or token list");
+    qwen::validate_input(r);
     if (!r.tools.empty()) throw std::invalid_argument("Bonsai tool templates are not enabled");
     if (r.effort != qwen::Effort::off && r.effort != qwen::Effort::high)
         throw std::invalid_argument("Bonsai supports effort off or high");
-    if (r.plain && !r.messages.empty()) throw std::invalid_argument("plain mode requires a prompt");
-    if ((r.plain || !r.ids.empty()) && r.effort != qwen::Effort::off)
-        throw std::invalid_argument("effort only applies to chat");
     auto ids = !r.ids.empty() ? r.ids : r.plain ? tok.encode(r.prompt) : chat(tok, r, checkpoint);
-    for (int id : ids) if (unsigned(id) >= vocab) throw std::invalid_argument("invalid token id");
+    qwen::check_ids(ids,vocab);
     return ids;
 }
 } // namespace
@@ -140,13 +138,10 @@ struct Runtime::Impl {
         const bool cache = settings.prefix_cache;
         const bool device_draw = !cb.on_sample && !force_cpu && !r.cpu_sampling && !grammar.active()
                                  && !r.sampling.host_selection();
-        struct Commit {
-            qwen::detail::History& saved;
-            bool keep = false;
-            ~Commit() { if (!keep) saved.invalidate(); }
-        } commit{saved};
+        qwen::detail::HistoryCommit commit{saved};
 
         Completion result;
+        qwen::OutputCursor output{tokenizer, result, cb};
         result.reason = "length";
         result.prompt_tokens = unsigned(history.size());
         result.cached_tokens = cache ? unsigned(lease.matched) : 0;
@@ -169,17 +164,11 @@ struct Runtime::Impl {
                 first = Clock::now();
                 result.first_ms = ms(start);
             }
-            if (tokenizer.is_stop(id)) { result.reason = "stop"; return false; }
-            if (cb.emit) cb.emit(tokenizer.decode(id));
-            if (result.generated.size() == r.max_tokens) return false;
+            if (!output.flush(r.max_tokens)) return false;
             history.push_back(id);
             return true;
         };
-        while (true) {
-            if (cb.cancelled && cb.cancelled()) {
-                result.reason = "cancelled";
-                break;
-            }
+        while (!output.cancelled()) {
             const bool prompt = result.generated.empty();
             // Exact retries get the cached first token immediately. Only
             // if generation continues, replay the small suffix from the
@@ -220,7 +209,6 @@ struct Runtime::Impl {
                         if (cost && short_auto && requested == 2 && !cost->extend(1, confidence)) trial = trial.first(2);
                         const int rows = engine.verify(int(pos), trial, drafted, draw, sampler, scores,
                                                        target.data(), confidence, cost);
-                        const auto accepted_before = result.accepted;
                         const int guesses = rows - 1;
                         result.note_verification(rows);
                         if (drafted) result.drafted += guesses;
@@ -229,38 +217,32 @@ struct Runtime::Impl {
                             ++result.lookup_batches;
                             result.lookup_proposed += guesses;
                         }
-                        while (kept < rows) {
-                            int& token = target[kept];
+                        const auto prefix = draft::verify_prefix(trial.first(rows), [&](int i) {
+                            int& token = target[i];
                             if (scores) {
-                                auto row = std::span(*scores).subspan(kept * vocab, vocab);
+                                auto row = std::span(*scores).subspan(i * vocab, vocab);
                                 token = sampler.sample(row);
                                 if (cb.on_sample) cb.on_sample(row, token);
                             } else {
                                 if (token < 0) throw std::domain_error("invalid Bonsai verification logit");
                                 sampler.commit_draw();
                             }
-                            ++kept;
-                            if (kept == rows || token != path[kept]) break;
-                            ++result.accepted;
-                            result.lookup_accepted += !drafted;
-                            if (tokenizer.is_stop(token)) break;
-                        }
-                        result.confidence.record(confidence, guesses, result.accepted-accepted_before);
+                            return token;
+                        }, [&](int id) { return tokenizer.is_stop(id); });
+                        kept = prefix.kept;
+                        result.accepted += prefix.matches;
+                        if (!drafted) result.lookup_accepted += prefix.matches;
+                        result.confidence.record(confidence, guesses, prefix.matches);
                         engine.accept(rows, kept, drafted);
                         if (drafted && settings.adaptive_mtp)
-                            result.draft_cost.record(guesses, guesses, result.accepted-accepted_before, ms(started), confidence);
+                            result.draft_cost.record(guesses, guesses, prefix.matches, ms(started), confidence);
                         if (!drafted) lookup.observe(history, std::span(target).first(kept));
                         pos += kept;
                         if (kept != rows) result.repaired += kept;
                         if (short_auto && drafted) depth.observe(guesses, kept);
                     }
                     bool more = true;
-                    for (int i = 0; i < kept && more; ++i) {
-                        if (cb.cancelled && cb.cancelled()) {
-                            result.reason = "cancelled";
-                            more = false;
-                        } else more = emit(target[i]);
-                    }
+                    for (int i = 0; i < kept && more; ++i) more = emit(target[i]);
                     if (!more) break;
                     continue;
                 }
@@ -309,9 +291,7 @@ struct Runtime::Impl {
                 pos += row.count;
                 if (prompt) {
                     if (cb.on_prefill) cb.on_prefill(history.size(), result.cached_tokens, pos);
-                    auto& chunks = result.prefill_chunks;
-                    if (chunks.empty() || chunks.back().first != row.count) chunks.emplace_back(row.count, 1);
-                    else ++chunks.back().second;
+                    result.note_prefill(row.count);
                 }
                 if (!row.complete()) continue;
                 if (prompt && cache) {

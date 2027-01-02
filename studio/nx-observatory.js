@@ -42,19 +42,19 @@ const nxObservatory = (() => {
         return {...c, goal:'balanced', parallel:1, context:8192, max_tokens:512, kv_pool_tokens:0,
             kv_format:'f32', codec_policy:'baseline', inference:keep ? v : {}};
     }
-    const canRestore = s => previous?.key === nxDeploy.key(s.config) && idle(s) && nxDeploy.clean(s);
+    const canRestore = s => previous?.key === nxDeploy.setupKey(s) && idle(s) && nxDeploy.clean(s);
     function prepare(s, restore) {
         const config = restore ? previous?.config : standard(s.config);
         const allowed = state => active(state) && !nx.busy() && (restore ? canRestore(state) : !setupIssue(state));
         if (!config || !allowed(s)) return;
-        const before = nxDeploy.key(s.config), after = nxDeploy.key(config);
+        const before = nxDeploy.setupKey(s), after = nxDeploy.setupKey(s,config);
         const cuts = config.inference?.stage_cuts;
         const message = restore ? '用整备前的配置重新预览部署预算。' :
             '保留权重和硬件预算，切换到均衡、单路、8K 上下文、严格计算和 FP32 历史。关闭共享 KV 池，生成上限设为 512。' +
             (cuts ? '保留当前分层切点。' : '推理参数恢复默认。') + '预览后由你启动跑分。';
         nx.confirm(restore ? '恢复原配置' : '预览标准配置', message, '确认预览', () => {
             const now = nx.state;
-            if (!allowed(now) || before !== nxDeploy.key(now.config)) return;
+            if (!allowed(now) || before !== nxDeploy.setupKey(now)) return;
             if (!restore && before !== after) previous = {key:after, config:s.config};
             nxDeploy.preview(config);
         });
@@ -64,7 +64,7 @@ const nxObservatory = (() => {
         if (!ready(s) || nx.busy()) return;
         nx.confirm('开始标准跑分', '缺少标定时会自动测量。核验官方两片权重的 SHA-256 后，临时服务将占用所选显卡，预热并运行两道固定题，不读取你的对话。结果只保存在本机。', '开始跑分', () => {
             const now = nx.state;
-            if (active(now) && !nx.busy() && ready(now) && nxDeploy.key(now.config) === nxDeploy.key(s.config))
+            if (active(now) && !nx.busy() && ready(now) && nxDeploy.setupKey(now) === nxDeploy.setupKey(s))
                 nx.act('benchmark', {config:now.config});
         });
     }
@@ -222,7 +222,7 @@ const nxObservatory = (() => {
     function render(s) {
         $('tn-benchmark').hidden = !active(s);
         if (!active(s)) return;
-        if (previous && !nx.busy() && previous.key !== nxDeploy.key(s.config)) previous = null;
+        if (previous && !nx.busy() && previous.key !== nxDeploy.setupKey(s)) previous = null;
         write('obs-score',score(s));
         write('obs-status',s.community.enabled ? '已启用' : '已关闭');
         write('obs-catalog',community(s));

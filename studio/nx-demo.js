@@ -7,9 +7,10 @@ window.nxDemo = (() => {
     let seq = 1000, port = 18080, incarnation = 0;
     const id = p => `${p}-${(++seq).toString(16)}${Math.random().toString(16).slice(2, 8)}`;
     const now = () => performance.now();
+    const capabilities = {qwen_boost:'guarded', flash_boost:'primary', prefill_helpers:[89,70]};
     const devices = [
-        {gpu:0, name:'NVIDIA GeForce RTX 4090', pci:'0000:01:00.0', sm:89, vram_bytes:24 * GiB, free_bytes:22.6 * GiB},
-        {gpu:1, name:'NVIDIA GeForce RTX 4080 SUPER', pci:'0000:04:00.0', sm:89, vram_bytes:16 * GiB, free_bytes:15.1 * GiB},
+        {gpu:0, name:'NVIDIA GeForce RTX 4090', pci:'0000:01:00.0', sm:89, capabilities, vram_bytes:24 * GiB, free_bytes:22.6 * GiB},
+        {gpu:1, name:'NVIDIA GeForce RTX 4080 SUPER', pci:'0000:04:00.0', sm:89, capabilities, vram_bytes:16 * GiB, free_bytes:15.1 * GiB},
     ];
     const caps = {engine:'ae 0.1.0-demo +server +cublas', server:true, bunny:true, bunny_v2:true, bunny_named:true, model_id:'qwen4-35b-a3b',
         pick_weights:true, kv_formats:['f32','adaptive'], goals:['balanced','decode','ttft','prefill','throughput'],

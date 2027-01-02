@@ -101,6 +101,12 @@ struct Layout {
     bool volta_decode(int sm) const {
         return sm==70 && (q6x4 || mixed) && !slots && resident==segment.end;
     }
+    // SM86 benefits from overlapping the shared expert and verifying
+    // the first draft early, including when routed weights live on host.
+    bool ampere_overlap(int sm,const Request& req) const {
+        return sm==86 && req.parallel==1 && stream_boost(req.matmul) &&
+               (mixed || map_bytes) && !req.prefill_helper;
+    }
     bool volta_stream(int sm,MatmulMode mode,const char* option) const {
         return sm==70 && slots && stream_boost(mode,option);
     }

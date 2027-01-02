@@ -1,7 +1,6 @@
 #pragma once
 
 #include "execution/qwen.hpp"
-#include <algorithm>
 #include <array>
 #include <string_view>
 
@@ -17,15 +16,7 @@ inline constexpr unsigned iq_min_rows=512;
 
 // Device capability is preliminary. Placement can narrow the requested
 // window or leave the IQ bank unpacked, so check the actual plan as well.
-inline bool iq_devices(const Host& h,const Limits& l) {
-    bool fast=false;
-    for (int id:l.gpus) {
-        const auto gpu=std::ranges::find(h.devices,id,&Device::ordinal);
-        if (gpu==h.devices.end() || gpu->sm<70) return false;
-        fast|=gpu->sm>=80;
-    }
-    return fast;
-}
+bool iq_devices(const Host&,const Limits&);
 inline bool iq_placement(const qwen::Plan& p) {
     return p.flash_packed_experts && p.window>=iq_min_rows;
 }

@@ -8,6 +8,12 @@ namespace ae::server::detail {
 using Json = nlohmann::json;
 enum class Api { chat, responses };
 
+// API compatibility spellings. Templates and request receipts use canonical names.
+struct EffortAlias { const char* name; qwen::Effort value; };
+inline constexpr EffortAlias effort_aliases[] = {
+    {"none", qwen::Effort::off}, {"medium", qwen::Effort::high}, {"max", qwen::Effort::xhigh}
+};
+
 struct Error {
     int status;
     std::string code, message;

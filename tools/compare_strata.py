@@ -3,13 +3,14 @@ import argparse
 import json
 import os
 import re
-import shutil
 from pathlib import Path
 import subprocess
 import threading
 import time
 
-from compare_engines import MATMUL_MODES, compare_samples, elapsed, identity, sha, prepare_review, review_options, review_result
+from compare_engines import (GPU_HELP, MATMUL_MODES, compare_samples, comparison_device, elapsed,
+                             identity, prepare_review, review_options, review_result, sha)
+from gguf_files import model_files
 from local_service import check_benchmark_host
 
 clock = time.perf_counter
@@ -146,7 +147,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("ae", "strata", "data", "out"):
         parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--gpu", type=int, required=True, help="CUDA PCI-order index")
+    parser.add_argument("--gpu", type=int, required=True, help=GPU_HELP)
     parser.add_argument("--context", type=int, default=2048)
     parser.add_argument("--matmul", choices=MATMUL_MODES)
     parser.add_argument("--projection-cache-mib", help="AE projection cache cap per GPU (MiB or auto)")
@@ -166,22 +167,8 @@ def main():
         parser.error("--depth requires --mtp")
     if a.cores < 2:
         parser.error("Strata requires at least one pool worker and one host thread")
-    env = {k: v for k, v in os.environ.items() if not k.startswith("STRATA_")}
-    env.update(CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=str(a.gpu),
-               OMP_NUM_THREADS=str(a.cores))
-    check_benchmark_host()
-    host = json.loads(subprocess.check_output([a.ae, "devices"], env=env, timeout=30))
-    if len(host["devices"]) != 1:
-        raise RuntimeError("expected one CUDA device")
-    print(host["devices"][0], flush=True)
-    if smi := shutil.which("nvidia-smi"):
-        check_benchmark_host()
-        version = subprocess.run([smi, "--id=" + host["devices"][0]["pci"],
-                                  "--query-gpu=driver_version", "--format=csv,noheader"],
-                                 env=env, capture_output=True, timeout=10)
-        if not version.returncode:
-            host["driver"] = version.stdout.decode().strip()
-    shards = sorted((a.data / "weights").glob("*.gguf"))
+    env, host, pci_index = comparison_device(a, omit="STRATA_")
+    shards = model_files(a.data / "weights")
     pack = a.data / "pack"
     conversions = json.loads((pack / "conversions.json").read_text(encoding="utf8"))
     if len(shards) != 2 or conversions["source_shards"] != [
@@ -191,7 +178,7 @@ def main():
     report = dict(format="ae.compare.strata.v1", status="different-contract",
                   protocol="Fresh processes, first request, engines keep internal warmups. AE CLI timings, Strata GEN wire "
                            "first token and subsequent T events. Strata FP16 KV and pack conversions.",
-                  host=host, gpu_pci_index=a.gpu, ae_matmul=a.matmul or 'strict', cores=a.cores, context=a.context, window=a.window,
+                  host=host, gpu_pci_index=pci_index, ae_matmul=a.matmul or 'strict', cores=a.cores, context=a.context, window=a.window,
                   weights=[identity(p) for p in shards], programs=[identity(p, True) for p in (a.ae, a.strata)],
                   pack=[identity(pack / n) for n in ("index.txt", "dense.bin", "conversions.json", "native_experts.txt")],
                   pack_rounded_tensors=len(changed), pack_max_abs_err=max((r["max_abs_err"] for r in changed), default=0),

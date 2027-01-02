@@ -9,9 +9,9 @@
 
 namespace ae::flash::quant {
 using Byte=std::uint8_t;
-using ternary::detail::read16;
+using fp16::read16;
 
-inline float scale(const Byte* p) { return ternary::detail::scale(read16(p)); }
+inline float scale(const Byte* p) { return fp16::scale(read16(p)); }
 inline int nibble(const Byte* p, int i) { return (p[i/2] >> (4*(i%2))) & 15; }
 
 template<std::size_t N>
@@ -78,7 +78,7 @@ inline void iq4_xs(const Byte* p, float* y) {
 inline void q2_0(const Byte* p, float* y) {
     const auto pair=ternary::unpack(ternary::Packing::Q2_0,p);
     for (int i=0; i<2; ++i) {
-        const float d=ternary::detail::scale(pair.scales[i]);
+        const float d=fp16::scale(pair.scales[i]);
         for (int j=0; j<64; ++j) y[64*i+j]=d*pair.symbols[64*i+j];
     }
 }
