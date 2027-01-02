@@ -5,8 +5,31 @@ from pathlib import Path
 
 if __package__:
     from .deadline_bench import INSPECT, compare, summarize
+    from .review_batch import SHORT
 else:
     from deadline_bench import INSPECT, compare, summarize
+    from review_batch import SHORT
+
+
+def review_schedule(report):
+    """The client launch policy is not part of the native options or input digest."""
+    delay = report['summary'].get('delay_after_first_ms')
+    rows = report['requests']
+    short = set(SHORT) & rows.keys()
+    json_object = report['summary'].get('json_object', False)
+    if delay is None:
+        if short:
+            return None  # Mixed report without trigger evidence.
+    elif type(delay) is not int or delay < 0 or short != set(SHORT) or type(json_object) is not bool:
+        return None
+    # Mixed short requests are triggered by observed first text. Their absolute
+    # scheduled timestamps depend on engine speed, unlike the review offsets.
+    offsets = tuple((name, row.get('scheduled_ms')) for name, row in sorted(rows.items())
+                    if delay is None or name not in SHORT)
+    if not offsets or any(type(ms) not in (int, float) or not 0 <= ms < float('inf')
+                          for _, ms in offsets):
+        return None
+    return delay, json_object if delay is not None else False, offsets
 
 
 def check(paths, mode):
@@ -32,6 +55,9 @@ def check(paths, mode):
         fields = (*limits, 'cold_max_gap_ms', 'main_ms', 'main_p95_ms', 'main_gap_ms',
                   'live_first_ms', 'refill_first_ms', 'wall_ms', 'max_start_lag_ms')
     elif mode == 'sync':
+        schedule = review_schedule(off)
+        details['same_schedule'] = schedule is not None and schedule == review_schedule(on)
+        same &= details['same_schedule']
         same &= off['scenario_sha256'] == on['scenario_sha256'] and off['answers'] == on['answers']
         same &= all(not s['failed'] and s['drained'] and s['balanced'] for s in (a, b))
         limits = dict(wall_ms=1)
