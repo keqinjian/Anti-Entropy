@@ -1,4 +1,8 @@
 #include <anti_entropy/engine.hpp>
+#include "flash/layers.hpp"
+#ifdef AE_CUDA
+#include "bonsai/runtime.hpp"
+#endif
 #include <array>
 #include <fstream>
 #include <iostream>
@@ -134,6 +138,35 @@ int main(int argc,char** argv) try {
     bonsai.parts.front().meta={{"general.architecture","qwen35"},{"qwen35.block_count","24"},
         {"prism.hadamard.version","2"}};
     deny_both(bonsai,l,r,"CPU inference requires Flash Next");
+    // Qwen4-only controls must not be silently accepted as Strict by
+    // either the common API or a direct backend entry point.
+    auto deny_boost=[&](const Request& request,std::string_view reason) {
+        deny_both(m,l,request,reason);
+        rejects([&]{flash::generate(m,h,l,request);},reason);
+        rejects([&]{flash::detail::plan(m,h,l,request);},reason);
+#ifdef AE_CUDA
+        auto gpu=l;
+        gpu.gpus={0};
+        gpu.caps={8*1024*MiB};
+        // Reject from the model planner before touching a GPU or tokenizer.
+        deny_both(bonsai,gpu,request,reason);
+        rejects([&]{ae::bonsai::generate(bonsai,h,gpu,request);},reason);
+        // Duet does not configure a new layout for the guest. Validate
+        // either lane before looking for a resident graph or GPU state.
+        flash::Runtime lazy(m,h,l);
+        for (unsigned lane:{0u,1u}) {
+            std::array<Request,2> pair{r,r};
+            pair[lane]=request;
+            rejects([&]{lazy.run_duet(pair);},reason);
+        }
+#endif
+    };
+    auto precision=r;
+    precision.fast_attention=true;
+    deny_boost(precision,"--boost-attention requires Qwen4 guarded Boost");
+    precision=r;
+    precision.boost_prefix=0;
+    deny_boost(precision,"--boost-prefix requires Qwen4 guarded Boost");
 #ifndef AE_CUDA
     auto gpu=l;
     gpu.gpus={0};

@@ -1,5 +1,6 @@
 #include "runtime_state.hpp"
 #include "execution/engine.hpp"
+#include "execution/boost_options.hpp"
 #include "execution/json_filter.hpp"
 #include "planner/device_caps.hpp"
 #include "chat.hpp"
@@ -47,6 +48,7 @@ CheckpointCapacity checkpoint_capacity(const qwen::Plan& p) {
 }
 
 void Runtime::Impl::configure(const qwen::Request& r,const qwen::Callbacks& cb) {
+    qwen::detail::require_default_boost_options(r);
     if (fixed && r.cpu_int8 && !layout.cpu_int8)
         throw std::invalid_argument("CPU INT8 must be enabled when loading Flash");
     if (!fixed) {

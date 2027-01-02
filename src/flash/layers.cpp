@@ -1,4 +1,5 @@
 #include "layers.hpp"
+#include "execution/boost_options.hpp"
 #include "matrix.hpp"
 #include "matrix_int8.hpp"
 #include "device.hpp"
@@ -667,6 +668,7 @@ std::size_t checkpoint_bytes(const qwen::Plan& p,unsigned position,unsigned comp
 
 qwen::Plan plan(const Model& model,const Host& host,const Limits& limits,const qwen::Request& req,
                 const Profile* prior,const DraftPack* draft) {
+    qwen::detail::require_default_boost_options(req);
     if (!limits.cores || limits.cores>host.cores) throw std::invalid_argument("unavailable Flash CPU cores");
     if (req.cpu_int8 && (!limits.gpus.empty() || req.matmul!=MatmulMode::strict))
         throw std::invalid_argument("Flash CPU INT8 requires CPU-only execution and no other matrix recipe");
