@@ -483,4 +483,49 @@ int main() {
             return 1;
         }
     }
+    // Q2_0 is used by the low-bit Down bank. Exercise different packed
+    // bytes, scales and output channels at real Down/Gate widths, including
+    // a misaligned source and a partial output-channel tile.
+    const auto& q2=*std::find_if(std::begin(codecs),std::end(codecs),
+        [](const Codec& c){return c.name=="Q2_0";});
+    constexpr std::uint16_t scales[]={0,0x8000,1,0x8001,0x03ff,0x83ff,0x3800,0xb400,0x7bff,0xfbff};
+    for (unsigned cols:{640u,2560u}) {
+        constexpr unsigned out=5;
+        const size_t stride=cols/q2.width*q2.bytes;
+        std::vector<Byte> storage(out*stride+1);
+        auto* packed=storage.data()+1;
+        for (size_t block=0;block<out*stride/18;++block) {
+            auto* p=packed+18*block;
+            const auto s=scales[block%std::size(scales)];
+            p[0]=Byte(s); p[1]=Byte(s>>8);
+            for (unsigned i=0;i<16;++i) p[2+i]=Byte(block*19+i*23);
+        }
+        for (unsigned rows:{1u,2u,3u,4u,7u,8u,16u}) {
+            std::vector<float> x(rows*cols), y(rows*out,-123.f), w(cols);
+            for (size_t i=0;i<x.size();++i) x[i]=float(int((i*29+i/13)%127)-63)/16;
+            const ae::flash::detail::Projection projection{q2,cols,out,packed};
+            projection.rows(1,out-1,rows,x.data(),y.data());
+            for (unsigned j=1;j<out-1;++j) {
+                // Independent packed-byte expansion; no shared Q2 decoder.
+                for (unsigned k=0;k<cols;k+=64) {
+                    const auto* p=packed+j*stride+(k/64)*18;
+                    const float d=scale(p);
+                    for (unsigned i=0;i<64;++i)
+                        w[k+i]=d*(int((p[2+i/4]>>(2*(i%4)))&3)-1);
+                }
+                for (unsigned row=0;row<rows;++row) {
+                    const auto ref=ae::flash::detail::dot(x.data()+row*cols,w.data(),cols);
+                    if (std::bit_cast<std::uint32_t>(y[row*out+j])!=std::bit_cast<std::uint32_t>(ref)) {
+                        std::cerr<<"Q2_0 tiled projection differs after dispatch\n";
+                        return 1;
+                    }
+                }
+            }
+            for (unsigned row=0;row<rows;++row)
+                if (y[row*out]!=-123.f || y[row*out+out-1]!=-123.f) {
+                    std::cerr<<"Q2_0 partial projection wrote outside its channel tile\n";
+                    return 1;
+                }
+        }
+    }
 }
