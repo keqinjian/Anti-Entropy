@@ -16,6 +16,8 @@ void norm4_half(float* h,const float* update,const float* low,const float* gamma
 // Spare blocks can warm the next projection while the RMS rows run.
 void norm4_packed(const float* h,const float* gamma,float* out,cudaStream_t,int n,
                   const void* next=nullptr,int bytes=0);
+void inject_norm4_packed(float* h,const float* update,const float* low,const float* gamma,float* out,
+                         cudaStream_t,int n,const void* next,int bytes);
 // Write the two halves of [n,4,E|H] directly. Each embedding is shared by
 // all four streams, while each hidden stream has independent RMS weights.
 void pair_hidden(const float* x,const float* gamma,float* pair,cudaStream_t,int n);

@@ -102,7 +102,7 @@ struct Layout {
     bool q6x4=false;
     uint64_t lift_gates=0,lift_down=0;
     uint64_t mma_gates=0, mma_bytes=0;
-    uint64_t plan_iq(const Model&,uint64_t room,const Request&,int sm,int device);
+    uint64_t plan_iq(const Model&,uint64_t room,const Request&,int sm,int device,bool parallel_draft);
     bool volta_decode(int sm) const {
         return sm==70 && (q6x4 || mixed) && !slots && resident==segment.end;
     }
@@ -177,7 +177,7 @@ struct PrefillSchedule {
     }
 };
 
-constexpr PrefillSchedule prefill_schedule(MatmulMode mode) {
+constexpr PrefillSchedule prefill_schedule(MatmulMode mode,int prefix=default_boost_prefix) {
     using enum cuda::RoutedMath;
     constexpr int never=blocks+1;
     switch (mode) {
@@ -195,11 +195,19 @@ constexpr PrefillSchedule prefill_schedule(MatmulMode mode) {
         // On short tiles the routed path already uses FP32. Give the
         // dense projections the same protection, regardless of cache size.
         case MatmulMode::tiled:
-        case MatmulMode::guarded:      return {1,16,i8x3,16,1024,true};
+        case MatmulMode::guarded:
+            // Even with no FP32 expert prefix, keep the first dense block
+            // in the prefix layout and use three digits in its experts.
+            if (!prefix) return {0,1,i8x3,1,1024,true};
+            return {1,prefix,i8x3,prefix,1024,true};
         case MatmulMode::strict:       return {never,never,fp32};
         case MatmulMode::flash_iq:     throw std::invalid_argument("flash-iq requires Flash Next");
     }
     throw std::invalid_argument("unknown prefill schedule");
+}
+
+inline PrefillSchedule prefill_schedule(const Request& req) {
+    return prefill_schedule(req.matmul,req.boost_prefix);
 }
 
 constexpr cuda::MatrixProfile prefill_math(MatmulMode mode,int layer=blocks) {
@@ -311,9 +319,9 @@ public:
 
     void read(int layer,int projection,int id,std::byte* dst,unsigned lane=0) const;
     void read_input(std::span<const int> ids,float* dst,int* tokens,cudaStream_t stream);
-    void enable_resident_tiles(cuda::Dense& dense);
+    void enable_resident_tiles(cuda::Dense& dense,int early);
     using Cancelled = LoadCancelled;
     Weights(const Model&,const Layout&,int gpu,const std::function<bool()>& cancelled,
-            const cuda::Dense* dense=nullptr,MatmulMode mode=MatmulMode::strict,bool tile_output=false);
+            const cuda::Dense* dense,const Request& req,bool tile_output=false);
 };
 }

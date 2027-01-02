@@ -201,6 +201,8 @@ void report_plan(const qwen::Plan& p,const qwen::Request& r,const Selection& sel
               << ",\"project_draft\":" << (selection.project_draft?"true":"false")
 #endif
               << ",\"matmul\":" << quote(p.cpu_int8 ? "cpu-int8" : matmul_name(p.matmul))
+              << ",\"boost_prefix\":" << (p.matmul==MatmulMode::guarded ? std::to_string(r.boost_prefix) : "null")
+              << ",\"boost_attention\":" << (p.matmul==MatmulMode::guarded ? quote(r.fast_attention ? "fast" : "default") : "null")
               << ",\"boost_matmul\":" << (boost ? quote(matmul_name(*boost)) : "null")
               << ",\"codec_policy\":" << quote(codec_policy_name(p.codec_policy))
               << ",\"handoff\":" << quote(codec::transfer_name(p.handoff));
@@ -489,6 +491,8 @@ int serve_model(std::chrono::steady_clock::time_point load_start,
     options.image_tokens=image_tokens;
     options.effort=settings.effort;
     options.matmul=settings.matmul;
+    options.boost_prefix=settings.boost_prefix;
+    options.fast_attention=settings.fast_attention;
     options.cpu_int8=settings.cpu_int8;
     options.sampling=settings.sampling;
     if (!reader.empty() && limits.cores<2) throw std::invalid_argument("the vision reader requires two CPU cores");
@@ -662,6 +666,9 @@ int run(const std::vector<std::string>& args) {
         std::cout << "ae run/serve --matmul strict|boost\n"
                      "  strict   Default. Keep the model's native precision policy.\n"
                      "  boost    Opt in to mixed prefill. Answers can change. Enables SGEMM.\n"
+                     "           --boost-prefix 0..16  Qwen4 guarded only. Shorter FP32 dense / three-digit expert prefix. Default 16.\n"
+                     "           0 also uses three digits for first-layer experts. The first dense layer remains protected.\n"
+                     "           --boost-attention fast  SM80+ guarded only. Tiled recurrence and transient FP16 sparse attention.\n"
                      "           Qwen4: one or two SM70+ GPUs. Guarded with SM70 or SM80+, staged otherwise.\n"
                      "           Staged helpers: 2-4 matching SM80+ GPUs, or an SM89 primary with SM70 peers (phase, window 4096).\n"
                      "           Check capabilities.prefill_helpers on the primary in ae devices. No CPU experts or mapped/adaptive codec.\n"
@@ -752,6 +759,7 @@ int run(const std::vector<std::string>& args) {
     bool cores_explicit=false;
     qwen::Request request;
     Selection selection;
+    std::optional<int> boost_prefix;
     int port=8080;
     std::string name;
     std::filesystem::path reader,mmproj;
@@ -832,6 +840,11 @@ int run(const std::vector<std::string>& args) {
         else if (key=="--disk-mib") limits.disk=mib();
         else if (key=="--cores") { limits.cores=number(value()); cores_explicit=true; }
         else if (key=="--goal" && execute) selection.goal=value();
+        else if (key=="--boost-attention" && execute) {
+            if (value()!="fast") throw std::invalid_argument("expected --boost-attention fast");
+            request.fast_attention=true;
+        }
+        else if (key=="--boost-prefix" && execute) boost_prefix=number<int>(value());
         else if (key=="--matmul" && execute) {
             if (!selection.matrix.empty()) throw std::invalid_argument("choose one --matmul mode");
             selection.matrix=value();
@@ -980,6 +993,13 @@ int run(const std::vector<std::string>& args) {
     if (execute) {
         if (limits.cores>host.cores) throw std::runtime_error("requested more physical cores than available");
         selection.resolve_math(request,model,host,limits);
+        if (request.fast_attention && request.matmul!=MatmulMode::guarded)
+            throw std::invalid_argument("--boost-attention requires Qwen4 guarded Boost");
+        if (boost_prefix) {
+            if (request.matmul!=MatmulMode::guarded)
+                throw std::invalid_argument("--boost-prefix requires Qwen4 guarded Boost");
+            request.boost_prefix=*boost_prefix;
+        }
         if (request.matmul!=MatmulMode::strict) {
 #ifdef AE_CUBLAS
             if (!request.sgemm || (request.matmul!=MatmulMode::flash_iq && features(model).id!="qwen4-35b-a3b"))

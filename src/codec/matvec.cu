@@ -520,11 +520,16 @@ void mix_q8_packed(const void* down, const void* up, const float* normal, float*
                    float* x, int rows, cudaStream_t stream, int n, int candidate, const void* panel, float* packed) {
     const bool short_hc = rows == 260 && (n == 2 || n == 3);
     const bool split_k = candidate == hc_candidate::split8 && (short_hc || (n == 8 && rows == 260));
-    if (rows == 260 && n >= 2 && n <= 4 && panel && packed && candidate == hc_candidate::automatic) {
+    const bool striped = candidate == hc_candidate::striped;
+    const bool shape = (n >= 2 && n <= 4) || (striped && n == 8);
+    if (rows == 260 && shape && panel && packed && (striped || candidate == hc_candidate::automatic)) {
         const auto* bank = static_cast<const hc_verify::Stripe*>(panel);
-        auto project = n == 2 ? hc_verify::down<2> : n == 3 ? hc_verify::down<3> : hc_verify::down<4>;
-        project<<<rows, dim3(32, n + 1), 0, stream>>>(bank, reinterpret_cast<const float4*>(normal), low, packed);
-        auto mix = n == 2 ? hc_verify::up<2> : n == 3 ? hc_verify::up<3> : hc_verify::up<4>;
+        auto project = striped ? (n == 2 ? hc_verify::parallel_down<2,4> : n == 3 ? hc_verify::parallel_down<3,4> :
+                                  n == 4 ? hc_verify::parallel_down<4,4> : hc_verify::parallel_down<8,2>)
+                               : (n == 2 ? hc_verify::down<2> : n == 3 ? hc_verify::down<3> : hc_verify::down<4>);
+        const int groups = striped ? (n == 8 ? 16 : n * 4) : n + 1;
+        project<<<rows, dim3(32, groups), 0, stream>>>(bank, reinterpret_cast<const float4*>(normal), low, packed);
+        auto mix = n == 2 ? hc_verify::up<2> : n == 3 ? hc_verify::up<3> : n == 4 ? hc_verify::up<4> : hc_verify::up<8>;
         mix<<<2048 / warps, dim3(32, warps), 0, stream>>>(
             bank + hc_verify::down_rows, normal, reinterpret_cast<const float4*>(packed), x);
         return;

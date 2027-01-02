@@ -162,6 +162,7 @@ struct BatchControl {
 // The memory budget, tap buffers and proposer belong to the same plan.
 struct DraftFiles {
     std::filesystem::path cuda,probe,taps;
+    bool host_tables=false;
     bool device() const { return !cuda.empty(); }
     bool host() const { return !probe.empty() || !taps.empty(); }
 };
@@ -172,10 +173,11 @@ DraftFiles draft_files();
 inline unsigned planned_mtp(const Request& r,const Assignment& a,const DraftFiles& draft) {
     const auto& m=a.memory;
     const bool third=r.mtp==2 && r.adaptive_mtp && !r.mtp_cost && !r.replay && r.parallel==1 &&
-        r.window>=draft_controls+1 && verify_rows(r)>=4 && !draft.device() && !draft.host() &&
+        r.window>=draft_controls+1 && verify_rows(r)>=4 && !draft.host() &&
         a.graph && r.matmul==MatmulMode::guarded && m.mixed && !m.map_bytes &&
         m.segment.begin==0 && m.segment.end==blocks && m.resident==blocks && !m.slots &&
-        m.overlap_verify(a.sm,r);
+        // Ada also records split proposal graphs without overlapping the shared branch.
+        (m.overlap_verify(a.sm,r) || (a.sm==89 && !r.prefill_helper && stream_boost(r.matmul)));
     return r.mtp+unsigned(third);
 }
 
@@ -338,6 +340,8 @@ inline Request helper_request(const Request& req) {
     head.compact=req.compact;
     head.sgemm=req.sgemm;
     head.matmul=req.matmul;
+    head.fast_attention=req.fast_attention;
+    head.boost_prefix=req.boost_prefix;
     head.serial_attention=req.serial_attention;
     head.split=req.split;
     head.prefill_cuts=req.prefill_cuts;
@@ -361,8 +365,8 @@ inline void add_helpers(ExecutionPlan& result,const Model& model,const WeightInd
         // Volta can replay the primary's FP32 prefix, but not its mixed panels.
         unsigned end=blocks;
         if (devices[i]->sm==70) {
-            if (req.matmul==MatmulMode::tail3) end=prefill_schedule(req.matmul).half_start;
-            if (req.matmul==MatmulMode::staged) end=prefill_schedule(req.matmul).expert_start;
+            if (req.matmul==MatmulMode::tail3) end=prefill_schedule(req).half_start;
+            if (req.matmul==MatmulMode::staged) end=prefill_schedule(req).expert_start;
         }
         p.helper_limits.push_back(end);
     }
@@ -445,6 +449,12 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
 #ifndef AE_CUBLAS
     if (req.sgemm) throw std::runtime_error("SGEMM needs -DAE_CUBLAS=ON");
 #endif
+    if (req.fast_attention && (req.matmul!=MatmulMode::guarded ||
+        std::any_of(host.devices.begin(),host.devices.end(),[](const auto& gpu){ return gpu.sm<80; })))
+        throw std::invalid_argument("--boost-attention fast requires guarded Boost on SM80+ devices");
+    if (req.boost_prefix<0 || req.boost_prefix>default_boost_prefix ||
+        (req.boost_prefix!=default_boost_prefix && req.matmul!=MatmulMode::guarded))
+        throw std::invalid_argument("--boost-prefix requires Qwen4 guarded Boost and 0..16 layers");
     if (req.matmul!=MatmulMode::strict && !req.sgemm)
         throw std::invalid_argument("experimental matrix modes require --sgemm");
     if (count<1 || count>max_stages || host.devices.size()!=count || limits.caps.size()!=count)
@@ -513,7 +523,7 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
     // claims, and never changes the user's capacity or precision contract.
     const bool stripe=depth==2 && req.batch_verify && req.adaptive_mtp &&
                       req.parallel>=duplex_min && req.window>=12 && req.dispatch!=Dispatch::eager;
-    const auto schedule=prefill_schedule(req.matmul);
+    const auto schedule=prefill_schedule(req);
     const bool mixed=req.prefill_helper && req.window>=1024 &&
                      schedule.half_start>0 && schedule.half_start<blocks;
     // Count only eligible layers. Cold readers and the offline cut proposer
@@ -591,9 +601,15 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
             }
             if (draft.device()) {
                 if (d.sm<80) throw std::invalid_argument("DFlash2 CUDA requires SM80 or newer");
-                // The draft model and its tap ring compete with optional panels.
-                // 1945 MiB peak upload, plus graph/BLAS workspace and five hidden layers.
-                p.dflash_reserve=2112*MiB+TapLayout::device_bytes(std::max<unsigned>(req.window,max_verify_rows));
+                if (draft.host_tables) {
+                    // Mapped Q8 embeddings and two BF16 pair tables (757.8 MiB).
+                    constexpr auto tables=760*MiB;
+                    if (tables>limits.pinned-p.pinned || tables>host_cap-p.pinned)
+                        throw std::runtime_error("DFlash tables exceed pinned host budget");
+                    p.pinned+=tables;
+                }
+                p.dflash_reserve=(draft.host_tables ? 1344 : 2112)*MiB+
+                    TapLayout::device_bytes(std::max<unsigned>(req.window,max_verify_rows));
                 if (cap<=p.dflash_reserve) throw std::runtime_error("insufficient GPU budget for DFlash2");
                 cap-=p.dflash_reserve;
             }
@@ -604,7 +620,8 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
             KvPacking packing{format==KvFormat::f16?banks:0,(format==KvFormat::i8 || prefix)?banks:0,prefix};
             auto shape=footprint(req,seg,d.sm,draft_weights,packing);
             if (format==KvFormat::fit || format==KvFormat::fit_i8 || format==KvFormat::adaptive) {
-                const auto credit=format==KvFormat::adaptive ? index.iq_input_credit(req,host_cap,limits.pinned) : 0;
+                const auto credit=format==KvFormat::adaptive ?
+                    index.iq_input_credit(req,host_cap-p.pinned,limits.pinned-p.pinned) : 0;
                 const auto full=index.size(seg,req)+shape.work-credit;
                 if (full>cap) {
                     packing=residency_kv(format,banks,physical,full-cap,index.mixed);
@@ -820,7 +837,7 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
                 auto room=std::min(spare[i]-(interleave?parked:0),req.projection_cache);
                 if (mem.mixed && stream_boost(req.matmul)) {
                     auto extra=mem.plan_iq(m,room,req,device.sm,
-                                           result.stages[i].graph && req.mtp ? device.ordinal : -1);
+                                           result.stages[i].graph && req.mtp ? device.ordinal : -1,draft.device());
                     p.iq_lift_bytes+=extra;
                     p.iq_mma_bytes+=mem.mma_bytes;
                     p.measured_prefill_bytes+=mem.measured_prefill_bytes;

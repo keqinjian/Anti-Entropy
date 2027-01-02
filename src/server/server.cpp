@@ -528,6 +528,7 @@ Json describe(const Options& options) {
         if (f.graded_reasoning || level!=qwen::Effort::xhigh) aliases[alias]=qwen::effort_name(level);
     std::string_view compute = options.cpu_int8 ? "cpu-int8" : matmul_name(options.matmul);
     if (!options.native_matmul.empty()) compute = options.native_matmul;
+    const bool guarded = options.matmul == MatmulMode::guarded;
     return {{"id", options.model}, {"object", "model"}, {"owned_by", "local"},
             {"reasoning_efforts", efforts}, {"default_effort", qwen::effort_name(options.effort)},
             {"effort_aliases", aliases},
@@ -550,6 +551,8 @@ Json describe(const Options& options) {
             {"flash_checkpoint_tokens", runtime.flash_checkpoint_tokens},
             {"kv_pool_tokens", options.kv_pool_tokens},
             {"matmul", compute}, {"draft_backend", options.draft_backend},
+            {"boost_prefix", guarded ? Json(options.boost_prefix) : Json(nullptr)},
+            {"boost_attention", guarded ? Json(options.fast_attention ? "fast" : "default") : Json(nullptr)},
             {"cpu_int8", options.cpu_int8},
             {"codec_policy", codec_policy_name(options.codec_policy)},
             {"max_tokens", options.max_tokens},

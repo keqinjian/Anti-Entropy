@@ -8,6 +8,9 @@
 #include "execution/qwen_stage_policy.hpp"
 #include "execution/qwen_verify.hpp"
 #include "execution/qwen_taps.hpp"
+#ifdef AE_DFLASH_CUDA
+#include "execution/dflash_cuda.hpp"
+#endif
 #include "execution/layer_timing.hpp"
 #include "execution/operator_probe.hpp"
 #include "backends/gdn.cuh"
@@ -32,6 +35,9 @@ struct Readout {
     std::span<const Draw> draws;
     std::span<RankedRow> ranked;
     bool selection_only;
+#ifdef AE_DFLASH_CUDA
+    draft::DFlashCuda* ahead=nullptr;
+#endif
     Readout(std::span<const Draw> draws={},std::span<RankedRow> ranked={},bool ids=false)
         : draws(draws),ranked(ranked),selection_only(ids) {}
 };
@@ -135,7 +141,7 @@ class Stage {
     std::vector<std::unique_ptr<Lane>> lanes_;
     Lane *lane_=nullptr, *guide_owner_=nullptr;
     std::array<const float*,8> previous_{};
-    Graph full_batch_;
+    Graph full_batch_,front_[3];
     // Keep the frequent partial cohort without capturing every combination
     // of up to eight lanes. Slots are sorted; a mask identifies all pointers.
     struct Replay {
@@ -202,7 +208,9 @@ class Stage {
     }
 
     Predictions project(int n,int rows,Readout read,float* confidence=nullptr) {
-        auto [draws,ranked,selection_only]=read;
+        auto draws=read.draws;
+        auto ranked=read.ranked;
+        const bool selection_only=read.selection_only;
         forget_guidance();
         mixer(model_.head,w_,stream_,rows,n-rows);
         const bool greedy_only=!draws.empty() && std::all_of(draws.begin(),draws.end(),[](auto d){return d.greedy();});
@@ -356,9 +364,10 @@ class Stage {
         // prefix owns journal entries, even when the projection is wider.
         const int targets=prompts.empty()?n:prompts.front()->offset;
         const int group_steps=group.empty()?0:targets/int(group.size());
-        const bool verify=prompts.empty() && !OperatorProbe::active && !distinct &&
-            (!group.empty() || (start<0 && n<=4)) &&
+        const bool eligible=prompts.empty() && !OperatorProbe::active && !distinct &&
             policy_.input.allows(i%4==3,n,!group.empty());
+        const bool verify=eligible && (!group.empty() || (start<0 && n<=4));
+        const bool wide=eligible && group.empty() && start<0 && n==8 && sm_>=80 && plan_.mixed;
         clock_.mark(s);
         if (i%4==3) {
             auto& a=l.attention;
@@ -370,11 +379,16 @@ class Stage {
             auto* ik=group.empty() && keys ? keys : state_.index_k;
             if (group_steps>1 && state_.pages)
                 ik=active_.keys+layer*active_.pitch*qsa_pool_width;
-            const bool joined=verify && state_.pages &&
-                a.q.format==Encoding::Q8x4 && a.k.format==Encoding::Q8_0 && a.v.format==Encoding::Q8_0 &&
-                a.iq.format==Encoding::BF16 && a.ik.format==Encoding::BF16 &&
-                verify_input::project({a.q.data,a.k.data,a.v.data,a.iq.data,a.ik.data},w.x,
-                                      {w.q,w.k,w.v,state_.index_q,ik},n,s,policy_.input);
+            bool joined=false;
+            if ((verify || wide) && state_.pages && a.k.format==Encoding::Q8_0 && a.v.format==Encoding::Q8_0 &&
+                a.iq.format==Encoding::BF16 && a.ik.format==Encoding::BF16) {
+                const verify_input::Weights weights{a.q.data,a.k.data,a.v.data,a.iq.data,a.ik.data};
+                const verify_input::Outputs out{w.q,w.k,w.v,state_.index_q,ik};
+                if (verify && a.q.format==Encoding::Q8x4)
+                    joined=verify_input::project(weights,w.x,out,n,s,policy_.input);
+                else if (a.q.format==Encoding::Q6_K && sm_>=80 && (n<=4 || wide))
+                    joined=verify_input::project_q6(weights,w.x,out,n,s);
+            }
             if (!joined) {
                 a.q(w.x,w.q,s,n);
                 clock_.projection(a.q,n);
@@ -396,11 +410,11 @@ class Stage {
                     view.position+=lanes+(lanes && pair_batch(lanes,targets/lanes))+j;
                     auto& lane=*lanes_[p->slot];
                     lane.qsa_interval_rows+=lane.layout.attend(a,i,view,p->start(),p->count,s,
-                        nullptr,false,i>=policy_.first_sparse_mma);
+                        nullptr,false,i>=policy_.first_sparse_mma,policy_.fast_attention);
                 }
             } else if (group.empty()) {
                 lane_->qsa_interval_rows+=state_.attend(a,i,w,start,n,s,keys,joined,
-                    i>=policy_.first_sparse_mma);
+                    i>=policy_.first_sparse_mma,policy_.fast_attention);
             }
             if (!group.empty()) {
                 // One shared projection, separate KV and index history.
@@ -437,11 +451,15 @@ class Stage {
                 a.qkvz(w.y,w.attn,s,distinct);
                 copy_rows(w.attn,q,w.order,a.qkvz.rows,n,s);
             }
-            const bool joined=verify &&
-                a.qkvz.format==Encoding::Q8x4 && a.ba.format==Encoding::Q8_0 &&
-                verify_input::project({a.qkvz.data,a.ba.data},w.x,{q,k},n,s,policy_.input);
-            if (!joined && !distinct) {
-                const auto& p=a.qkvz;
+            const auto& p=a.qkvz;
+            bool joined=verify && p.format==Encoding::Q8x4 && a.ba.format==Encoding::Q8_0 &&
+                verify_input::project({p.data,a.ba.data},w.x,{q,k},n,s,policy_.input);
+            if (!distinct && !OperatorProbe::active && p.format==Encoding::Q5_K && a.ba.format==Encoding::Q8_0 &&
+                ((n>=2 && n<=4 && (p.verify_mask & a.ba.verify_mask & (1u<<n))) ||
+                 (wide && p.verify && p.verify_mask))) {
+                verify_q5(p.verify,w.x,q,p.rows,n,s,a.ba.data,k);
+                joined=true;
+            } else if (!joined && !distinct) {
                 // PLE has finished. GDN scratch follows both QKVZ and attention
                 // in the arena and the recurrence reuses it on this stream.
                 if (policy_.q5_dp4a && n<=3 && p.format==Encoding::Q5_K &&
@@ -495,7 +513,7 @@ class Stage {
                                                  projection.cols,projection.rows,std::min(rows,n-t));
         } else projection(w.attn,w.y,s,n);
         clock_.output(projection,half_weights);
-        if (!w.deferred_projection(n)) inject(w.residual,w.y,w.low,s,n);
+        if (!w.deferred_projection(l.ffn,n)) inject(w.residual,w.y,w.low,s,n);
         clock_.mark(s);
     }
 
@@ -524,7 +542,7 @@ class Stage {
     void experts(const Layer& l,int layer,int n,SharedFork* fork=nullptr,bool tail=false,bool defer=false) {
         auto& w=w_;
         auto s=stream_.handle;
-        mixer(l.ffn,w,s,n,0,w.deferred_projection(n));
+        mixer(l.ffn,w,s,n,0,w.deferred_projection(l.ffn,n));
         const bool joined=fork && join_router_scores(l,n);
         if (fork) fork->enqueue(l,w,n,s,joined);
         if (joined) joint_router(l.router.data,l.shared_router.data,w.x,w.scores,w.shared_score,n,s);
@@ -711,6 +729,25 @@ class Stage {
         auto* fork=n<=16 ? shared_fork_.get() : nullptr;
         graph.record(stream_,[&] { backbone(start,n,group,{},fork,false,0,n); });
     }
+    // These graph paths have at least eight pinned PLE rows. Verification
+    // uses the first four at most, leaving room for a position and four IDs.
+    int* front_input() const { return rows_.data<int>()+plan_.row_slab/sizeof(int)-5; }
+
+    void record_verify(Graph& graph,int n,bool split) {
+        if (!split || !solo_ || plan_.input_tile || n>4 || clock_.trace_short(n))
+            return record_backbone(graph,-1,n);
+        // Layer zero needs only the device embedding. Layer one consumes
+        // PLE, and both graphs write the same verification journal in order.
+        auto* fork=shared_fork_.get();
+        front_[n-2].record(stream_,[&] {
+            check(cudaMemcpyAsync(w_.position,front_input(),(n+1)*sizeof(int),cudaMemcpyHostToDevice,stream_));
+            const auto& input=model_.input;
+            decode_rows(input.format,input.data,w_.residual,width,w_.position+1,n,8192,stream_);
+            layer(0,-1,n,{},{},fork,&journal_);
+        });
+        graph.record(stream_,[&] { backbone(-1,n,{},{},fork,false,1,n); });
+    }
+
     void replay(Replay& path,int start,int n,Slots slots,unsigned warmup) {
         if (!full_batch_) return backbone(start,n,slots);
         unsigned key=unsigned(n)<<8;
@@ -758,9 +795,9 @@ public:
     Stage(const Model& model,const Assignment& a,const Request& req,const DraftFiles& draft,
           unsigned cores,int reference,PleTable& ple,
           const std::function<bool()>& cancelled)
-        : device_(a.device),plan_(a.memory),dense_(stream_,req.sgemm,reference,prefill_math(req.matmul)),
+        : device_(a.device),plan_(a.memory),dense_(stream_,req.sgemm,reference,prefill_schedule(req).at(blocks)),
           policy_(a,req),
-          model_(model,plan_,a.device,cancelled,req.sgemm?&dense_:nullptr,req.matmul,policy_.volta_decode),
+          model_(model,plan_,a.device,cancelled,req.sgemm?&dense_:nullptr,req,policy_.volta_decode),
           compact_(req.compact),
           index_(model.parts.front()),rows_(plan_.row_slab),upload_(plan_.transfer),
           window_(req.window),outputs_(output_rows(req)),sm_(a.sm),
@@ -780,9 +817,15 @@ public:
           journal_(state_,verify_count_,req.batch_verify,req.batch_verify || solo_ ? rollback_.data() : nullptr),
           tape_(state_,replay_rows(req)),table(ple) {
         if (policy_.tiles==StagePolicy::Tiles::volta) dense_.enable_volta_tail();
-        if (policy_.tiles==StagePolicy::Tiles::resident) model_.enable_resident_tiles(dense_);
+        if (policy_.tiles==StagePolicy::Tiles::resident) model_.enable_resident_tiles(dense_,policy_.schedule.half_start);
         if (planner::striped_verify(a.sm) && plan_.mixed) {
             for (auto& layer:model_.layers) {
+                if (req.matmul==MatmulMode::guarded) {
+                    for (auto* mixer:{&layer.attn,&layer.ffn}) if (mixer->verify_panel) {
+                        mixer->hc_candidate=cuda::hc_candidate::striped;
+                        mixer->verify_mask|=1u<<8;
+                    }
+                }
                 for (auto* m:{&layer.recurrent.ba,&layer.attention.iq,&layer.attention.ik,&layer.shared[2]})
                     if (m->format==cuda::Encoding::Q8_0 &&
                         ((m->cols==2048 && m->rows<=512) || (m->cols==512 && m->rows==2048)))
@@ -820,9 +863,11 @@ public:
                 }
                 // Capture the steady widths. Ambiguous source matches fall back
                 // to seven guesses even when a longer run was requested.
+                const bool split=third_draft() || (draft.device() && plan_.mixed &&
+                    plan_.resident==blocks && stream_boost(req.matmul));
                 auto capture=[&](unsigned guesses) {
                     if (guesses && !lane_->verify[guesses])
-                        record_backbone(lane_->verify[guesses],-1,1+guesses);
+                        record_verify(lane_->verify[guesses],1+guesses,split);
                 };
                 for (int guesses=draft_count_;guesses>0;--guesses) {
                     if (lane_->mtp) {
@@ -835,7 +880,7 @@ public:
                     if (!adaptive_) break;
                 }
                 if (req.lookup>7) capture(7);
-                if (extend_pair(req) && plan_.resident==blocks && !plan_.segment.begin) capture(3);
+                if (draft.device() || (extend_pair(req) && plan_.resident==blocks && !plan_.segment.begin)) capture(3);
                 capture(req.lookup);
             }
         }
@@ -1089,8 +1134,9 @@ public:
                                                       std::max(.60f,policy_.continuation_floor));
             result.retained+=step.keep;
             if (!step.extend || result.issued==guesses.size()) break;
-            if (third_draft()) {
-                if (result.issued==2 && (!cost || !cost->third(result.confidence.score))) break;
+            // Price the second guess even when a third is available.
+            if (third_draft() && result.issued==2) {
+                if (!cost || !cost->third(result.confidence.score)) break;
             } else if (cost && !cost->extend(result.issued,result.confidence)) break;
         }
         // The third graph normally restores the checkpoint. A pair ending
@@ -1713,11 +1759,23 @@ public:
             cache_->step(short_step,stream_,unsigned(history.size()),state_,pool_end);
             if (plan_.borrows_workspace()) w_=short_step?narrow_:wide_;
         }
-        inputs(history,n,incoming);
-        if (!incoming) consume_rows(history,n,cursor);
-        const int next=cursor && n>=64 ? int(std::min<size_t>(n,cursor->input.size()-history.size())) : 0;
         const bool replayable=(!taps_ || taps_->device()) && !skip && images_.empty() && (!cache_ || !cache_->sweeping());
-        if (replayable && n==1 && lane_->graph) {
+        const bool split=replayable && outputs==n && n>=2 && n<=4 && front_[n-2];
+        if (!split) {
+            inputs(history,n,incoming);
+            if (!incoming) consume_rows(history,n,cursor);
+        }
+        const int next=cursor && n>=64 ? int(std::min<size_t>(n,cursor->input.size()-history.size())) : 0;
+        if (split) {
+            auto* input=front_input();
+            input[0]=pos;
+            std::copy_n(history.end()-n,n,input+1);
+            clock_.launch(stream_,pos,n,[&] {
+                front_[n-2].launch(stream_);
+                consume_rows(history,n,cursor);
+                lane_->verify[n-1].launch(stream_);
+            });
+        } else if (replayable && n==1 && lane_->graph) {
             auto& graph=lane_->device_only && cache_->device_only() ? lane_->device_only : lane_->graph;
             graph.launch(stream_);
         } else if (replayable && n<=verify_count_ && lane_->verify[n-1] && (!solo_ || outputs==n)) {
@@ -1728,7 +1786,7 @@ public:
             // branch when collecting per-layer events outside capture.
             if (local && clock_.trace_short(n))
                 backbone(-1,n,{},{},shared_fork_.get(),false,0,n,nullptr,pos);
-            else clock_.launch(lane_->verify[n-1],stream_,pos,local ? n : 0);
+            else clock_.launch(stream_,pos,local ? n : 0,[&] { lane_->verify[n-1].launch(stream_); });
         } else backbone(pos,n,{},{},nullptr,next>0,skip,outputs,
                         !incoming && images_.empty() ? history.last(n).data() : nullptr);
         if (next) {
@@ -1737,6 +1795,11 @@ public:
             rows_free_.wait();
             prepare_rows(*cursor,history.size(),history.size()+next);
         }
+#ifdef AE_DFLASH_CUDA
+        // All trial taps are ready here. Stage them on the producer stream
+        // before issuing the target head, then commit only the verified prefix.
+        if (read.ahead) read.ahead->prefetch(taps_->device_trial(),n,pos,stream_);
+#endif
         Predictions result;
         if (outgoing)
             check(cudaMemcpyAsync(outgoing,w.residual,n*row_bytes,cudaMemcpyDeviceToHost,stream_));

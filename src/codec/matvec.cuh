@@ -38,7 +38,7 @@ void mix_q8(const void* down, const void* up, const float* normal, float* low,
 
 // Split-K changes the FP32 reduction tree and is never a Bunny candidate.
 namespace hc_candidate {
-inline constexpr int automatic = -1, shared = 0, unrolled = 1, transpose = 2, local = 3, split8 = 4;
+inline constexpr int automatic = -1, shared = 0, unrolled = 1, transpose = 2, local = 3, split8 = 4, striped = 5;
 }
 int hc_local();
 

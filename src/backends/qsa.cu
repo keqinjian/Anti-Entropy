@@ -1258,7 +1258,7 @@ unsigned execute(float* q_gate, const float* raw_k, const float* raw_v,
             const int begin = indexed && n - prefix >= min_window_rows ? prefix : n;
             if (begin)
                 attend_tiles<8, 4, false, KV><<<dim3(begin, kv_heads), dim / 4, 0, stream>>>(q_gate, out, rows);
-            if (begin < n && !sparse_join::try_launch(q_gate, out, rows, prefill, begin, n, stream))
+            if (begin < n && !sparse_join::try_launch<KV>(q_gate, out, rows, prefill, begin, n, stream))
                 attend_sparse<KV><<<dim3((n - begin + sparse_rows - 1) / sparse_rows, kv_heads),
                                     dim3(dim / 4, sparse_rows), 0, stream>>>(q_gate, out, rows, begin, n);
         } else

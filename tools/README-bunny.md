@@ -4,6 +4,24 @@
 
 **源码包和安装版都可以离线取题。** 下文的 `python tools/...` 命令从源码根目录执行。使用安装版时，脚本位于安装目录的 `share/doc/AntiEntropy/tools`，将 `$ae` 和 `$weights` 指向实际程序和模型，`--state` 放在自己可写的目录。默认题目随工具源码更新。复测历史五步会话或并发工作流时，在包含原提交的 Git 仓库中显式追加 `--source-rev <提交号>`。缺少该提交时会停止，不能把新题与旧报告直接配对。
 
+## Boost 前段精度
+
+Qwen4 单路选中 guarded 后，可以在[默认 Boost 和更短的保护范围](../docs/matrix.md#m5cb)之间实测选择。以下以 IQ3、16 GiB 预算和 SM80 及更新显卡为例。先停用占用该卡的服务，将 `--run` 指向新目录。脚本依次测试默认档和 `--allow` 明确授权的组合。每档分别加载模型跑五步工具会话（143）和独立的 16 道题（legacy、low、1536）。源码版使用 execution 会话，安装版使用 clients。
+
+```powershell
+$budget = @('--goal', 'balanced', '--vram-mib', '16384', '--cores', '8', '--pinned-mib', '12288', '--ram-mib', '24576', '--max-tokens', '2048', '--kv-format', 'adaptive')
+$choice = python tools/bunny_precision.py --run .local/precision --ae $ae --weights $weights --gpu 0 --context 262144 --allow 8+fast '--' @budget | ConvertFrom-Json
+$choice | Select-Object status,selected,options
+```
+
+需要更激进的组合时，在分隔符前追加 `--allow 0+fast`。确认建议后可将 `$opt = $choice.options` 以 `@opt` 追加到同配置的 `--matmul boost` 启动命令。已有报告可离线重评，例如 `python tools/bunny_precision.py --pair s16.json q16.json --pair s8.json q8.json --allow 8+fast`。每对文件依次来自 `session_bench.py` 和 `bunny_precision.py quality`，后者调用 `quality_gate` 并记录设备。
+
+同组须使用相同显卡、程序、权重、资源参数及任务。五步会话须全部完成，留出题须覆盖实际改变的投影和专家计算路径。快速注意力由生效计划核对，单独改变注意力缺少路径计数时保留默认档。默认不允许丢失已通过的题，新答对的题不能抵消丢分。可用 `--max-lost 1` 明确放宽一题。新截断或重复仍会否决候选。
+
+经常修改长对话时，可在每个 `--pair` 末尾追加对应的 `long_edit_bench.py` 三轮报告。同题、同执行计划下，任一轮出错都会否决该候选。历史报告缺少设备和权重指纹，只用于排除风险，见 `edit_veto_only`。例如 M5cb 在 5090 限额 16 GiB 时，8 + fast 通过五步会话，却漏读了历史编辑。
+
+在合格组合中，按实测总耗时、按原输出长度估算的总耗时、Bunny 均衡得分三者的最小提速比排序，要求至少 1.03 倍。任务答案可以变化。检查 `trials` 中的逐题得失与否决原因。建议只用于本次实测负载，`suggest` 返回可追加到原 Boost 命令的 `options`，`keep` 保留原设置。程序不改动已批准的 Bunny 配置。
+
 <a id="operators"></a>
 
 ## 算子选型

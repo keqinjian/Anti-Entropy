@@ -13,6 +13,13 @@ struct BlockSchedule {
     unsigned native_tokens=0,pauses=0;
     double cost_ms=0,parallel_ms=0,native_ms=0,saved_ms=0;
     double fallback_ms=0;
+    double success=0,trial=0;
+    void sample(unsigned hits,unsigned guesses) {
+        success=success*.75+hits;
+        trial=trial*.75+guesses;
+    }
+    // Wide drafts can repay their larger fixed cost on predictable spans.
+    bool promising() const { return !trial || (success+1)*4>=(trial+2)*3; }
     void start(std::size_t prompt,bool mtp) {
         *this={};
         retry=prompt+(mtp?12:4);

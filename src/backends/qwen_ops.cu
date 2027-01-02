@@ -29,7 +29,7 @@ __global__ void copy_streams(float* h,int* position,int pos) {
     h[i+width]=h[i%width];
 }
 
-enum class Rms { normal, hidden, embedding, injected, packed };
+enum class Rms { normal, hidden, embedding, injected, packed, packed_injected };
 
 template<Rms mode,class Input,class Output>
 __device__ __forceinline__ void rms_row(Input* x,const float* w,Output* y,const float* update=nullptr,
@@ -41,7 +41,7 @@ __device__ __forceinline__ void rms_row(Input* x,const float* w,Output* y,const 
     float val[8], ss=0;
     #pragma unroll
     for (int j=0;j<8;++j) {
-        if constexpr (mode==Rms::injected) {
+        if constexpr (mode==Rms::injected || mode==Rms::packed_injected) {
             const float v=update[blockIdx.y*width+threadIdx.x+j*block];
             x[i+j*block]+=v*low[blockIdx.y*low_stride+256+blockIdx.x];
         }
@@ -52,7 +52,7 @@ __device__ __forceinline__ void rms_row(Input* x,const float* w,Output* y,const 
     if constexpr (std::is_same_v<Output,__half> && mode!=Rms::hidden && mode!=Rms::embedding) {
         if (!threadIdx.x) scales[blockIdx.y*streams+blockIdx.x]=scale;
     }
-    if constexpr (mode==Rms::packed) {
+    if constexpr (mode==Rms::packed || mode==Rms::packed_injected) {
         // Each lane reads four columns 32 apart. Transpose only the
         // stores so normalization keeps its original FP32 reduction.
         __shared__ float values[width];
@@ -86,9 +86,11 @@ __global__ void rms(Input* x,const float* w,Output* y,const float* update=nullpt
 
 // Two or three verification rows leave most SMs idle during RMS. Schedule
 // all normalization blocks first and overlap the following Down reads.
-__global__ void warm_rms(const float* x,const float* w,float* y,int n,const char* next,int lines) {
+template<Rms mode,class Input>
+__global__ void warm_rms(Input* x,const float* w,float* y,int n,const char* next,int lines,
+                         const float* update,const float* low) {
     if (blockIdx.y<n) {
-        rms_row<Rms::packed>(x,w,y);
+        rms_row<mode>(x,w,y,update,low);
         return;
     }
     const int i=((blockIdx.y-n)*streams+blockIdx.x)*block+threadIdx.x;
@@ -524,13 +526,23 @@ void norm4_half(float* h,const float* update,const float* low,const float* gamma
     const auto kernel=update ? rms<Rms::injected,float,__half> : rms<Rms::normal,float,__half>;
     kernel<<<dim3(streams,n),block,0,s>>>(h,gamma,static_cast<__half*>(out),update,low,scales);
 }
-void norm4_packed(const float* h,const float* gamma,float* out,cudaStream_t s,int n,
-                  const void* next,int bytes) {
+template<Rms mode,class Input>
+static void packed_rms(Input* h,const float* gamma,float* out,cudaStream_t s,int n,const void* next,int bytes,
+                       const float* update=nullptr,const float* low=nullptr) {
     if (next) {
         const int lines=(bytes+127)/128;
         const int groups=(lines+streams*block-1)/(streams*block);
-        warm_rms<<<dim3(streams,n+groups),block,0,s>>>(h,gamma,out,n,static_cast<const char*>(next),lines);
-    } else rms<Rms::packed><<<dim3(4,n),block,0,s>>>(h,gamma,out);
+        warm_rms<mode><<<dim3(streams,n+groups),block,0,s>>>(
+            h,gamma,out,n,static_cast<const char*>(next),lines,update,low);
+    } else rms<mode><<<dim3(streams,n),block,0,s>>>(h,gamma,out,update,low);
+}
+void norm4_packed(const float* h,const float* gamma,float* out,cudaStream_t s,int n,
+                  const void* next,int bytes) {
+    packed_rms<Rms::packed>(h,gamma,out,s,n,next,bytes);
+}
+void inject_norm4_packed(float* h,const float* update,const float* low,const float* gamma,float* out,
+                         cudaStream_t s,int n,const void* next,int bytes) {
+    packed_rms<Rms::packed_injected>(h,gamma,out,s,n,next,bytes,update,low);
 }
 void pair_hidden(const float* x,const float* gamma,float* pair,cudaStream_t s,int n) {
     rms<Rms::hidden><<<dim3(4,n),block,0,s>>>(x,gamma,pair+width);
