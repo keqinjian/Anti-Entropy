@@ -145,11 +145,14 @@ def inspect(parent, plan):
             # and its old partial alias. Only the final file needs validation.
             count = have.st_size
         else:
-            missing_empty |= size == 0
             checked(part.parent, True)
             temporary = checked(part)
             if temporary and (temporary.st_nlink != 1 or temporary.st_size > size):
                 raise ValueError(f"临时文件异常，已保留：{name}")
+            # The complete partial can be verified and published locally,
+            # including an empty file. Zero retained bytes by themselves
+            # cannot tell whether a zero-length file actually exists.
+            missing_empty |= size == 0 and temporary is None
             count = temporary.st_size if temporary else 0
         retained[name] = count
         total += size
@@ -159,6 +162,10 @@ def inspect(parent, plan):
         raise ValueError("请选择文件夹。")
     return dict(folder=str(folder), total=total, done=present, required=total-present,
                 free=shutil.disk_usage(nearest).free, missing_empty=missing_empty), retained
+
+
+def _incomplete(info):
+    return info["required"] != 0 or info["missing_empty"]
 
 
 def stamps(folder, plan):
@@ -218,7 +225,7 @@ class CustomDownload:
             # Remain paused unless the entire verified set has its original
             # identity. A changed or missing file is not marked ready.
             try:
-                ready = (not info["required"] and record.get("stamps") is not None
+                ready = (not _incomplete(info) and record.get("stamps") is not None
                          and record["stamps"] == stamps(Path(info["folder"]), plan))
             except (OSError, ValueError):
                 ready = False
@@ -330,7 +337,7 @@ class CustomDownload:
                                       error="保存目录或文件已改变，请重新检查。")
                     return deepcopy(self.state)
                 raise
-            if verify_only and info["required"]:
+            if verify_only and _incomplete(info):
                 if mode == "verify_selection":
                     raise ValueError("已有文件已改变，请重新检查保存目录后选择继续下载。")
                 self.state.update(info, status="error", retained_known=True, verified=0, hashed=0,
@@ -385,7 +392,7 @@ class CustomDownload:
                     # The preflight may have happened before another process
                     # released its lease. Recheck under the lease.
                     info, retained = inspect(parent, plan)
-                    if verify_only and info["required"]:
+                    if verify_only and _incomplete(info):
                         raise ValueError("有文件缺失，请选择继续下载。")
                     if info["required"] > info["free"]:
                         raise ValueError("磁盘空间不足，请更换保存位置。")
@@ -444,7 +451,7 @@ class CustomDownload:
         try:
             info, _ = inspect(parent, plan)
             info.update(retained_known=True, present=info["done"])
-            if outcome["status"] == "ready" and (info["required"] or confirmed != stamps(Path(info["folder"]), plan)):
+            if outcome["status"] == "ready" and (_incomplete(info) or confirmed != stamps(Path(info["folder"]), plan)):
                 outcome = dict(status="error", error="保存目录或文件已改变，请重新核对。")
         except (OSError, ValueError):
             info = dict(retained_known=False)
