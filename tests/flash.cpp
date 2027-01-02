@@ -8,7 +8,10 @@
 #include "planner/expert_quote.hpp"
 #include "planner/stage_cost.hpp"
 
+#include <bit>
 #include <chrono>
+#include <limits>
+#include <random>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -415,7 +418,73 @@ static bool check_cpu_int8_ffn() {
     return true;
 }
 
+static bool check_host_index_scores() {
+    using namespace ae::flash::detail;
+    constexpr unsigned heads=4, dim=128, keep=512;
+    const auto order=[](IndexCandidate a,IndexCandidate b) {
+        return a.score==b.score ? a.group<b.group : a.score>b.score;
+    };
+    std::mt19937 rng(942);
+    const auto draw=[&] { return float(int(rng()%16385)-8192)/3173.f; };
+    for (const unsigned groups:{0u,1u,513u,1025u,2049u}) {
+        // Deliberately leave both input pointers off a vector boundary.
+        std::vector<float> q(heads*dim+1), keys(groups*dim+1);
+        for (auto& x:q) x=draw();
+        for (auto& x:keys) x=draw();
+        if (groups>3) {
+            // Exact ties: one copied key and two zero-score clamps.
+            std::copy_n(keys.data()+1,dim,keys.data()+1+dim);
+            std::fill_n(keys.data()+1+2*dim,2*dim,0.f);
+        }
+        for (unsigned trial=0;trial<6;++trial) {
+            if (trial==1) for (auto& x:q) x=std::ldexp(x,-20);
+            if (trial==2) std::fill(q.begin(),q.end(),-0.f);
+            if (trial==3) for (auto& x:q) x=std::ldexp(draw(),-126);
+            if (trial==4) for (auto& x:q) x=std::ldexp(draw(),90);
+            if (trial==5) q[1]=std::numeric_limits<float>::quiet_NaN();
+            std::vector<IndexCandidate> actual(groups+1,{-1.f,~0u}), expected(groups);
+            for (unsigned g=0;g<groups;++g) {
+                // Old scalar arithmetic independently expressed per head.
+                float score=0;
+                for (unsigned h=0;h<heads;++h) {
+                    float lane[16]{};
+                    for (unsigned k=0;k<dim;++k)
+                        lane[k%16]+=q[1+h*dim+k]*keys[1+g*dim+k];
+                    for (unsigned step=8;step;step/=2)
+                        for (unsigned j=0;j<step;++j) lane[j]+=lane[j+step];
+                    score+=std::max(0.f,lane[0])/std::sqrt(float(dim));
+                }
+                expected[g]={score,g};
+            }
+            for (const auto score:{index_scores_scalar,index_scores}) {
+                score(q.data()+1,keys.data()+1,groups,actual.data());
+                if (actual.back().score!=-1.f || actual.back().group!=~0u) return false;
+                for (unsigned g=0;g<groups;++g)
+                    if (actual[g].group!=g || std::bit_cast<std::uint32_t>(actual[g].score)!=
+                        std::bit_cast<std::uint32_t>(expected[g].score)) return false;
+            }
+            if (groups>keep) {
+                std::nth_element(actual.begin(),actual.begin()+keep,actual.begin()+groups,order);
+                std::sort(expected.begin(),expected.end(),order);
+                std::vector<unsigned> ids, reference;
+                for (unsigned i=0;i<keep;++i) {
+                    ids.push_back(actual[i].group);
+                    reference.push_back(expected[i].group);
+                }
+                std::sort(ids.begin(),ids.end());
+                std::sort(reference.begin(),reference.end());
+                if (ids!=reference) return false;
+            }
+        }
+    }
+    return true;
+}
+
 int main() {
+    if (!check_host_index_scores()) {
+        std::cerr<<"Flash CPU sparse index score mismatch\n";
+        return 1;
+    }
     if (!check_cpu_int8_policy() || !check_cpu_int8_ffn()) {
         std::cerr<<"Flash CPU INT8 integration mismatch\n";
         return 1;

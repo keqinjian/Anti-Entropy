@@ -536,7 +536,7 @@ struct Rotation {
 // A completed group contributes a single index key. The last three keys
 // stay unpooled until the next chunk supplies their fourth member.
 struct Index {
-    static constexpr unsigned heads=4, dim=128, selected=full_context/4;
+    static constexpr unsigned heads=index_heads, dim=index_dim, selected=full_context/4;
     Floats pools;
     std::array<float,3*dim> tail;
     explicit Index(unsigned context):pools(pool_rows(context)*dim) {}
@@ -563,22 +563,16 @@ struct Index {
         const auto* qn=dense.scale(p+"indexer.q_norm.weight",dim);
         std::vector<unsigned> ids(n*selected);
         workers.chunks(n,[&](unsigned lo,unsigned hi) {
-            struct Candidate { float score; unsigned group; };
-            std::vector<Candidate> candidates((pos+hi)/4);
+            std::vector<IndexCandidate> candidates((pos+hi)/4);
             for (unsigned i=lo;i<hi;++i) {
                 const auto groups=(pos+i+1)/4;
                 if (groups<=selected) continue;
                 const Rotation rot(pos+i);
                 auto* query=q.data()+i*heads*dim;
                 for (unsigned h=0;h<heads;++h) rot.apply(query+h*dim,qn,dim);
-                for (unsigned g=0;g<groups;++g) {
-                    float score=0;
-                    for (unsigned h=0;h<heads;++h)
-                        score+=std::max(0.f,dot(query+h*dim,pools.data()+g*dim,dim))/std::sqrt(float(dim));
-                    candidates[g]={score,g};
-                }
+                index_scores(query,pools.data(),groups,candidates.data());
                 auto* begin=candidates.data();
-                std::nth_element(begin,begin+selected,begin+groups,[](Candidate a,Candidate b) {
+                std::nth_element(begin,begin+selected,begin+groups,[](IndexCandidate a,IndexCandidate b) {
                     return a.score==b.score ? a.group<b.group : a.score>b.score;
                 });
                 auto* result=ids.data()+i*selected;
