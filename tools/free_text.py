@@ -8,6 +8,10 @@ following. Text checks are anchors only. The code probe separates expression
 format from integer behavior on five inputs. Never count a partial rate as
 a complete suite. SSE rates use completion tokens minus one divided by the
 first-to-last content span, not server timings or exact token timestamps.
+Local runs clear inherited AE_* settings; explicitly select documented
+experimental environment variables with --inherit-experiment NAME (repeatable).
+File overrides are identified by content SHA-256, not local paths. Settings
+on a separately launched --port server are unknown to this benchmark.
 """
 import argparse
 import ast
@@ -133,10 +137,48 @@ def code_checks(text):
         return {"supported_expression": False}
 
 
+# Only the existing operator whitelist and documented DFlash experiments
+# may be inherited. Authentication and other deployment settings stay local.
+EXPERIMENT_FILES = ("AE_BUNNY_OPS", "AE_DFLASH_CUDA")
+EXPERIMENT_VALUES = {"AE_Q8_MATRIX": ("baseline", "auto", "aligned"),
+                     **{k: ("0", "1") for k in ("AE_DFLASH_SCREEN", "AE_DFLASH_PIPELINE",
+                                                "AE_DFLASH_HOST_TABLES")}}
+EXPERIMENT_NAMES = (*EXPERIMENT_FILES, *EXPERIMENT_VALUES)
+
+
+def engine_environment(names=(), environ=None):
+    source = dict(os.environ if environ is None else environ)
+    env = local_service.benchmark_environment(source, inherit_operators=False)
+    overrides = {}
+    for name in sorted(set(names)):
+        if name not in EXPERIMENT_NAMES:
+            raise ValueError("unsupported experimental environment variable")
+        value = source.get(name)
+        if not value:
+            raise ValueError(f"{name} must be set")
+        if name in EXPERIMENT_FILES:
+            try:
+                path = Path(value)
+                if not path.is_file():
+                    raise ValueError("not a regular file")
+                file = wf.identity(path, full=True)
+            except (OSError, ValueError):
+                raise ValueError(f"{name} must name a readable file") from None
+            overrides[name] = {k: file[k] for k in ("bytes", "sha256")}
+        else:
+            if value not in EXPERIMENT_VALUES[name]:
+                raise ValueError(f"invalid value for {name}")
+            overrides[name] = value
+        env[name] = value
+    return env, dict(policy="isolated", overrides=overrides)
+
+
 @contextmanager
-def endpoint(args, sampling=None):
+def endpoint(args, sampling=None, *, env=None):
     if args.ae:
-        with local_service.launch(args) as server:
+        if env is None:
+            env, _ = engine_environment()
+        with local_service.launch(args, env=env) as server:
             def turn(history, limit):
                 row = spec_compare.turn(server.port, server.headers, server.model, history, limit, sampling=sampling)
                 if row["status"] == "completed":
@@ -223,6 +265,8 @@ def main():
     p.add_argument("--model")
     p.add_argument("--gpu", type=int, default=0)
     p.add_argument("--context", type=int, default=16384)
+    p.add_argument("--inherit-experiment", action="append", default=[], choices=EXPERIMENT_NAMES,
+                   metavar="NAME", help="inherit a documented AE experiment from the parent environment (local only)")
     p.add_argument("--sample", action="store_true",
                    help="sample at temperature 0.7, top_p 0.9, top_k 20, seed 42")
     p.add_argument("--suite", choices=("short", "long", "all", "transfer"), default="all",
@@ -234,11 +278,20 @@ def main():
         p.error("pass --ae BIN --weights FILE, or --port PORT --model MODEL")
     if args.port is not None and (not 1 <= args.port <= 65535 or args.options):
         p.error("specify a loopback port and no engine options with --port")
+    if args.port is not None and args.inherit_experiment:
+        p.error("--inherit-experiment applies only to local --ae launches")
     local_service.check_benchmark_host()
+    if args.ae:
+        try:
+            env, environment = engine_environment(args.inherit_experiment)
+        except ValueError as error:
+            p.error(str(error))
+    else:
+        env, environment = None, dict(policy="external_unknown")
     sampling = dict(temperature=0.7, top_p=0.9, top_k=20, seed=42) if args.sample else dict(temperature=0)
-    with endpoint(args, sampling) as (turn, model, plan):
+    with endpoint(args, sampling, env=env) as (turn, model, plan):
         exercise(turn, args.out, args.suite, transport="OpenAI SSE", options=args.options,
-                 sampling=sampling, model=model, plan=plan)
+                 sampling=sampling, model=model, plan=plan, engine_environment=environment)
 
 
 if __name__ == "__main__":
