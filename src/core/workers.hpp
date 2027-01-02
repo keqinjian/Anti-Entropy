@@ -1,6 +1,11 @@
 #pragma once
 
+#include <algorithm>
 #include <atomic>
+#ifdef AE_QWEN_OBSERVE
+#include "core/worker_timing.hpp"
+#include <chrono>
+#endif
 #include <exception>
 #include <functional>
 #include <memory>
@@ -46,20 +51,36 @@ public:
 
     void run(const Task& task,Crew team={}) {
         const auto end=team.end?team.end:size();
+#ifdef AE_QWEN_OBSERVE
+        using Clock=std::chrono::steady_clock;
+        const bool parallel=team.begin+1<end;
+        const auto started=parallel && worker_timing::dispatch?Clock::now():Clock::time_point{};
+#endif
         for (auto i=team.begin+1;i<end;++i) {
             auto& h=*helpers_[i-1];
             h.error=nullptr;
             h.task=&task;
             h.start.release();
         }
+#ifdef AE_QWEN_OBSERVE
+        if (parallel && worker_timing::dispatch)
+            *worker_timing::dispatch+=std::chrono::duration<double,std::milli>(Clock::now()-started).count();
+#endif
         std::exception_ptr error;
         try { task(team.begin); }
         catch (...) { error=std::current_exception(); }
+#ifdef AE_QWEN_OBSERVE
+        const auto joining=parallel && worker_timing::join?Clock::now():Clock::time_point{};
+#endif
         for (auto i=team.begin+1;i<end;++i) {
             auto& h=*helpers_[i-1];
             h.done.acquire();
             if (h.error) error=h.error;
         }
+#ifdef AE_QWEN_OBSERVE
+        if (parallel && worker_timing::join)
+            *worker_timing::join+=std::chrono::duration<double,std::milli>(Clock::now()-joining).count();
+#endif
         if (error) std::rethrow_exception(error);
     }
 
@@ -119,15 +140,25 @@ public:
 
     template<class F>
     void chunks(unsigned count,F&& f,Crew team={}) {
-        const auto n=(team.end?team.end:size())-team.begin;
+        // A range with fewer items than workers cannot use the whole crew.
+        // Keep the caller as leader and leave unused helpers asleep.
+        const auto n=std::min(count,(team.end?team.end:size())-team.begin);
+        if (!n) return;
+        if (n==1) { f(0,count); return; }
         run([&](unsigned i) {
             const auto j=i-team.begin;
             f(count*j/n,count*(j+1)/n);
-        },team);
+        },{team.begin,team.begin+n});
     }
 
     template<class F>
     void jobs(unsigned n, F&& f,Crew team={}) {
+        const auto active=std::min(n,(team.end?team.end:size())-team.begin);
+        if (!active) return;
+        if (active==1) {
+            for (unsigned i=0;i<n;++i) f(team.begin,i);
+            return;
+        }
         std::atomic<unsigned> next{0};
         run([&](unsigned id){
             for (;;) {
@@ -135,7 +166,7 @@ public:
                 if (i>=n) return;
                 f(id,i);
             }
-        },team);
+        },{team.begin,team.begin+active});
     }
 };
 

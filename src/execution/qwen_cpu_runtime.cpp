@@ -206,18 +206,41 @@ Completion CpuTextRuntime::run(const Request& request,const Callbacks& cb) {
         ~Unlock() { flag.clear(std::memory_order_release); }
     } lock{x.running};
     const auto before=x.reader.stats();
+#ifdef AE_QWEN_OBSERVE
+    auto* trace=observe::cpu_trace;
+    std::optional<Callbacks> observed;
+    if (trace) {
+        observed=cb;
+        observed->on_input=[&](auto ids) {
+            trace->begin_run(ids);
+            if (cb.on_input) cb.on_input(ids);
+        };
+    }
+    const auto& callbacks=observed?*observed:cb;
+#else
+    const auto& callbacks=cb;
+#endif
     auto forward=[&](std::span<const int> history,std::size_t rows,bool want,const auto& cancelled) {
+#ifdef AE_QWEN_OBSERVE
+        if (trace) trace->tile(history,history.size()-rows,rows);
+#endif
         auto w=x.scratch(rows);
         return cpu_forward(x.reader,x.plan.weights,x.state,w,x.workers,history,rows,want,x.gdn,{},cancelled);
     };
     auto reset=[&]() noexcept { x.state.reset(); };
     try {
-        auto out=cpu_cold_text(x.tokenizer,request,x.plan.summary.context,x.plan.summary.window,cb,forward,reset,
+        auto out=cpu_cold_text(x.tokenizer,request,x.plan.summary.context,x.plan.summary.window,callbacks,forward,reset,
                                x.plan.options.input_bytes);
         const auto traffic=difference(x.reader.stats(),before);
         out.row_reads=traffic.ple_rows;
         out.row_hits=traffic.ple_hits;
         x.publish(traffic);
+#ifdef AE_QWEN_OBSERVE
+        if (trace) {
+            if (out.reason=="stop" || out.reason=="length") trace->require_complete();
+            trace->finish(out.reason);
+        }
+#endif
         return out;
     } catch (...) {
         x.publish(difference(x.reader.stats(),before));

@@ -85,9 +85,12 @@ struct Workspace {
         return Workspace(codec::PullMap::max_rows,storage,outputs,false,sm,window);
     }
 
-    // The projected rows in y start after both mixer buffers. Long prefills
-    // update each residual tile as the FFN reads it for normalization.
-    const float* deferred_projection(int n) const { return n>=2*mixer_rows ? y : nullptr; }
+    // y starts at 18432 floats per capacity row, beyond the two 8192-wide
+    // mixer buffers. Short verification can inject it directly during RMS.
+    const float* deferred_projection(const Mixer& ffn,int n) const {
+        const bool packed=n>=2 && n<=4 && (ffn.verify_mask & (1u<<n));
+        return packed || n>=2*mixer_rows ? y : nullptr;
+    }
 };
 
 // Both the target and MTP use the same four-way connection and shared FFN.
@@ -98,9 +101,12 @@ inline void mixer(const Mixer& layer,Workspace& w,cudaStream_t s,int n=1,int fir
     const auto& up=layer.up;
     const bool q8=down.format==cuda::Encoding::Q8_0 && up.format==cuda::Encoding::Q8_0;
     const bool pack_norm=n==8 || ((n>=2 && n<=4) && down.rows==260 && !expose);
-    if (q8 && pack_norm && !update) {
+    if (q8 && pack_norm) {
         const auto* panel=(layer.verify_mask & (1u<<n)) ? layer.verify_panel : nullptr;
-        cuda::norm4_packed(w.residual+8192*first,layer.norm,w.normal,s,n,panel,cuda::hc_verify_down_bytes);
+        auto* residual=w.residual+8192*first;
+        if (update) cuda::inject_norm4_packed(residual,update,w.low,layer.norm,w.normal,s,n,
+                                              panel,cuda::hc_verify_down_bytes);
+        else cuda::norm4_packed(residual,layer.norm,w.normal,s,n,panel,cuda::hc_verify_down_bytes);
         cuda::mix_q8_packed(down.data,up.data,w.normal,w.low,w.x,down.rows,s,n,layer.hc_candidate,panel,w.gate);
         return;
     }
@@ -390,7 +396,7 @@ struct Context {
     }
 
     unsigned attend(const Qsa& a,int i,Workspace& w,int start,int n,cudaStream_t s,
-                    float* raw=nullptr,bool projected=false,bool tile=false) {
+                    float* raw=nullptr,bool projected=false,bool tile=false,bool fast=false) {
         auto* cursor=(n==1 || start<0)?w.position:nullptr;
         auto* ik=raw?raw:index_k;
         auto lane=attention_lane(a,i,cursor,0,ik);
@@ -403,7 +409,7 @@ struct Context {
             }
             lane.position=start;
             return cuda::qsa_indexed(w.q,w.k,w.v,a.nq,a.nk,w.attn,lane,n,s,
-                                     {w.gdn,w.gdn_bytes,tile});
+                                     {w.gdn,w.gdn_bytes,tile,fast});
         } else if (n==1) {
             cuda::qsa(w.q,w.k,w.v,a.nq,a.nk,k,v,w.attn,w.position,s,partials,grid);
         } else {

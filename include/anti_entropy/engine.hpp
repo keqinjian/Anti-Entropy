@@ -5,6 +5,4 @@
 #include "execution/sampling.hpp"
 #include "flash/runtime.hpp"
 
-#ifdef AE_CUDA
 #include "execution/engine.hpp"
-#endif

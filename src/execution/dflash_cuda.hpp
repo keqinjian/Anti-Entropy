@@ -10,7 +10,7 @@ class DFlashCuda {
     State* state_;
     static State* create(const df::Source&,int,bool);
 public:
-    DFlashCuda(const stq::Container& file,int ordinal,bool screen_head=false);
+    DFlashCuda(const stq::Container& file,int ordinal,bool screen_head=false,bool host_tables=false);
     ~DFlashCuda();
     DFlashCuda(const DFlashCuda&)=delete;
     DFlashCuda& operator=(const DFlashCuda&)=delete;

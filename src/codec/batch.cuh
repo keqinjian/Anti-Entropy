@@ -13,7 +13,9 @@ void volta_q5_qkvz(const void* w, const float* x, float* y, int n, float* scratc
 inline constexpr int q5_panel_bytes=224;
 void cache_q5(const void* w,void* dst,int rows,cudaStream_t);
 void verify_q8(const void* w,const float* x,float* y,int cols,int rows,int n,cudaStream_t);
-void verify_q5(const void* panel,const float* x,float* y,int rows,int n,cudaStream_t);
+// For 2-4 or 8 rows optional Q8_0 beta/alpha weights share the input, writing [n,64] scales.
+void verify_q5(const void* panel,const float* x,float* y,int rows,int n,cudaStream_t,
+               const void* ba=nullptr,float* scales=nullptr);
 void verify_q6_output(const void* w,const float* x,float* y,int n,cudaStream_t);
 
 // In-place from GGUF Q8_0. Each independent tile holds 2048 weights.

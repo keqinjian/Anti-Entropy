@@ -51,7 +51,11 @@ void prepare(std::span<float> row,std::span<const float> gamma,const Rotary& r) 
 }
 
 void qwen_qsa(QwenQsaState& state,QwenQsaInput in,QwenQsaWeights w,
-              std::span<float> out,QwenQsaScratch scratch) {
+              std::span<float> out,QwenQsaScratch scratch
+#ifdef AE_QWEN_OBSERVE
+              ,QsaSelectionProbe probe
+#endif
+              ) {
     const auto rows=in.q_gate.size()/qwen_qsa_query;
     const auto capacity=state.keys.size()/qwen_qsa_kv;
     const auto start=state.position;
@@ -132,6 +136,10 @@ void qwen_qsa(QwenQsaState& state,QwenQsaInput in,QwenQsaWeights w,
         // Select from only completed visible groups. GqaRow also includes the
         // 0..3 unpooled tail tokens; an empty result is dense causal attention.
         std::span<const int> groups;
+#ifdef AE_QWEN_OBSERVE
+        const bool capture=probe.capture && probe.wanted && probe.wanted(probe.context,pos);
+        QsaHostCutoff cutoff;
+#endif
         if (indexed) {
             auto raw_iq=in.index_query.subspan(r*index_query,index_query);
             auto raw_ik=in.index_key.subspan(r*qsa_index_width,qsa_index_width);
@@ -141,8 +149,15 @@ void qwen_qsa(QwenQsaState& state,QwenQsaInput in,QwenQsaWeights w,
             if (pos%group==group-1)
                 finite(index.pools.subspan(pos/group*qsa_index_width,qsa_index_width));
             groups=qsa_index_select(index.pools,pos,raw_iq,w.index_query_norm,
-                                    scratch.selected,scratch.candidates);
+                                    scratch.selected,scratch.candidates
+#ifdef AE_QWEN_OBSERVE
+                                    ,{},capture?&cutoff:nullptr
+#endif
+                                    );
         }
+#ifdef AE_QWEN_OBSERVE
+        if (capture) probe.capture(probe.context,pos,groups,cutoff);
+#endif
         const GqaRow row{pos,groups};
         gqa_attention(qwen_qsa_shape,{state.keys,state.values},std::span(&row,1),q,
                       out.subspan(r*qwen_qsa_output,qwen_qsa_output),scratch.attention);

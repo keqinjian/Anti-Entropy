@@ -204,16 +204,17 @@ static codec::Panel panel_cost(Layout::Projection v,int window) {
     return {};
 }
 
-uint64_t Layout::plan_iq(const Model& m,uint64_t room,const Request& req,int sm,int device) {
+uint64_t Layout::plan_iq(const Model& m,uint64_t room,const Request& req,int sm,int device,bool parallel_draft) {
     const auto gains=device<0 ? cuda::bunny::IQGains{} : cuda::bunny::iq_gains(device);
     const bool verified=gains.gate.measured() || gains.down.measured() || gains.q5.measured();
     const bool decode_first=!slots && resident==segment.end && req.goal!=Goal::prefill && req.goal!=Goal::ttft;
     const bool joint=verified && decode_first;
     // For single-stream verification the compact views save work every step.
     // Give them first claim on spare VRAM until Bunny has measured costs.
-    const bool stripes=planner::striped_verify(sm) && req.mtp && req.matmul==MatmulMode::guarded;
+    const bool verify=req.mtp || parallel_draft;
+    const bool stripes=planner::striped_verify(sm) && verify && req.matmul==MatmulMode::guarded;
     const bool compact=decode_first && req.parallel==1 && !verified &&
-                       (sm==86 || (sm==89 && req.mtp) || stripes);
+                       (sm==86 || (sm==89 && verify) || stripes);
     if (!joint && !compact) retain_projections(m,room,req,sm);
     if (slots || resident!=segment.end) return 0;
     // Down-projection granularity consumes no extra space. Only replace
@@ -254,7 +255,7 @@ uint64_t Layout::plan_iq(const Model& m,uint64_t room,const Request& req,int sm,
             const bool output=i%4==3;
             const auto& t=m.find("blk."+std::to_string(i)+(output ? ".attn_output.weight" : ".attn_qkv_gate.weight"));
             if (t.type!=(output ? "Q6_K" : "Q5_K")) continue;
-            const auto math=prefill_math(req.matmul,i);
+            const auto math=prefill_schedule(req).at(i);
             const auto policy=cuda::MatrixPolicy::resolve(math,sm);
             const auto bytes=policy.retained_bytes(cuda::encoding(t.type),int(t.dims[0]),int(t.dims[1]));
             const auto ns=math.dense==MatmulMode::fast ? (output ? gains.half6 : gains.half5)
@@ -305,7 +306,7 @@ uint64_t Layout::plan_iq(const Model& m,uint64_t room,const Request& req,int sm,
     if (sm>=80 && gains.prefill_gate>0 && req.goal!=Goal::decode && req.window>=2048 && req.window<=4096 &&
         (tokens==0 || tokens>=2048)) {
         constexpr uint64_t bytes=2*256*cuda::iq_mma_expert_bytes;
-        const auto first=std::max(segment.begin,prefill_schedule(req.matmul).two_digit_start);
+        const auto first=std::max(segment.begin,prefill_schedule(req).two_digit_start);
         for (int i=first;i<segment.end && bytes<=room-used-projection_bytes;++i) {
             const auto prefix="blk."+std::to_string(i)+".ffn_";
             if (m.find(prefix+"gate_exps.weight").type!="IQ3_S" ||
@@ -333,7 +334,7 @@ void Layout::retain_projections(const Model& m,uint64_t room,const Request& req,
         if (t.dims[0]<32 || t.dims[0]*t.dims[1]>cuda::Dense::max_elements) continue;
         const int k=int(t.dims[0]),rows=int(t.dims[1]);
         const auto enc=tiled_q8(t)?cuda::Encoding::Q8x4:cuda::encoding(t.type);
-        const auto math=prefill_math(req.matmul,std::stoi(t.name.substr(4)));
+        const auto math=prefill_schedule(req).at(std::stoi(t.name.substr(4)));
         const auto policy=cuda::MatrixPolicy::resolve(math,sm);
         const Projection view{&t,policy.retained_bytes(enc,k,rows)};
         const auto prepared=policy.prepare(enc,k,rows);
@@ -782,11 +783,10 @@ void Weights::read_input(std::span<const int> ids,float* dst,int* tokens,cudaStr
     win.consumed.record(stream);
 }
 
-void Weights::enable_resident_tiles(cuda::Dense& dense) {
+void Weights::enable_resident_tiles(cuda::Dense& dense,int early) {
     if (!prefix_) return;
     // Qualify the whole guarded model. Partial mixer residency keeps
     // the previous arithmetic across both layer ranges.
-    constexpr int early=prefill_schedule(MatmulMode::guarded).half_start;
     for (int i=0;i<blocks;++i) {
         const auto& l=layers[i];
         const auto& input=i%4==3 ? l.attention.q : l.recurrent.qkvz;
@@ -805,7 +805,7 @@ void Weights::read(int i,int p,int id,std::byte* dst,unsigned lane) const {
 }
 
 Weights::Weights(const Model& m,const Layout& plan,int gpu,const std::function<bool()>& cancelled,
-                 const cuda::Dense* dense,MatmulMode mode,bool tile_output)
+                 const cuda::Dense* dense,const Request& req,bool tile_output)
     : gpu_(plan.weights+plan.projection_bytes),locked_(plan.locked_payload()),
       ram_(std::make_unique_for_overwrite<std::byte[]>((plan.map_bytes?0:plan.host_weights)+plan.host_input)),
       expert_bank(plan.cache_bytes()) {
@@ -934,11 +934,12 @@ Weights::Weights(const Model& m,const Layout& plan,int gpu,const std::function<b
             progress.submit(t);
         }
     }
-    const auto first=prefill_math(mode,plan.segment.begin);
-    const auto normal=prefill_math(mode).dense;
+    const auto schedule=prefill_schedule(req);
+    const auto first=schedule.at(plan.segment.begin);
+    const auto normal=schedule.at(blocks).dense;
     if (dense && first.dense!=normal) prefix_=std::make_unique<cuda::Dense>(*dense,first);
     auto local=[&](int layer) -> const cuda::Dense* {
-        return prefill_math(mode,layer).dense==normal ? dense : prefix_.get();
+        return schedule.at(layer).dense==normal ? dense : prefix_.get();
     };
     auto* dst=gpu_.data()+weight_end;
     for (auto [t,size,short_fp32]:plan.projections) {
@@ -978,7 +979,7 @@ Weights::Weights(const Model& m,const Layout& plan,int gpu,const std::function<b
         Bind b(weights,local(i),"blk."+std::to_string(i)+".");
         layer.attn=b.mixer("hc_attn_");
         layer.ffn=b.mixer("hc_ffn_");
-        if (mode==MatmulMode::tiled)
+        if (req.matmul==MatmulMode::tiled)
             layer.attn.hc_candidate=layer.ffn.hc_candidate=cuda::hc_candidate::split8;
         if (i%4==3) {
             layer.attention={b.matrix("attn_q",2048,8192),b.matrix("attn_k",2048,512),

@@ -1,5 +1,6 @@
 #include "execution/qwen_cpu_reader.hpp"
 #include "execution/qwen.hpp"
+#include "execution/qwen_observe.hpp"
 #include <algorithm>
 #include <functional>
 #include <limits>
@@ -72,7 +73,7 @@ void CpuWeightReader::file_read(const CpuTensor& bound,std::uint64_t offset,std:
     if (offset>t.bytes || dst.size()>t.bytes-offset || t.offset>max || t.bytes>max-t.offset)
         throw std::invalid_argument("CPU weight file range outside tensor");
     if (!dst.empty()) {
-        source.read(t.offset+offset,dst.data(),dst.size());
+        observe::measure(&observe::Timing::file_read,[&]{source.read(t.offset+offset,dst.data(),dst.size());});
         stats_.file_bytes+=dst.size(); ++stats_.file_reads;
     }
 }
@@ -146,7 +147,10 @@ void CpuWeightReader::project(const CpuTensor& bound,std::size_t rows,std::span<
     disjoint(std::as_bytes(routed_),input,output);
     if (!rows) return;
     if (resident(bound)) {
-        cpu::project({bound.tensor->type,m.cols,m.channels,read(bound,m.base,m.matrix_bytes)},rows,input,output,workers_,crew_);
+        const auto data=read(bound,m.base,m.matrix_bytes);
+        observe::measure(&observe::Timing::matrix,[&]{
+            cpu::project({bound.tensor->type,m.cols,m.channels,data},rows,input,output,workers_,crew_);
+        });
         return;
     }
     const auto stripe=packed_.size()/m.row_bytes;
@@ -154,7 +158,9 @@ void CpuWeightReader::project(const CpuTensor& bound,std::size_t rows,std::span<
     for (std::size_t first=0;first<m.channels;) {
         const auto count=std::min(stripe,m.channels-first);
         auto weights=read(bound,m.base+first*m.row_bytes,count*m.row_bytes);
-        cpu::project_strided({bound.tensor->type,m.cols,count,weights},rows,input,output.subspan(first),m.channels,workers_,crew_);
+        observe::measure(&observe::Timing::matrix,[&]{
+            cpu::project_strided({bound.tensor->type,m.cols,count,weights},rows,input,output.subspan(first),m.channels,workers_,crew_);
+        });
         first+=count;
     }
 }
@@ -218,7 +224,7 @@ void CpuWeightReader::ple_rows(std::span<const int> history,std::size_t rows,std
     Expanded expanded;
     for (std::size_t r=0;r<rows;++r) {
         auto before=ple_->stats;
-        ple_->read(index_->ple_rows(history.first(begin+r+1)),packed);
+        observe::measure(&observe::Timing::ple_read,[&]{ple_->read(index_->ple_rows(history.first(begin+r+1)),packed);});
         expand(packed,expanded);
         std::copy(expanded.begin(),expanded.end(),output.begin()+r*width);
         const auto misses=(ple_->stats.rows-before.rows)-(ple_->stats.hits-before.hits);

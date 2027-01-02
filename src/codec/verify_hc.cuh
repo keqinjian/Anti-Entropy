@@ -92,6 +92,43 @@ void down(const Stripe* __restrict__ panel, const float4* __restrict__ normal,
     }
 }
 
+// Boost splits one 8192-element dot product across warps. This changes
+// the FP32 addition order, so the reference path keeps down() above.
+template<int N, int Parts>
+__global__ void parallel_down(const Stripe* __restrict__ panel, const float4* __restrict__ normal,
+                              float* __restrict__ low, float* __restrict__ packed) {
+    __shared__ float partial[N][Parts];
+    const int row = blockIdx.x, lane = threadIdx.x;
+    const int token = threadIdx.y / Parts, part = threadIdx.y % Parts;
+    if (row < 256 && threadIdx.y == 0) {
+        const auto* next = reinterpret_cast<const char*>(panel + down_rows + row);
+        #pragma unroll
+        for (int i = lane * 128; i < sizeof(Stripe); i += 32 * 128)
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(next + i));
+    }
+    normal += token * 2048 + lane;
+    float sum = 0;
+    #pragma unroll
+    for (int j = 0; j < 16 / Parts; ++j) {
+        const int k = part * (16 / Parts) + j;
+        const Packet w(panel[row], k);
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) sum = dot4(sum, w.group(g), normal[(4 * k + g) * 32]);
+    }
+    sum = warp_sum(sum);
+    if (!lane) partial[token][part] = sum;
+    __syncthreads();
+    if (threadIdx.y == 0 && lane < N) {
+        float z = 0;
+        #pragma unroll
+        for (int i = 0; i < Parts; ++i) z += partial[lane][i];
+        z *= .25f;
+        const float result = (row < 256 ? z : 2.f) * sigmoid(z);
+        low[lane * 260 + row] = result;
+        if (row < 256) packed[lane * 256 + packed_column(row)] = result;
+    }
+}
+
 template<int N>
 __global__ void up(const Stripe* __restrict__ panel, const float* __restrict__ normal,
                    const float4* __restrict__ packed, float* __restrict__ x) {

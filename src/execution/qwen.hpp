@@ -65,6 +65,8 @@ inline KvFormat parse_kv_format(std::string_view name) {
     throw std::invalid_argument("--kv-format expects f32, f16, i8, prefix8, fit, fit-i8 or adaptive");
 }
 
+inline constexpr int default_boost_prefix=16;
+
 struct Request {
     KvFormat kv_format=KvFormat::f32;
     MatmulMode matmul=MatmulMode::strict;
@@ -102,6 +104,8 @@ struct Request {
     bool auto_codec=false; // Boost may select a layout when no codec was specified.
     std::vector<unsigned> stage_cuts; // Exclusive Qwen4 layer ends in GPU grant order, excluding the last stage.
     std::shared_ptr<const JsonSchema> json_schema;
+    bool fast_attention=false; // Tiled GDN and FP16 sparse attention, prefill only.
+    int boost_prefix=default_boost_prefix; // Protected layers before mixed prefill switches to its tail recipe.
 };
 
 struct Completion {

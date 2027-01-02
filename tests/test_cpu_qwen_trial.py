@@ -32,6 +32,28 @@ class CpuQwenTrialTests(unittest.TestCase):
                 self.assertEqual(result.stdout, "")
                 self.assertIn("weights path", result.stderr)
 
+    def test_observation_argument_contract(self):
+        if "--observe-file" not in self.run_trial("--help").stdout:
+            self.skipTest("AE_QWEN_OBSERVE not compiled")
+        with tempfile.TemporaryDirectory() as root:
+            path = str(pathlib.Path(root) / "missing")
+            out = str(pathlib.Path(root) / "observation.jsonl")
+            common = (path, "--cores", "1", "--ram-mib", "1024")
+            for args, reason in [
+                (("--plan", "--observe-file", out, "--observe-timing"), "observation requires"),
+                (("--tokens", "1", "--observe-file", out), "observation requires"),
+                (("--tokens", "1", "--observe-file", out, "--observe-pos", "0", "--observe-timing"), "observation requires"),
+                (("--tokens", "1", "--observe-file", out, "--observe-pos", "0,0"), "duplicate or out-of-context"),
+                (("--tokens", "1", "--observe-file", out, "--observe-pos", "2048"), "duplicate or out-of-context"),
+                (("--tokens", "1", "--observe-file", out, "--observe-timing", "--trace"), "cannot be combined"),
+                (("--tokens", "1", "--observe-file", out, "--observe-pos", "0", "--max-tokens", "2"), "requires --max-tokens 1"),
+                (("--tokens", "1", "--observe-file", out, "--observe-pos", "1", "--max-tokens", "1"), "present in the actual input"),
+            ]:
+                result = self.run_trial(*common, *args)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(reason, result.stderr)
+                self.assertFalse(pathlib.Path(out).exists())
+
     def test_invalid_arguments_before_loading(self):
         # The path doesn't exist. Every case must fail at argument parsing,
         # not at model I/O or inference.

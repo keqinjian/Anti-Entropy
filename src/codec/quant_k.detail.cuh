@@ -118,6 +118,23 @@ __device__ __forceinline__ float value(const IQ3S* p, int i) {
     return iq3(p[i / 256], i / 32 % 8, i % 32);
 }
 
+// Short FP32 verification and Tensor Core prefill consume the same
+// four signed codebook values in adjacent input-column order.
+template<int base>
+inline constexpr unsigned iq4_table=(flash::grid::iq4[base]&255u) |
+    ((flash::grid::iq4[base+1]&255u)<<8) | ((flash::grid::iq4[base+2]&255u)<<16) |
+    ((flash::grid::iq4[base+3]&255u)<<24);
+
+__device__ __forceinline__ unsigned iq4_quartet(const IQ4XS& b,int g,int q) {
+    const auto packed=reinterpret_cast<const unsigned*>(b.qs+16*g)[q&3];
+    const unsigned keys=(packed>>(q&4))&0x0f0f0f0fu;
+    const unsigned idx=__byte_perm(keys|(keys>>4),0,0x4420);
+    const unsigned lo=__byte_perm(iq4_table<0>,iq4_table<4>,idx&0x7777);
+    const unsigned hi=__byte_perm(iq4_table<8>,iq4_table<12>,idx&0x7777);
+    const unsigned mask=__byte_perm(0,~0u,(idx>>1)&0x4444);
+    return (lo&~mask)|(hi&mask);
+}
+
 __device__ __forceinline__ int iq4_code(const std::uint8_t* qs, int lane) {
     const int key = (qs[lane & 15] >> (4 * (lane / 16))) & 15;
     return __ldg(iq_grid.iq4 + key);

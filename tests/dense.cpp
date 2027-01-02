@@ -105,6 +105,14 @@ static_assert(TensorTile::fit(packed_type,Layout::pair,2048,12288,4096,false,96u
 static_assert(guarded.at(0).routed==RoutedMath::fp32 && guarded.at(1).routed==RoutedMath::i8x3);
 static_assert(guarded.at(16).routed==RoutedMath::i8x2 && guarded.at(16).half_min_rows==1024);
 
+constexpr auto early_schedule=ae::qwen::prefill_schedule(ae::MatmulMode::guarded,4);
+static_assert(early_schedule.at(0).routed==RoutedMath::fp32 && early_schedule.at(3).routed==RoutedMath::i8x3);
+static_assert(early_schedule.at(3).compressed_q8 && !early_schedule.at(4).compressed_q8 && early_schedule.at(4).routed==RoutedMath::i8x2);
+
+constexpr auto minimum=ae::qwen::prefill_schedule(ae::MatmulMode::guarded,0);
+static_assert(minimum.at(0).routed==RoutedMath::i8x3 && minimum.at(0).dense==ae::MatmulMode::strict);
+static_assert(minimum.at(1).routed==RoutedMath::i8x2 && minimum.at(1).dense==ae::MatmulMode::fast);
+
 constexpr ExpertPolicy ada{89,true};
 static_assert(ada.select(RoutedMath::i8x4,Encoding::Q6x4,1023)==RoutedMath::fp32);
 static_assert(ada.select(RoutedMath::i8x4,Encoding::Q6x4,1024)==RoutedMath::i8x4);
@@ -237,7 +245,7 @@ void short_iq(Stream& stream) {
             matvec(type,other,expanded.data<float>(),up.data<float>(),k,m,stream,routes,p->ids,k,m,stride);
             swiglu(raw.data<float>(),up.data<float>(),routes*m,stream);
         }
-        for (int n:{1,3,4,5,8,9,13,16}) {
+        for (int n:{1,2,3,4,5,8,9,13,16}) {
             check(cudaMemsetAsync(result.data(),0xff,n*8*m*sizeof(float),stream));
             direct_iq(type,bank.data(),other,fused?in.data<float>():expanded.data<float>(),result.data<float>(),
                       n,p->top,n==1?p->ids:p->slots,stream,stride);
@@ -246,7 +254,6 @@ void short_iq(Stream& stream) {
             check(cudaMemcpyAsync(b.data(),result.data(),b.size()*4,cudaMemcpyDeviceToHost,stream));
             stream.wait();
             if (a!=b) throw std::runtime_error("direct IQ route differs from independent rows");
-            if (!fused && type!=Encoding::IQ3_S) continue;
             check(cudaMemsetAsync(result.data(),0xff,n*8*m*sizeof(float),stream));
             direct_iq(type,bank.data(),other,fused?in.data<float>():expanded.data<float>(),result.data<float>(),
                       n,p->top,n==1?p->ids:p->slots,stream,stride,true);

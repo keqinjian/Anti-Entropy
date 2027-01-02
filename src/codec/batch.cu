@@ -1,5 +1,6 @@
 #include "backends/kernel_params.cuh"
 #include "batch.cuh"
+#include "verify_input.cuh"
 #include "quant_k.detail.cuh"
 #include "q5_dot.cuh"
 #include "gated.cuh"
@@ -329,6 +330,15 @@ __device__ __forceinline__ void tile(const T* w, const float* x, float* y,
     }
 }
 
+template<int K>
+__device__ __forceinline__ float q8_dot(const Q8* w, const float* x) {
+    float sum = 0;
+    #pragma unroll 8
+    for (int i = threadIdx.x; i < K; i += 32)
+        sum = fmaf(value(w, i), x[i], sum);
+    return warp_sum(sum);
+}
+
 // Coalesce a short projection into one read per Q8 row. Each warp
 // replays the same reduction for one token, avoiding a padded fourth dot.
 template<int K, int Channels>
@@ -341,11 +351,7 @@ __global__ void short_q8(const Q8* w, const float* x, float* y, int rows) {
     __syncthreads();
     const int token = warp / Channels, j = warp % Channels;
     const auto* b = reinterpret_cast<const Q8*>(cache) + j * (K / 32);
-    float sum = 0;
-    #pragma unroll 8
-    for (int i = lane; i < K; i += 32)
-        sum = fmaf(value(b, i), x[token * K + i], sum);
-    sum = warp_sum(sum);
+    const float sum = q8_dot<K>(b, x + token * K);
     if (!lane) y[token * rows + blockIdx.x * Channels + j] = sum;
 }
 
@@ -654,10 +660,22 @@ __global__ void k_panel(const Q5* w,Q5Panel* panel) {
 // Reuse each activation across adjacent channels as well as draft rows.
 // Keep the original affine codes, K order and FP32 accumulation. A binary16
 // scale times a six-bit gain and a five-bit code fits the FP32 significand.
-template<int N>
+template<int N,bool Paired=false>
 __global__ void k_verify(const Q5Panel* __restrict__ w,const float* __restrict__ x,
-                         float* __restrict__ y,int rows) {
-    const int lane=threadIdx.x, row=(blockIdx.x*blockDim.y+threadIdx.y)*2;
+                         float* __restrict__ y,int rows,const Q8* ba,float* scales) {
+    const int lane=threadIdx.x;
+    // Start all 64 beta/alpha projections before the main QKVZ wave.
+    // Each active warp follows the same lane order as short_q8<2048>.
+    constexpr int aux=Paired ? (N==8 ? 128 : 64) : 0;
+    if (Paired && blockIdx.x<aux) {
+        const int token=threadIdx.y+4*(blockIdx.x/64);
+        if (token>=N) return;
+        const int row=blockIdx.x%64;
+        const float sum=q8_dot<2048>(ba+row*64,x+token*2048);
+        if (!lane) scales[token*64+row]=sum;
+        return;
+    }
+    const int row=((blockIdx.x-aux)*blockDim.y+threadIdx.y)*2;
     float sums[N][2]={};
     #pragma unroll 1
     for (int b=0;b<8;++b) {
@@ -691,7 +709,37 @@ __global__ void k_verify(const Q5Panel* __restrict__ w,const float* __restrict__
         }
     }
 }
+
+// All five QSA projections consume the same 2048 activations. Keep the
+// two-channel short GEMV tile and queue narrow projections ahead of Q.
+template<int N>
+__global__ void qsa_q6(verify_input::Weights w, const float* x, verify_input::Outputs y) {
+    const int row = 2 * (blockIdx.x * warps + threadIdx.y);
+    if (row < 640) {
+        const bool iq = row >= 128;
+        const int offset = iq ? row - 128 : row;
+        const auto* b = static_cast<const BF*>(iq ? w.iq : w.ik);
+        tile<2, N>(b + offset * 2048, x, (iq ? y.iq : y.ik) + offset,
+                   2048, iq ? 512 : 128, 2048, N, nullptr, 1);
+    } else if (row < 1664) {
+        const bool k = row < 1152;
+        const int offset = row - (k ? 640 : 1152);
+        const auto* b = static_cast<const Q8*>(k ? w.k : w.v);
+        tile<2, N>(b + offset * 64, x, (k ? y.k : y.v) + offset, 2048, 512, 64, N, nullptr, 1);
+    } else {
+        const int offset = row - 1664;
+        tile<2, N>(static_cast<const Q6*>(w.q) + offset * 8, x, y.q + offset,
+                   2048, 8192, 8, N, nullptr, 1);
+    }
+}
 } // namespace
+
+bool verify_input::project_q6(Weights w, const float* x, Outputs y, int n, cudaStream_t s) {
+    if (n < 2 || (n > 4 && n != 8)) return false;
+    auto kernel = n == 8 ? qsa_q6<8> : n == 2 ? qsa_q6<2> : n == 3 ? qsa_q6<3> : qsa_q6<4>;
+    kernel<<<(1664 + 8192) / (2 * warps), dim3(32, warps), 0, s>>>(w, x, y);
+    return true;
+}
 
 void verify_q6_output(const void* w,const float* x,float* y,int n,cudaStream_t stream) {
     auto kernel=n==2 ? q6_output<2> : n==3 ? q6_output<3> : q6_output<4>;
@@ -702,9 +750,15 @@ void cache_q5(const void* w,void* dst,int rows,cudaStream_t stream) {
     k_panel<<<rows,dim3(32,8),0,stream>>>(static_cast<const Q5*>(w),static_cast<Q5Panel*>(dst));
 }
 
-void verify_q5(const void* panel,const float* x,float* y,int rows,int n,cudaStream_t stream) {
-    auto kernel=n==4 ? k_verify<4> : n==3 ? k_verify<3> : n==2 ? k_verify<2> : k_verify<1>;
-    kernel<<<rows/8,dim3(32,4),0,stream>>>(static_cast<const Q5Panel*>(panel),x,y,rows);
+void verify_q5(const void* panel,const float* x,float* y,int rows,int n,cudaStream_t stream,
+               const void* ba,float* scales) {
+    const auto kernel=ba ? (n==8 ? k_verify<8,true> : n==4 ? k_verify<4,true> :
+                            n==3 ? k_verify<3,true> : k_verify<2,true>)
+                         : (n==8 ? k_verify<8> : n==4 ? k_verify<4> : n==3 ? k_verify<3> :
+                            n==2 ? k_verify<2> : k_verify<1>);
+    const int aux=ba ? (n==8 ? 128 : 64) : 0;
+    kernel<<<rows/8+aux,dim3(32,4),0,stream>>>(
+        static_cast<const Q5Panel*>(panel),x,y,rows,static_cast<const Q8*>(ba),scales);
 }
 
 void pack_q8_tiles(void* weights, int count, cudaStream_t stream) {

@@ -26,13 +26,107 @@ struct QsaHostCandidate {
     float score;
     int id;
 };
+#ifdef AE_QWEN_OBSERVE
+struct QsaHostCutoff {
+    QsaHostCandidate kept{0,-1},rejected{0,-1};
+};
+#endif
+
+// Explicit opt-in dot kernel. The query uses channel-major [128,4]
+// layout; keys are 1..4 consecutive complete group rows, and dots writes
+// exactly count*4 floats. Each YMM keeps two
+// independent groups of four head dots, and two pairs may share the query
+// load. Resolve once per caller, never dispatch unsupported ISA instructions.
+inline constexpr std::size_t qsa_index_dot_groups=4;
+inline constexpr std::size_t qsa_index_packed_floats=qsa_index_width*qsa_index_heads;
+using QsaIndexBlockDot = void(*)(const float*,const float*,std::size_t,float*);
+QsaIndexBlockDot qsa_index_block_dot(bool allow_simd=true);
+
+struct QsaIndexAcceleration {
+    // Null dot preserves the original scalar reference. The caller can
+    // reserve exactly qsa_index_packed_floats floats only when opting in.
+    QsaIndexBlockDot dot=nullptr;
+    std::span<float> packed_query{};
+};
 
 namespace detail {
-inline void qsa_index_normalize(float* row,std::span<const float> gamma,std::size_t position) {
+void qsa_index_block_avx2(const float*,const float*,std::size_t,float*);
+
+inline float qsa_index_add_score(float score,float dot) {
+    if (!std::isfinite(dot)) throw std::runtime_error("nonfinite host QSA index dot");
+    return score+std::max(0.f,dot)*0.08838834764831844f;
+}
+inline float qsa_index_score(const float* dots) {
+    float score=0;
+    for (std::size_t h=0;h<qsa_index_heads;++h) score=qsa_index_add_score(score,dots[h]);
+    return score;
+}
+inline bool qsa_index_better(QsaHostCandidate a,QsaHostCandidate b) {
+    return a.score>b.score || (a.score==b.score && a.id<b.id);
+}
+// Seen is the local insertion ordinal (or keep once full), distinct from
+// the candidate's logical ID. This also supports exact merging of heaps.
+inline void qsa_index_heap_add(QsaHostCandidate* heap,std::size_t seen,QsaHostCandidate candidate) {
+    constexpr auto keep=qsa_index_selected;
+    if (!std::isfinite(candidate.score)) throw std::runtime_error("nonfinite host QSA index score");
+    if (seen<keep) {
+        heap[seen]=candidate;
+        if (seen+1==keep) std::make_heap(heap,heap+keep,qsa_index_better);
+    } else if (qsa_index_better(candidate,heap[0])) {
+        std::pop_heap(heap,heap+keep,qsa_index_better);
+        heap[keep-1]=candidate;
+        std::push_heap(heap,heap+keep,qsa_index_better);
+    }
+}
+inline void qsa_index_insert(QsaHostCandidate* heap,std::size_t id,float score) {
+    qsa_index_heap_add(heap,id,{score,int(id)});
+}
+
+inline std::size_t qsa_index_visible_groups(std::span<const float> pools,std::size_t position,
+                                            std::span<const float> raw_q,std::span<const float> qnorm) {
+    constexpr auto width=qsa_index_width,heads=qsa_index_heads;
+    if (position==std::numeric_limits<std::size_t>::max() || pools.size()%width ||
+        raw_q.size()!=heads*width || qnorm.size()!=width)
+        throw std::invalid_argument("inconsistent host QSA select spans or position");
+    const auto groups=(position+1)/qsa_index_group;
+    if (groups>pools.size()/width || groups>std::size_t(std::numeric_limits<int>::max()))
+        throw std::invalid_argument("host QSA select needs materialized groups");
+    return groups;
+}
+inline void qsa_index_require_scratch(std::span<int> selected,std::span<QsaHostCandidate> scratch) {
+    if (selected.size()<qsa_index_selected || scratch.size()<qsa_index_selected)
+        throw std::invalid_argument("host QSA sparse selection scratch too small");
+}
+inline std::span<const int> qsa_index_selected_ids(std::span<int> selected,const QsaHostCandidate* heap) {
+    constexpr auto keep=qsa_index_selected;
+    for (std::size_t i=0;i<keep;++i) selected[i]=heap[i].id;
+    std::sort(selected.begin(),selected.begin()+keep);
+    return selected.first(keep);
+}
+
+// Consume a contiguous logical range, outputting each score in order. The
+// last block can be short; the kernel reads only keys in this range.
+template<class Emit>
+void qsa_index_scan(std::span<const float> pools,std::size_t begin,std::size_t end,
+                    const float* packed,QsaIndexBlockDot dot,Emit&& emit) {
+    constexpr auto width=qsa_index_width,heads=qsa_index_heads;
+    for (std::size_t g=begin;g<end;g+=qsa_index_dot_groups) {
+        const auto count=std::min(end-g,qsa_index_dot_groups);
+        std::array<float,qsa_index_dot_groups*heads> dots;
+        dot(packed,pools.data()+g*width,count,dots.data());
+        for (std::size_t i=0;i<count;++i)
+            emit(g+i,qsa_index_score(dots.data()+i*heads));
+    }
+}
+
+inline float qsa_index_inv_rms(const float* row) {
     float sum=0;
     for (std::size_t d=0;d<qsa_index_width;++d) sum=std::fma(row[d],row[d],sum);
     if (!std::isfinite(sum)) throw std::runtime_error("nonfinite host QSA index RMS");
-    const float inv=1.f/std::sqrt(sum/qsa_index_width+1e-6f);
+    return 1.f/std::sqrt(sum/qsa_index_width+1e-6f);
+}
+inline void qsa_index_normalize(float* row,std::span<const float> gamma,std::size_t position) {
+    const float inv=qsa_index_inv_rms(row);
     for (std::size_t d=0;d<qsa_index_width;++d) row[d]=row[d]*inv*gamma[d];
     for (unsigned d=0;d<32;++d) {
         const float theta=float(position)*std::pow(1e7f,-float(d)/32.f);
@@ -42,6 +136,31 @@ inline void qsa_index_normalize(float* row,std::span<const float> gamma,std::siz
     }
     for (std::size_t d=0;d<qsa_index_width;++d)
         if (!std::isfinite(row[d])) throw std::runtime_error("nonfinite host QSA index transform");
+}
+// Pack normalized head queries directly into the caller's 2 KiB panel.
+// No second normalized copy or duplicated pair query is needed. All four
+// heads have the same text position, so reuse the same FP32 sine/cosine.
+inline void qsa_index_pack_query(std::span<const float> raw_q,std::span<const float> gamma,
+                                 std::size_t position,float* packed) {
+    constexpr auto width=qsa_index_width,heads=qsa_index_heads;
+    for (std::size_t h=0;h<heads;++h) {
+        const auto* row=raw_q.data()+h*width;
+        const float inv=qsa_index_inv_rms(row);
+        for (std::size_t d=0;d<width;++d) packed[d*heads+h]=row[d]*inv*gamma[d];
+    }
+    for (unsigned d=0;d<32;++d) {
+        const float theta=float(position)*std::pow(1e7f,-float(d)/32.f);
+        const float c=std::cos(theta),s=std::sin(theta);
+        for (std::size_t h=0;h<heads;++h) {
+            auto& a=packed[d*heads+h];
+            auto& b=packed[(d+32)*heads+h];
+            const float x=a,y=b;
+            a=x*c-y*s;
+            b=x*s+y*c;
+        }
+    }
+    for (std::size_t i=0;i<qsa_index_packed_floats;++i)
+        if (!std::isfinite(packed[i])) throw std::runtime_error("nonfinite host QSA index transform");
 }
 } // namespace detail
 
@@ -85,55 +204,70 @@ inline void qsa_index_append(QsaHostIndex state,std::size_t start,
 // the 0..3 live tail tokens, irrespective of group scores.
 // Uses a bounded heap: O(groups*heads*width + groups*log(512)), no full sort
 // or score bank, and never normalizes/scores queries for a dense row.
-// The caller owns output and scratch. Their spans must be disjoint from
+// The caller owns output and all acceleration scratch. The spans must be disjoint from
 // each other and every input (unchecked precondition). Numeric inputs must
 // be finite; a nonfinite sparse score is an error, not a sortable candidate.
 // On failure scratch may change, but no selected IDs are written.
 inline std::span<const int> qsa_index_select(std::span<const float> pools,
     std::size_t position,std::span<const float> raw_q,std::span<const float> qnorm,
-    std::span<int> selected,std::span<QsaHostCandidate> scratch) {
+    std::span<int> selected,std::span<QsaHostCandidate> scratch,
+    QsaIndexAcceleration accel={}
+#ifdef AE_QWEN_OBSERVE
+    ,QsaHostCutoff* cutoff=nullptr
+#endif
+    ) {
     constexpr auto width=qsa_index_width,heads=qsa_index_heads,keep=qsa_index_selected;
-    if (position==std::numeric_limits<std::size_t>::max() || pools.size()%width ||
-        raw_q.size()!=heads*width || qnorm.size()!=width)
-        throw std::invalid_argument("inconsistent host QSA select spans or position");
-    const auto groups=(position+1)/qsa_index_group;
-    if (groups>pools.size()/width || groups>std::size_t(std::numeric_limits<int>::max()))
-        throw std::invalid_argument("host QSA select needs materialized groups");
+    const auto groups=detail::qsa_index_visible_groups(pools,position,raw_q,qnorm);
+#ifdef AE_QWEN_OBSERVE
+    if (cutoff) *cutoff={};
+#endif
     if (groups<=keep) return {};
-    if (selected.size()<keep || scratch.size()<keep)
-        throw std::invalid_argument("host QSA sparse selection scratch too small");
+    detail::qsa_index_require_scratch(selected,scratch);
 
-    std::array<float,heads*width> q;
-    std::copy(raw_q.begin(),raw_q.end(),q.begin());
-    for (std::size_t h=0;h<heads;++h)
-        detail::qsa_index_normalize(q.data()+h*width,qnorm,position);
-    const auto better=[](QsaHostCandidate a,QsaHostCandidate b) {
-        return a.score>b.score || (a.score==b.score && a.id<b.id);
-    };
     auto* heap=scratch.data();
-    for (std::size_t g=0;g<groups;++g) {
-        const auto* key=pools.data()+g*width;
-        float score=0;
-        for (std::size_t h=0;h<heads;++h) {
-            float dot=0;
-            for (std::size_t d=0;d<width;++d) dot=std::fma(q[h*width+d],key[d],dot);
-            if (!std::isfinite(dot)) throw std::runtime_error("nonfinite host QSA index dot");
-            score+=std::max(0.f,dot)*0.08838834764831844f;
+    auto insert=[&](std::size_t id,float score) {
+#ifdef AE_QWEN_OBSERVE
+        if (cutoff && id>=keep) {
+            const QsaHostCandidate candidate{score,int(id)};
+            const auto excluded=detail::qsa_index_better(candidate,heap[0])?heap[0]:candidate;
+            if (cutoff->rejected.id<0 || detail::qsa_index_better(excluded,cutoff->rejected))
+                cutoff->rejected=excluded;
         }
-        if (!std::isfinite(score)) throw std::runtime_error("nonfinite host QSA index score");
-        const QsaHostCandidate candidate{score,int(g)};
-        if (g<keep) {
-            heap[g]=candidate;
-            if (g+1==keep) std::make_heap(heap,heap+keep,better);
-        } else if (better(candidate,heap[0])) {
-            std::pop_heap(heap,heap+keep,better);
-            heap[keep-1]=candidate;
-            std::push_heap(heap,heap+keep,better);
+#endif
+        detail::qsa_index_insert(heap,id,score);
+    };
+    if (!accel.dot) {
+        std::array<float,heads*width> q;
+        std::copy(raw_q.begin(),raw_q.end(),q.begin());
+        for (std::size_t h=0;h<heads;++h)
+            detail::qsa_index_normalize(q.data()+h*width,qnorm,position);
+        for (std::size_t g=0;g<groups;++g) {
+            const auto* key=pools.data()+g*width;
+            float score=0;
+            for (std::size_t h=0;h<heads;++h) {
+                float dot=0;
+                for (std::size_t d=0;d<width;++d)
+                    dot=std::fma(q[h*width+d],key[d],dot);
+                score=detail::qsa_index_add_score(score,dot);
+            }
+            insert(g,score);
         }
+    } else {
+        if (accel.packed_query.size()<qsa_index_packed_floats)
+            throw std::invalid_argument("host QSA packed query scratch too small");
+        auto* q=accel.packed_query.data();
+        detail::qsa_index_pack_query(raw_q,qnorm,position,q);
+        // No score bank: score a small block, then insert in exactly the
+        // same logical group order as the scalar path. The last block may
+        // have 1..3 groups and cannot read a future row.
+        detail::qsa_index_scan(pools,0,groups,q,accel.dot,[&](std::size_t id,float score) {
+            insert(id,score);
+        });
     }
-    for (std::size_t i=0;i<keep;++i) selected[i]=heap[i].id;
-    std::sort(selected.begin(),selected.begin()+keep);
-    return selected.first(keep);
+#ifdef AE_QWEN_OBSERVE
+    if (cutoff) cutoff->kept=heap[0];
+#endif
+    return detail::qsa_index_selected_ids(selected,heap);
 }
 
 } // namespace ae::cpu

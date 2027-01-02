@@ -120,12 +120,12 @@ public:
     }
     // Time actual single-stage replays, leaving the captured graph intact.
     // A pending prefill owns the stamps until its normal fence.
-    void launch(const cuda::Graph& graph,cudaStream_t s,int start,int rows) {
-        if (!rows || used_) return graph.launch(s);
+    void launch(cudaStream_t s,int start,int rows,auto&& submit) {
+        if (!rows || used_) return submit();
         start_=start;
         verify_=rows;
         cuda::check(cudaEventRecord(events_[0].event,s));
-        graph.launch(s);
+        submit();
         cuda::check(cudaEventRecord(events_[1].event,s));
     }
     void head(cudaStream_t s) {
@@ -153,7 +153,7 @@ public:
     template<class Matrix> void projection(const Matrix&,int) {}
     template<class Matrix> void output(const Matrix&,const void*) {}
     void experts(cuda::RoutedMath) {}
-    void launch(const cuda::Graph& graph,cudaStream_t s,int,int) { graph.launch(s); }
+    void launch(cudaStream_t,int,int,auto&& submit) { submit(); }
     void head(cudaStream_t) {}
     void mark(cudaStream_t,int=0) {}
     void finish(int,int,int,int,int) {}

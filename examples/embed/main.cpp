@@ -4,16 +4,22 @@
 #include <stdexcept>
 
 int main(int argc,char** argv) try {
-    if (argc!=2) {
-        std::cerr<<"usage: embed WEIGHTS_DIRECTORY\n";
+    const bool cpu=argc==3 && std::string_view(argv[2])=="--cpu";
+    if (argc!=2 && !cpu) {
+        std::cerr<<"usage: embed WEIGHTS_DIRECTORY [--cpu]\n";
         return 2;
     }
     auto model=ae::read_model(std::array{std::filesystem::u8path(argv[1])});
     std::cout<<model.count<<" tensors\n";
-#ifdef AE_CUDA
     ae::Limits budget;
-    budget.gpus={0};
-    budget.caps={32*1024*ae::MiB};
+#ifdef AE_CUDA
+    if (!cpu) {
+        budget.gpus={0};
+        budget.caps={32*1024*ae::MiB};
+    }
+#else
+    if (!cpu) return 0; // Preserve the lightweight catalog example.
+#endif
     auto host=ae::probe_limited(budget.gpus,budget.cores);
     if (!budget.cores || budget.cores>host.cores)
         throw std::runtime_error("invalid physical CPU budget");
@@ -21,7 +27,8 @@ int main(int argc,char** argv) try {
     const auto flash=ae::flash::matches(model);
     settings.context=flash?2048:4096;
     settings.prefix_cache=!flash;
-    settings=ae::recommend(model,host,budget,settings,ae::Goal::balanced);
+    if (!cpu)
+        settings=ae::recommend(model,host,budget,settings,ae::Goal::balanced);
     ae::Engine engine(model,host,budget,settings);
     ae::Callbacks cb;
     cb.emit=[](std::string_view piece){ std::cout<<piece<<std::flush; };
@@ -33,7 +40,6 @@ int main(int argc,char** argv) try {
     if (result.prompt_tokens!=tokens) return 1;
     std::cout<<'\n';
     if (result.reason!="stop") return 1;
-#endif
 } catch (const std::exception& e) {
     std::cerr<<e.what()<<'\n';
     return 1;

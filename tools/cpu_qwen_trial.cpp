@@ -1,5 +1,6 @@
 // Opt-in research executable only: no public Engine/Studio serving route.
 #include "execution/qwen_cpu_runtime.hpp"
+#include "execution/qwen_observe.hpp"
 #include "planner/inspect.hpp"
 #include "../apps/cli_runtime.hpp"
 
@@ -45,6 +46,10 @@ void help() {
         "  [--input-ids]                    (trace actual encoded input IDs to stderr)\n"
         "  [--trace]                        (top-five full-vocabulary log probabilities to stderr)\n"
         "  [--output-ids]                   (append IDs to stderr result JSON)\n"
+#ifdef AE_QWEN_OBSERVE
+        "  [--observe-file NEW_PATH --observe-pos POS,POS,...] (at most eight absolute zero-based rows)\n"
+        "  [--observe-file NEW_PATH --observe-timing] (separate CPU inclusive phase ledger)\n"
+#endif
         "No GPU, HTTP, Studio, tools, prefix cache or speculative decoding.\n";
 }
 
@@ -69,6 +74,11 @@ struct Trial {
     Request request;
     CpuTextOptions options;
     bool output_ids=false,input_ids=false,trace=false;
+#ifdef AE_QWEN_OBSERVE
+    std::filesystem::path observe_file;
+    std::vector<std::size_t> observe_pos;
+    bool observe_timing=false;
+#endif
 };
 
 // Shared comma-separated numeric grammar for arguments and UTF-8/ASCII
@@ -134,8 +144,39 @@ Trial parse(std::span<const std::string> args) {
         else if (key=="--output-ids") t.output_ids=true;
         else if (key=="--trace") t.trace=true;
         else if (key=="--input-ids") t.input_ids=true;
+#ifdef AE_QWEN_OBSERVE
+        else if (key=="--observe-file") t.observe_file=utf8_path(value());
+        else if (key=="--observe-timing") t.observe_timing=true;
+        else if (key=="--observe-pos") {
+            auto data=value();
+            for (;;) {
+                auto comma=data.find(',');
+                if (t.observe_pos.size()==observe::max_positions)
+                    throw std::invalid_argument("--observe-pos accepts at most eight positions");
+                t.observe_pos.push_back(std::size_t(number(trim_id(data.substr(0,comma)),0,262143)));
+                if (comma==data.npos) break;
+                data.remove_prefix(comma+1);
+            }
+        }
+#endif
         else throw std::invalid_argument("unknown argument: "+std::string(key));
     }
+#ifdef AE_QWEN_OBSERVE
+    if (seen.contains("--observe-file") || seen.contains("--observe-pos") || t.observe_timing) {
+        if (t.request.plan_only || t.observe_file.empty() || (t.observe_pos.empty()!=t.observe_timing))
+            throw std::invalid_argument("observation requires --observe-file and exactly one of --observe-pos or --observe-timing, not --plan");
+        if (std::filesystem::exists(t.observe_file)) throw std::invalid_argument("observation file already exists");
+        if (t.observe_timing && (t.trace || t.input_ids || t.output_ids))
+            throw std::invalid_argument("--observe-timing cannot be combined with token trace options");
+        auto sorted=t.observe_pos;
+        std::sort(sorted.begin(),sorted.end());
+        if (std::adjacent_find(sorted.begin(),sorted.end())!=sorted.end() ||
+            (!sorted.empty() && sorted.back()>=t.request.context))
+            throw std::invalid_argument("duplicate or out-of-context observation position");
+        if (!t.observe_pos.empty() && t.request.max_tokens!=1)
+            throw std::invalid_argument("positional observation requires --max-tokens 1");
+    }
+#endif
     if (!t.grant.cores || !t.grant.ram)
         throw std::invalid_argument("--cores and --ram-mib are required explicit grants");
     if (t.options.staging_bytes>t.grant.ram)
@@ -311,7 +352,11 @@ void metric(std::ostream& out,double value,bool defined=true) {
 }
 
 void report_result(const Completion& result,const CpuTextRuntime& runtime,const Trial& trial) {
-    const bool timed=!trial.trace && !trial.input_ids;
+    const bool timed=!trial.trace && !trial.input_ids
+#ifdef AE_QWEN_OBSERVE
+        && trial.observe_file.empty()
+#endif
+        ;
     std::cerr<<std::setprecision(std::numeric_limits<double>::max_digits10)
              <<"{\"kind\":\"experimental_cpu_qwen_result\",\"release_validated\":false,\"finish\":"
              <<quote(result.reason)<<",\"prompt_tokens\":"<<result.prompt_tokens
@@ -360,6 +405,11 @@ int run(std::span<const std::string> args) {
         else
             parse_ids(read_input_file(trial.tokens_file,trial.options.input_bytes,"--tokens-file"),trial.request);
     }
+#ifdef AE_QWEN_OBSERVE
+    if (!trial.observe_pos.empty() && !trial.request.ids.empty() &&
+        *std::max_element(trial.observe_pos.begin(),trial.observe_pos.end())>=trial.request.ids.size())
+        throw std::invalid_argument("observed positions must be present in the actual input");
+#endif
     const auto model=read_model(std::span(&trial.path,1));
     if (cli::interrupted) throw LoadCancelled();
     if (trial.request.plan_only) {
@@ -376,6 +426,19 @@ int run(std::span<const std::string> args) {
     configure_trace(cb,trial,std::cerr);
     CpuTextRuntime runtime(model,host,trial.grant,trial.request,trial.options,cb);
     report_plan(std::cerr,runtime.plan(),trial.grant);
+#ifdef AE_QWEN_OBSERVE
+    std::ofstream observation_file;
+    std::optional<observe::Trace> observation;
+    if (!trial.observe_file.empty()) {
+        if (std::filesystem::exists(trial.observe_file)) throw std::invalid_argument("observation file already exists");
+        observation_file.open(trial.observe_file,std::ios::binary);
+        if (!observation_file) throw std::runtime_error("cannot open observation file");
+        observation_file.imbue(std::locale::classic());
+        observation.emplace(observation_file,"cpu",trial.observe_pos,trial.observe_timing,
+                            runtime.plan().weights.variant,model.bytes,model.parts.size());
+    }
+    observe::CpuTraceScope tracing(observation?&*observation:nullptr);
+#endif
     const auto result=runtime.run(trial.request,cb);
     text.finish();
     report_result(result,runtime,trial);

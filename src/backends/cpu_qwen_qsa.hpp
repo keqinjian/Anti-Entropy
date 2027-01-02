@@ -50,7 +50,18 @@ struct QwenQsaScratch {
 // stale unused slots are never read. Committed state must come from this
 // reference (or a compatible import); referenced inputs/intermediates must be
 // finite. Scalar FP32 reduction/math, not CUDA bit-exact. No page/vision input.
+#ifdef AE_QWEN_OBSERVE
+struct QsaSelectionProbe {
+    void* context=nullptr;
+    bool (*wanted)(void*,std::size_t)=nullptr;
+    void (*capture)(void*,std::size_t,std::span<const int>,const QsaHostCutoff&)=nullptr;
+};
+#endif
 void qwen_qsa(QwenQsaState& state,QwenQsaInput in,QwenQsaWeights weights,
-              std::span<float> out,QwenQsaScratch scratch);
+              std::span<float> out,QwenQsaScratch scratch
+#ifdef AE_QWEN_OBSERVE
+              ,QsaSelectionProbe probe={}
+#endif
+              );
 
 } // namespace ae::cpu

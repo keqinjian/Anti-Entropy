@@ -2,6 +2,7 @@
 
 #if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
 #include <bit>
+#include <cstring>
 #include <immintrin.h>
 
 namespace ae::flash::detail {
@@ -172,13 +173,20 @@ void iq4_native(const Byte* p,auto& y) {
 #endif
 
 void q2(const Byte* p,auto& y) {
-    const auto shifts=_mm256_setr_epi32(0,2,4,6,8,10,12,14);
     for (int i=0;i<2;++i,p+=18) {
         const auto d=splat(scale(p));
-        for (int j=0;j<8;++j) {
-            const auto q=_mm256_srlv_epi32(_mm256_set1_epi32(read16(p+2+2*j)),shifts);
-            const auto v=_mm256_sub_epi32(_mm256_and_si256(q,_mm256_set1_epi32(3)),_mm256_set1_epi32(1));
-            y.add(_mm256_mul_ps(d,_mm256_cvtepi32_ps(v)));
+        for (int g=0;g<2;++g) {
+            std::uint64_t packed;
+            std::memcpy(&packed,p+2+8*g,sizeof(packed));
+            const auto q=_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(packed));
+            auto codes=_mm256_or_si256(q,_mm256_slli_epi32(q,6));
+            codes=_mm256_or_si256(codes,_mm256_slli_epi32(codes,12));
+            const auto w=_mm256_sub_epi8(_mm256_and_si256(codes,_mm256_set1_epi32(0x03030303)),_mm256_set1_epi8(1));
+            const auto lo=_mm256_castsi256_si128(w), hi=_mm256_extracti128_si256(w,1);
+            y.add(_mm256_mul_ps(d,floats(lo)));
+            y.add(_mm256_mul_ps(d,floats(_mm_srli_si128(lo,8))));
+            y.add(_mm256_mul_ps(d,floats(hi)));
+            y.add(_mm256_mul_ps(d,floats(_mm_srli_si128(hi,8))));
         }
     }
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "execution/qwen_cpu_state.hpp"
+#include "execution/qwen_observe.hpp"
 #include "model/qwen4_cpu_weights.hpp"
 #include "backends/cpu_ple.hpp"
 #include "backends/cpu_qwen_qsa.hpp"
@@ -115,7 +116,9 @@ void recur(Reader& reader,const CpuGdn& p,CpuState& state,std::size_t layer,
     reader.project(p.qkv_gate,rows,x,qkvz); reader.project(p.beta_alpha,rows,x,ba);
     reader.vector(p.conv,conv); reader.vector(p.decay,decay);
     reader.vector(p.bias,bias); reader.vector(p.norm,norm);
-    cpu::gdn_host_fused<32>(qkvz,ba,{conv,decay,bias,norm},state.gdn(layer),y,scratch,workers,crew,step);
+    observe::measure(&observe::Timing::recurrence,[&]{
+        cpu::gdn_host_fused<32>(qkvz,ba,{conv,decay,bias,norm},state.gdn(layer),y,scratch,workers,crew,step);
+    });
 }
 
 template<class Reader>
@@ -140,9 +143,25 @@ void attend(Reader& reader,const CpuQsa& p,CpuState& state,std::size_t layer,
     }
     const auto kv=state.kv(layer);
     cpu::QwenQsaState lane{kv.keys,kv.values,state.index(layer),start};
-    cpu::qwen_qsa(lane,{q,k,v,iq,ik},{nq,nk,inq,ink},
-                  take(w.attention_result,rows*cpu::qwen_qsa_output),
-                  {w.qsa_query,w.qsa_tail,w.qsa_selected,w.qsa_candidates,w.qsa_attention});
+#ifdef AE_QWEN_OBSERVE
+    struct Context { observe::Trace* trace; std::size_t layer; } probe{observe::cpu_trace,layer};
+    cpu::QsaSelectionProbe selection{&probe,
+        [](void* data,std::size_t pos) { auto* c=static_cast<Context*>(data); return c->trace && c->trace->wanted(pos); },
+        [](void* data,std::size_t pos,std::span<const int> ids,const cpu::QsaHostCutoff& cut) {
+            auto* c=static_cast<Context*>(data);
+            c->trace->selection(pos,int(c->layer),"qsa_groups",ids,{},
+                                {cut.kept.id,cut.rejected.id,cut.kept.score,cut.rejected.score});
+        }};
+#endif
+    observe::measure(&observe::Timing::qsa,[&]{
+        cpu::qwen_qsa(lane,{q,k,v,iq,ik},{nq,nk,inq,ink},
+                      take(w.attention_result,rows*cpu::qwen_qsa_output),
+                      {w.qsa_query,w.qsa_tail,w.qsa_selected,w.qsa_candidates,w.qsa_attention}
+#ifdef AE_QWEN_OBSERVE
+                      ,probe.trace?selection:cpu::QsaSelectionProbe{}
+#endif
+                      );
+    });
     // The sequence publishes the position only after *all* layers complete.
     if (lane.position!=start+rows) throw std::logic_error("CPU Qwen QSA cursor mismatch");
 }
@@ -183,22 +202,24 @@ void ffn(Reader& reader,const CpuLayer& layer,std::size_t rows,CpuForwardScratch
     // Bounded scan (256*8*rows) requires no counts/sort allocation. Read
     // the three original matrices once per active expert, regardless of
     // how often or at which rank it appears in this tile.
-    for (unsigned id=0;id<expert_count;++id) {
-        std::size_t count=0;
-        for (std::size_t pick=0;pick<ids.size();++pick) {
-            if (ids[pick]!=int(id)) continue;
-            order[count]=int(pick);
-            std::copy_n(mixed.data()+(pick/active_experts)*HC::width,HC::width,
-                        compact.data()+count*HC::width);
-            ++count;
+    observe::measure(&observe::Timing::routed_experts,[&]{
+        for (unsigned id=0;id<expert_count;++id) {
+            std::size_t count=0;
+            for (std::size_t pick=0;pick<ids.size();++pick) {
+                if (ids[pick]!=int(id)) continue;
+                order[count]=int(pick);
+                std::copy_n(mixed.data()+(pick/active_experts)*HC::width,HC::width,
+                            compact.data()+count*HC::width);
+                ++count;
+            }
+            if (!count) continue;
+            expert(reader,layer.experts,count,compact.first(count*HC::width),w,id);
+            for (std::size_t j=0;j<count;++j)
+                std::copy_n(w.expert_out.data()+j*HC::width,HC::width,
+                            by_pick.data()+std::size_t(order[j])*HC::width);
         }
-        if (!count) continue;
-        expert(reader,layer.experts,count,compact.first(count*HC::width),w,id);
-        for (std::size_t j=0;j<count;++j)
-            std::copy_n(w.expert_out.data()+j*HC::width,HC::width,
-                        by_pick.data()+std::size_t(order[j])*HC::width);
-    }
-    expert(reader,layer.shared,rows,mixed,w);
+    });
+    observe::measure(&observe::Timing::shared_expert,[&]{expert(reader,layer.shared,rows,mixed,w);});
     // Restore original per-row rank order rather than accumulate in physical
     // expert order. The shared expert is the final term, exactly as add_moe.
     for (std::size_t r=0;r<rows;++r) {
@@ -232,19 +253,55 @@ void cpu_forward_layer(Reader& reader,const CpuLayer& layer,const CpuPle& ple,
         start>history.size() || rows!=history.size()-start ||
         rows>state.layout().context()-start)
         throw std::invalid_argument("CPU Qwen layer does not match private tile");
+#ifdef AE_QWEN_OBSERVE
+    observe::LayerScope timing{int(id)};
+    auto* trace=observe::cpu_trace;
+    auto record=[&](std::string_view key,std::span<const float> values,std::size_t pitch) {
+        if (trace) trace->vectors(int(id),key,values.first(rows*pitch),pitch);
+    };
+#endif
     auto residual=take(w.residual,rows*HC::residual);
     if (id==1) cpu_forward_detail::ple(reader,ple,state,start,history,rows,w);
 
+#ifdef AE_QWEN_OBSERVE
+    record("attn_input",residual,HC::residual);
+#endif
     mixer(reader,layer.attn,residual,rows,w,true);
+#ifdef AE_QWEN_OBSERVE
+    record("attn_mix",w.mix,HC::width);
+#endif
     if (layer.sparse) attend(reader,layer.attention,state,id,start,rows,w);
     else recur(reader,layer.recurrent,state,id,rows,w,workers,crew,step);
+#ifdef AE_QWEN_OBSERVE
+    record("attention",w.attention_result,GDN::values);
+#endif
     auto update=take(w.update,rows*HC::width);
     reader.project(layer.projection,rows,take(w.attention_result,rows*GDN::values),update);
     cpu::hc_inject(residual,update,take(w.low,rows*HC::block_low));
 
+#ifdef AE_QWEN_OBSERVE
+    record("ffn_input",residual,HC::residual);
+#endif
     mixer(reader,layer.ffn,residual,rows,w,true);
+#ifdef AE_QWEN_OBSERVE
+    record("ffn_mix",w.mix,HC::width);
+#endif
     ffn(reader,layer,rows,w);
+#ifdef AE_QWEN_OBSERVE
+    if (trace) trace->each([&](auto pos,auto r){
+        const auto picks=w.route_ids.subspan(r*active_experts,active_experts);
+        auto scores=w.router.subspan(r*expert_count,expert_count);
+        std::array<int,active_experts> sorted;
+        std::copy(picks.begin(),picks.end(),sorted.begin()); std::sort(sorted.begin(),sorted.end());
+        trace->vector(pos,int(id),"router_logits",scores);
+        trace->selection(pos,int(id),"experts",picks,w.route_weights.subspan(r*active_experts,active_experts),
+                         observe::cutoff(scores,sorted));
+    });
+#endif
     cpu::hc_inject(residual,update,take(w.low,rows*HC::block_low));
+#ifdef AE_QWEN_OBSERVE
+    record("layer_output",residual,HC::residual);
+#endif
 }
 
 // The returned logits are a borrowed view of the last token only, valid
@@ -275,12 +332,17 @@ std::span<const float> cpu_forward(Reader& reader,const CpuWeights& weights,CpuS
         for (int token:history.subspan(start))
             if (token<0 || token>=vocab) throw std::invalid_argument("CPU Qwen token ID out of range");
         auto embedding=take(w.mix,rows*HC::width);
-        reader.embed(weights.input,history.subspan(start),embedding);
         auto residual=take(w.residual,rows*HC::residual);
+        {
+#ifdef AE_QWEN_OBSERVE
+        observe::LayerScope timing(-1);
+#endif
+        reader.embed(weights.input,history.subspan(start),embedding);
         for (std::size_t r=0;r<rows;++r)
             for (std::size_t s=0;s<HC::streams;++s)
                 std::copy_n(embedding.data()+r*HC::width,HC::width,
                             residual.data()+r*HC::residual+s*HC::width);
+        }
         for (std::size_t id=0;id<blocks;++id) {
             check_cancel();
             cpu_forward_layer(reader,weights.layers[id],weights.ple,state,w,id,start,history,rows,
@@ -289,11 +351,17 @@ std::span<const float> cpu_forward(Reader& reader,const CpuWeights& weights,CpuS
         check_cancel();
         std::span<const float> logits;
         if (want_logits) {
+#ifdef AE_QWEN_OBSERVE
+            observe::LayerScope timing(blocks);
+#endif
             auto last=residual.last(HC::residual);
             mixer(reader,weights.head,last,1,w,false);
             auto output=take(w.logits,vocab);
             reader.project(weights.output,1,take(w.mix,HC::width),output);
             logits=output;
+#ifdef AE_QWEN_OBSERVE
+            if (auto* trace=observe::cpu_trace) trace->vector(history.size()-1,blocks,"logits",output);
+#endif
         }
         check_cancel();
         state.commit();

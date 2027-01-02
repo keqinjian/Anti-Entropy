@@ -23,6 +23,12 @@ class DFlashWindow {
     std::filesystem::path probe_;
 #endif
 public:
+    std::array<float,7> margins() const {
+#ifdef AE_DFLASH_CUDA
+        if (gpu_) return gpu_->margins();
+#endif
+        return {};
+    }
     bool enabled() const {
 #ifdef AE_DFLASH_CUDA
         return bool(gpu_);
@@ -37,7 +43,19 @@ public:
 #endif
 #ifdef AE_DFLASH_CUDA
         if (plan.draft.device())
-            gpu_=std::make_unique<draft::DFlashCuda>(stq::Container(plan.draft.cuda),plan.stages.front().device);
+            gpu_=std::make_unique<draft::DFlashCuda>(stq::Container(plan.draft.cuda),
+                plan.stages.front().device,true,plan.draft.host_tables);
+#endif
+    }
+
+    void arm(Readout& read) const {
+#ifdef AE_DFLASH_CUDA
+        if (gpu_ && gpu_->pipeline()) read.ahead=gpu_.get();
+#endif
+    }
+    void accept(int kept) const {
+#ifdef AE_DFLASH_CUDA
+        if (gpu_) gpu_->accept(kept);
 #endif
     }
 
