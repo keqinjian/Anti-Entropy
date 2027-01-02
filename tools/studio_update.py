@@ -37,6 +37,11 @@ REQUIRED = (
     "Install.cmd", "bin/ae.exe", "tools/install.ps1", "tools/start-studio.ps1",
     "tools/studio_server.py", "tools/studio_runtime.py", "studio/index.html",
 )
+# M5bx split configuration and planning out of studio_runtime.py. The
+# layout is identified by the actual import, not by the preview tag, which
+# is shared with earlier releases. Include the new transitive configuration
+# and device dependencies; this is not a full package or import-graph check.
+SPLIT_STUDIO_MODULES = ("studio_plan", "studio_config", "device_inventory")
 
 
 def _version(version):
@@ -92,6 +97,14 @@ def _valid(folder, version):
         if not all((folder / name).is_file() and (folder / name).stat().st_size > 0
                    for name in REQUIRED):
             return False
+        # Inspect a known import declaration only; never import or execute
+        # code from the replacement directory during update verification.
+        startup = (folder / "tools/studio_server.py").read_text(encoding="utf-8")
+        if re.search(r"^[ \t]*from \.?studio_plan import\b", startup, re.M):
+            for module in SPLIT_STUDIO_MODULES:
+                path = folder / "tools" / f"{module}.py"
+                if not path.is_file() or not path.stat().st_size:
+                    return False
         source = (folder / "tools/observation.py").read_text(encoding="utf-8")
     except (OSError, UnicodeError):
         return False
