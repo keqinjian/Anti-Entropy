@@ -46,6 +46,8 @@ endif()
 
 add_library(ae_core STATIC
   src/core/resources.cpp
+  src/backends/cpu_attention_host.cpp
+  src/backends/cpu_attention_avx2.cpp
   src/backends/cpu_experts.cpp
   src/backends/cpu_experts_avx2.cpp
   src/backends/gdn_host.cpp
@@ -75,6 +77,7 @@ endif()
 # Host references freeze their scalar arithmetic; GDN's SIMD candidate
 # keeps explicit FMAs and separate operations, not implicit contraction.
 set(_ae_host_reference_sources
+    src/backends/cpu_attention_host.cpp src/backends/cpu_attention_avx2.cpp tests/cpu_attention_host.cpp tools/gqa_host_bench.cpp
     src/backends/gdn_host.cpp src/backends/gdn_host_avx2.cpp
     src/backends/cpu_ple.cpp tests/gdn_host.cpp tests/cpu_ple.cpp
     tests/cpu_attention.cpp tests/cpu_qsa_index.cpp tests/hc_host.cpp
@@ -87,10 +90,12 @@ endif()
 unset(_ae_host_reference_sources)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|amd64|x86_64|i.86")
   if(MSVC)
+    set_property(SOURCE src/backends/cpu_attention_avx2.cpp APPEND PROPERTY COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(src/backends/cpu_experts_avx2.cpp src/flash/matrix_avx2.cpp src/flash/matrix_int8_avx2.cpp
                                 PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_property(SOURCE src/backends/gdn_host_avx2.cpp src/backends/cpu_projection_avx2.cpp APPEND PROPERTY COMPILE_OPTIONS "/arch:AVX2")
   else()
+    set_property(SOURCE src/backends/cpu_attention_avx2.cpp APPEND PROPERTY COMPILE_OPTIONS "-mavx2;-mfma")
     set_source_files_properties(src/backends/cpu_experts_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
     set_property(SOURCE src/backends/gdn_host_avx2.cpp src/backends/cpu_projection_avx2.cpp APPEND PROPERTY COMPILE_OPTIONS "-mavx2;-mfma")
     set_source_files_properties(src/flash/matrix_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-ffp-contract=off")
@@ -330,6 +335,12 @@ if(BUILD_TESTING)
   add_executable(ae_cpu_attention_test tests/cpu_attention.cpp)
   target_link_libraries(ae_cpu_attention_test PRIVATE ae_core)
   add_test(NAME cpu_attention COMMAND ae_cpu_attention_test)
+  add_executable(ae_cpu_attention_host_test tests/cpu_attention_host.cpp)
+  target_link_libraries(ae_cpu_attention_host_test PRIVATE ae_core Threads::Threads)
+  add_test(NAME cpu_attention_host COMMAND ae_cpu_attention_host_test)
+  set_tests_properties(cpu_attention_host PROPERTIES TIMEOUT 120)
+  add_executable(ae_gqa_host_bench EXCLUDE_FROM_ALL tools/gqa_host_bench.cpp)
+  target_link_libraries(ae_gqa_host_bench PRIVATE ae_core Threads::Threads)
   add_executable(ae_cpu_qsa_index_test tests/cpu_qsa_index.cpp)
   target_link_libraries(ae_cpu_qsa_index_test PRIVATE ae_core)
   add_test(NAME cpu_qsa_index COMMAND ae_cpu_qsa_index_test)
