@@ -1,5 +1,6 @@
 #include "runtime_state.hpp"
 #include "execution/engine.hpp"
+#include "execution/boost_options.hpp"
 #include "execution/json_filter.hpp"
 
 #include <algorithm>
@@ -68,6 +69,8 @@ std::array<qwen::Completion,2> Runtime::run_duet(const std::array<qwen::Request,
 std::array<qwen::Completion,2> Runtime::pair(std::array<const qwen::Request*,2> requests,
                                            std::array<const qwen::Callbacks*,2> callbacks,
                                            DuetUsage* usage,Lead* lead) {
+    qwen::detail::require_default_boost_options(*requests[0]);
+    qwen::detail::require_default_boost_options(*requests[1]);
     if (requests[0]->cpu_int8 || requests[1]->cpu_int8)
         throw std::invalid_argument("CPU INT8 cannot run in a Flash duet");
     auto& state=*impl_;
@@ -468,7 +471,10 @@ std::array<qwen::Completion,2> Runtime::pair(std::array<const qwen::Request*,2> 
     auto refill=[&] {
         probe=output[0].generated.size()+8;
         auto next=lead->dispatch.partner();
-        if (!next) return;
+        // A declined offer stays in FIFO order, where the ordinary
+        // runtime entry reports its invalid precision. Do not disturb
+        // the live owner or claim a guest with another model's controls.
+        if (!next || qwen::detail::default_boost_options_error(*next)) return;
         stop_preview();
         lead->guest=std::move(*next);
         output[1]={};

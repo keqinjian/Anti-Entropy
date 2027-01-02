@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "execution/boost_options.hpp"
 #include "execution/draft_index.hpp"
 #include "execution/json_filter.hpp"
 #include "execution/lanes.hpp"
@@ -327,6 +328,7 @@ Runtime::Runtime(const Model& m, const Host& h, const Limits& l, const Request& 
 Runtime::~Runtime() = default;
 size_t Runtime::input_tokens(const Request& r) const { return encode(impl_->tokenizer, r).size(); }
 Completion Runtime::run(const Request& r, const Callbacks& cb) {
+    qwen::detail::require_default_boost_options(r);
     if (r.cpu_int8) throw std::invalid_argument("CPU INT8 requires Flash Next");
     return impl_->run(r, cb);
 }
