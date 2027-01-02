@@ -99,6 +99,55 @@ class StudioManagerTest(unittest.TestCase):
             self.assertEqual(app.config["gpus"], [])
             self.assertIn("gpu_changed", [n["code"] for n in app.notes])
 
+    def test_refresh_known_uuid_change_invalidates_only_unconfirmed_handles(self):
+        first = dict(GPU, uuid="A")
+        second = dict(GPU, gpu=1, pci="01:00.0", uuid="B")
+        for observed in (GPU, dict(GPU, uuid="C")):
+            with self.subTest(observed=observed), patch.object(
+                    native, "inventory", side_effect=[("fixture +server", [first, second], HOST),
+                                                     ("fixture +server", [observed, second], HOST)]):
+                app = studio_server.Studio(self.ae, self.root)
+                before = app.snapshot()["devices"]
+                app.plan = MIXED
+                app.refresh()
+                after = app.snapshot()["devices"]
+                self.assertEqual(app.config["gpus"], [])
+                self.assertIsNone(app.plan)
+                self.assertIn("gpu_changed", [n["code"] for n in app.notes])
+                self.assertNotEqual(after[0]["identity"], before[0]["identity"])
+                self.assertEqual(after[1]["identity"], before[1]["identity"])
+
+    def test_refresh_legacy_probe_can_gain_uuid_but_cannot_lose_it_again(self):
+        known = dict(GPU, uuid="A")
+        with patch.object(native, "inventory", side_effect=[
+                ("fixture +server", cards, HOST) for cards in ([GPU], [known], [GPU])]):
+            app = studio_server.Studio(self.ae, self.root)
+            before = app.snapshot()["devices"][0]["identity"]
+            grants = app.config["gpus"]
+            app.refresh()
+            self.assertEqual(app.config["gpus"], grants)
+            self.assertEqual(app.snapshot()["devices"][0]["identity"], before)
+            app.refresh()
+            self.assertEqual(app.config["gpus"], [])
+            self.assertNotEqual(app.snapshot()["devices"][0]["identity"], before)
+
+    def test_refresh_does_not_reuse_handles_on_ambiguous_physical_matches(self):
+        first = dict(GPU, uuid="A")
+        second = dict(GPU, gpu=1)
+        # Either previous row can bind to the one observed card. Conversely,
+        # one legacy row can match multiple newly observed cards.
+        for previous, observed in (([first, second], [first]),
+                                   ([GPU], [first, dict(first, gpu=1, uuid="B")])):
+            with self.subTest(previous=previous, observed=observed), patch.object(
+                    native, "inventory", side_effect=[("fixture +server", previous, HOST),
+                                                     ("fixture +server", observed, HOST)]):
+                app = studio_server.Studio(self.ae, self.root)
+                before = {d["identity"] for d in app.snapshot()["devices"]}
+                app.refresh()
+                after = [d["identity"] for d in app.snapshot()["devices"]]
+                self.assertFalse(before.intersection(after))
+                self.assertEqual(len(set(after)), len(after))
+
     def test_failed_probe_keeps_grants_for_retry_but_invalidates_preview(self):
         self.app.config["gpus"][0]["vram_mib"] = 4321
         self.app.plan = MIXED
