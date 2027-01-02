@@ -412,6 +412,34 @@ void ple_filter_avx2(float* residual,const float* key,const float* history,const
     }
 }
 
+void recurrent_step_avx2(float* memory,const float* q,const float* k,const float* v,
+                         float decay,float beta,float* y) {
+    const auto d=_mm256_set1_ps(decay);
+    for (unsigned j=0;j<recurrent_width;++j) {
+        auto* m=memory+j*recurrent_width;
+        __m256 a{},b{};
+        for (unsigned t=0;t<recurrent_width;t+=16) {
+            a=_mm256_add_ps(a,_mm256_mul_ps(_mm256_loadu_ps(k+t),_mm256_loadu_ps(m+t)));
+            b=_mm256_add_ps(b,_mm256_mul_ps(_mm256_loadu_ps(k+t+8),_mm256_loadu_ps(m+t+8)));
+        }
+        const auto delta=_mm256_set1_ps((v[j]-decay*finish(a,b))*beta);
+        a=b=_mm256_setzero_ps();
+        // The updated state is already in registers: accumulate its output
+        // before releasing it, preserving the two 8-lane non-fused sums.
+        for (unsigned t=0;t<recurrent_width;t+=16) {
+            const auto lo=_mm256_add_ps(_mm256_mul_ps(d,_mm256_loadu_ps(m+t)),
+                                       _mm256_mul_ps(delta,_mm256_loadu_ps(k+t)));
+            const auto hi=_mm256_add_ps(_mm256_mul_ps(d,_mm256_loadu_ps(m+t+8)),
+                                       _mm256_mul_ps(delta,_mm256_loadu_ps(k+t+8)));
+            _mm256_storeu_ps(m+t,lo);
+            _mm256_storeu_ps(m+t+8,hi);
+            a=_mm256_add_ps(a,_mm256_mul_ps(_mm256_loadu_ps(q+t),lo));
+            b=_mm256_add_ps(b,_mm256_mul_ps(_mm256_loadu_ps(q+t+8),hi));
+        }
+        y[j]=finish(a,b);
+    }
+}
+
 void rows_avx2(const Projection& p,unsigned lo,unsigned hi,unsigned n,const float* x,float* y) {
     const auto& c=p.code;
 #define AE_FLASH_AVX2(type,fn) if (c.name==#type) \

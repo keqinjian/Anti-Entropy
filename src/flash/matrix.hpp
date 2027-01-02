@@ -76,6 +76,33 @@ struct Projection {
     }
 };
 
+// One recurrent head owns a row-major value-channel by key-channel state.
+// q, k, v and y each span recurrent_width floats. The writable state and y
+// are disjoint from each other and from the three read-only inputs.
+inline constexpr unsigned recurrent_width=128;
+void recurrent_step_avx2(float* memory,const float* q,const float* k,const float* v,
+                         float decay,float beta,float* y);
+
+inline void recurrent_step_scalar(float* memory,const float* q,const float* k,const float* v,
+                                  float decay,float beta,float* y) {
+    for (unsigned j=0;j<recurrent_width;++j) {
+        auto* m=memory+j*recurrent_width;
+        const float delta=(v[j]-decay*dot(k,m,recurrent_width))*beta;
+        for (unsigned t=0;t<recurrent_width;++t) m[t]=decay*m[t]+delta*k[t];
+        y[j]=dot(q,m,recurrent_width);
+    }
+}
+
+inline void recurrent_step(float* memory,const float* q,const float* k,const float* v,
+                           float decay,float beta,float* y) {
+    // The exact SIMD contract is validated against the x64 FP32 scalar path.
+#if defined(_M_X64) || defined(__x86_64__)
+    static const bool simd=cpu::supports_avx2();
+    if (simd) return recurrent_step_avx2(memory,q,k,v,decay,beta,y);
+#endif
+    recurrent_step_scalar(memory,q,k,v,decay,beta,y);
+}
+
 inline float sigmoid(float x) { return 1.f/(1.f+std::exp(-x)); }
 inline float ple_gain(float score,float eps) {
     return score==0 ? .5f : sigmoid(std::copysign(std::sqrt(std::max(std::abs(score),eps)),score));
