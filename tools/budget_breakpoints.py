@@ -143,21 +143,24 @@ def plan_point(point):
 def scan(points):
     reference = None
     by_budget = {}
-    for point in points:
-        signature, row, fingerprint = plan_point(point)
+    for index, point in enumerate(points, 1):
+        try:
+            signature, row, fingerprint = plan_point(point)
+        except ValueError as exc:
+            raise ValueError(f"input #{index}: {exc}") from None
         if reference is None:
             reference = signature
         if signature != reference:
-            raise ValueError("incompatible provenance, native model/device, or unswept settings")
+            raise ValueError(f"input #{index}: incompatible provenance, native model/device, or unswept settings (reference #1)")
         key = row["budget_bytes"]
         if key in by_budget:
-            existing, known = by_budget[key]
+            existing, known, first = by_budget[key]
             if known != fingerprint:
-                raise ValueError("different native plans at the same effective budget; cannot order these observations")
+                raise ValueError(f"input #{index}: different native plans at the same effective budget as input #{first}")
             existing["samples"] += 1
             existing["requested_mib"] = sorted(set(existing["requested_mib"] + row["requested_mib"]))
         else:
-            by_budget[key] = (row, fingerprint)
+            by_budget[key] = (row, fingerprint, index)
     if len(by_budget) < 2:
         raise ValueError("at least two distinct effective VRAM budgets are needed")
     rows = [by_budget[key][0] for key in sorted(by_budget)]
@@ -199,6 +202,19 @@ def read_point(path):
     return data
 
 
+def read_points(paths):
+    for index, path in enumerate(paths, 1):
+        try:
+            yield read_point(path)
+        except OSError as exc:
+            # OSError includes the local path; do not echo it in diagnostics.
+            raise ValueError(f"input #{index}: cannot read saved point or plan ({exc.strerror or 'I/O error'})") from None
+        except UnicodeError:
+            raise ValueError(f"input #{index}: point or plan is not valid UTF-8") from None
+        except (ValueError, RecursionError) as exc:
+            raise ValueError(f"input #{index}: {exc}") from None
+
+
 def table(report):
     lines = ["budget_bytes\tincrement_bytes\trequested_mib\tplanned_bytes\tsamples"
              "\tchanges from previous observed budget"]
@@ -219,7 +235,7 @@ def main(argv=None):
     parser.add_argument("--table", action="store_true", help="emit a compact TSV view instead of JSON")
     args = parser.parse_args(argv)
     try:
-        report = scan(read_point(path) for path in args.points)
+        report = scan(read_points(args.points))
     except (OSError, ValueError, UnicodeError) as exc:
         print(f"budget scan: {exc}", file=sys.stderr)
         return 1

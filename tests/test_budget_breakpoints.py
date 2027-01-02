@@ -140,6 +140,20 @@ class BudgetBreakpointsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "distinct"):
             scan.scan([HIGH, DUPLICATE])
 
+    def test_point_errors_identify_input_position(self):
+        invalid = deepcopy(HIGH)
+        invalid.pop("effective_ram_bytes")
+        with self.assertRaisesRegex(ValueError, r"input #3: expected"):
+            scan.scan([LOW, MID, invalid])
+        changed = deepcopy(HIGH)
+        changed["identity"]["device"] = "different"
+        with self.assertRaisesRegex(ValueError, r"input #2: incompatible.*reference #1"):
+            scan.scan([LOW, changed])
+        conflict = deepcopy(DUPLICATE)
+        conflict["plan"]["projection_cache_bytes"] = 1
+        with self.assertRaisesRegex(ValueError, r"input #3: different native plans.*input #2"):
+            scan.scan([LOW, HIGH, conflict])
+
     def test_cli_saved_plan_files_and_private_labels(self):
         tool = Path(scan.__file__)
         with tempfile.TemporaryDirectory() as tmp:
@@ -166,7 +180,14 @@ class BudgetBreakpointsTest(unittest.TestCase):
             bad = subprocess.run([sys.executable, str(tool), *files], capture_output=True, text=True)
             self.assertNotEqual(bad.returncode, 0)
             self.assertFalse(bad.stdout)
-            self.assertIn("duplicate JSON key", bad.stderr)
+            self.assertIn("input #4: duplicate JSON key", bad.stderr)
+            self.assertNotIn(str(root), bad.stderr)
+            native_file.unlink()
+            missing = subprocess.run([sys.executable, str(tool), *files], capture_output=True, text=True)
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertFalse(missing.stdout)
+            self.assertIn("input #4: cannot read saved point or plan", missing.stderr)
+            self.assertNotIn(str(root), missing.stderr)
 
 
 if __name__ == "__main__":
