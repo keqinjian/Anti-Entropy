@@ -351,6 +351,33 @@ python tests/sdk_smoke.py --base-url http://127.0.0.1:8080/v1 --model qwen4-35b-
 
 工具由客户端模拟。脚本核对 `read_sensor` 的参数是 `bay3`，再带上原始调用和对应的 `tool_call_id`（Chat）或 `call_id`（Responses）回填 `17.8`，无需真实传感器。
 
+### 无权重的外部 SDK 对照
+
+已有 CUDA 服务和真实模型时继续使用上面的 `sdk_smoke.py`。如果只验证
+HTTP 适配器与 Python SDK 的实际解析、思考档别名、流式重组和历史回填，可使用离线
+`ae_server_test` 的合成生成回调。它不装载模型、不执行工具，也不连接
+外部 API；测试自动启动随机端口的本地服务并在结束时关闭。需要测试专用
+构建（按[自行构建](#自行构建)准备 HTTP 头文件）和独立 Python 环境：
+
+```sh
+cmake -S . -B out/http-tests -DBUILD_TESTING=ON -DAE_HTTP_TESTS=ON -DAE_CUDA=OFF -DAE_SERVER=OFF
+cmake --build out/http-tests --target ae_server_test ae
+python -m pip install openai==3.22.1 httpx2==2.18.4
+python tests/sdk_fixture.py --fixture out/http-tests/ae_server_test --ae out/http-tests/ae
+```
+
+Windows 多配置构建请指定实际生成的 `ae_server_test.exe` 与 `ae.exe` 路径。
+`--ae` 可省略；提供时，另用空目录检查原生命令行的数值词法边界，
+不装载权重。输出 `reached_model_discovery` 只表示参数已通过词法解析，
+不表示运行时已接受该参数。
+结果只证明给定 SDK 版本与合成输入下的 HTTP 协议行为，不证明真实
+模型生成、硬件性能、所有 SDK 版本或完整 OpenAI API 兼容性。
+本地扩展事件 `response.cancelled` 可通过 SDK 的
+`responses.create(..., stream=True)` 观察到，但该版本的
+`responses.stream(...).get_final_response()` 在没有
+`response.completed` 时会抛出异常。需要处理取消或长度截断时应检查实际事件
+类型，不把未完成的部分正文或工具参数当作正常结果。
+
 ## DeepSeek Harness 与控制台
 
 1. 在 DSH 的「设置 → 模型 → 添加模型提供商 → 自定义模型 API」选择 OpenAI Chat Completions。Provider ID 可填 `anti-entropy`，地址使用 Studio 显示的推理地址（含 `/v1`）。填入密钥，获取模型并更新列表。
