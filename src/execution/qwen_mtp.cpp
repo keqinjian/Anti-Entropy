@@ -7,7 +7,6 @@
 namespace ae::qwen {
 namespace {
 using namespace cuda;
-constexpr size_t tail_width = 3 * qsa_pool_width;
 static_assert(width == 2048 && vocab >= DraftGuides::prefix &&
               (vocab - DraftGuides::prefix) % DraftGuides::ways == 0);
 
@@ -65,7 +64,7 @@ size_t cache_bytes(unsigned ctx,bool pooled) {
     size_t floats = (pooled?0:2ull * ctx * 512) + qsa_partial_floats;
     if (ctx > qsa_dense_limit) {
         size_t groups = (ctx + 3) / 4;
-        floats += groups * (qsa_pool_width + 1) + 3 * tail_width + qsa_selected;
+        floats += groups * (qsa_pool_width + 1) + 3 * Mtp::tail_width + qsa_selected;
     }
     return floats * sizeof(float);
 }
@@ -358,7 +357,7 @@ size_t Mtp::tail_bytes() const {
 
 void Mtp::copy_tail(void* storage,bool restore,cudaStream_t s) {
     if (index_.pools) check(cudaMemcpyAsync(restore?index_.tail:storage,restore?storage:index_.tail,
-                                           tail_bytes(),cudaMemcpyDeviceToDevice,s));
+                                           tail_bytes(),cudaMemcpyDefault,s));
 }
 
 void Mtp::copy_saved_tail(void* storage,int slot,cudaStream_t s) {

@@ -183,6 +183,14 @@ static void phase_change() {
     slots.export_rows(map);
     if (map.entries[incoming].last || map.entries[old].slot!=-1 || map.keys[9]!=incoming)
         throw std::runtime_error("incorrect age or directory on re-entry");
+    // A one-tile follow-up leaves only the surviving KV slots intact.
+    const int first=begin*256;
+    constexpr int tags[]{-2,0,15,16,23,24};
+    std::copy_n(tags,std::size(tags),map.shadow+first);
+    slots.export_rows(map,16,24);
+    constexpr int kept[]{-1,-1,-1,16,23,-1};
+    if (!std::equal(std::begin(kept),std::end(kept),map.shadow+first))
+        throw std::runtime_error("workspace or overwritten KV slot survived the turn");
 }
 
 void exchange_batch() {
@@ -324,6 +332,9 @@ void kv_fit() {
     static_assert(fit_kv(10,65536,1840*MiB,true).i8==10);
     static_assert(fit_kv(10,65536,1840*MiB+1,true).words_before(10,10)==10*512);
     static_assert(fit_kv(10,65536,1280*MiB+1,false).words_before(10,10)==10*512);
+    constexpr auto streaming=residency_kv(KvFormat::adaptive,10,65536,1840*MiB+1,true);
+    static_assert(streaming.storage(10,0)==guarded && streaming.storage(10,9)==guarded);
+    static_assert(!residency_kv(KvFormat::fit_i8,10,65536,1840*MiB+1,true).i8);
 
     // The planner must buy residency with real page-aligned banks. Compare
     // its risk to the shortest INT8 suffix without fixing any layer choice.
@@ -426,6 +437,37 @@ void loans() {
     static_assert(i8.lend(52096,0)==60 && i8.lend(52097,0)==40);
     static_assert(i8.offset(20,256)+256*SweepSpace::row/sizeof(float)==i8.offset(0,256));
     static_assert(i8.offset(19,tile)*sizeof(float)+tile*SweepSpace::row==20*i8.bytes());
+    // The same spare slots hold fewer residuals, but the same KV tail
+    // holds more experts, when the widest IQ projection is smaller than Q6.
+    constexpr SweepSpace iq{65536,320,20,144,0,110*4096};
+    static_assert(iq.lend(52096,0)==100);
+    if (iq.limit(0,65536,tile)!=7*tile || iq.limit(60000,5000,tile)!=tile)
+        throw std::runtime_error("IQ sweep overran its physical projection banks");
+
+    // Each 16K plane is one tile wide before any history is committed.
+    // A 6K prompt can still keep six tiles in pairs of spare plane tails.
+    constexpr SweepSpace small{16384,265,20,512,0,110*4096};
+    static_assert(small.stripes(5885,tile,6)==2 && !small.stripes(16384,tile,2));
+    if (small.limit(0,5885,tile)!=tile || small.limit(0,5885,tile,true)!=6*tile)
+        throw std::runtime_error("IQ stripe capacity did not preserve the arithmetic tile");
+    constexpr SweepSpace compact{32768,256,20,144,(512-144)*2048,110*4096};
+    for (auto s:{small,compact}) {
+        for (unsigned n:{2048u,5885u,8193u,11000u,15400u}) {
+            const auto count=(n+tile-1)/tile;
+            const auto parts=s.stripes(n,tile,count);
+            if (!parts) continue;
+            const auto piece=tile*s.row/parts;
+            std::vector<size_t> offsets;
+            for (unsigned i=0;i<count;++i) for (unsigned j=0;j<parts;++j) {
+                const auto at=s.stripe_offset(i,tile,parts)*sizeof(float)+j*s.bytes();
+                if (at%s.bytes()<s.bytes()-s.free_bytes(s.capacity,n,s.pitch) ||
+                    at+piece>s.planes*s.bytes() || (at+piece-1)/s.bytes()!=at/s.bytes() ||
+                    std::ranges::find(offsets,at)!=offsets.end())
+                    throw std::runtime_error("IQ stripes overlap another tile or live KV");
+                offsets.push_back(at);
+            }
+        }
+    }
 
     // A 32K prompt on a 64K lane needs no expert space. The following
     // increment uses both stores and must not overwrite the cached prefix.

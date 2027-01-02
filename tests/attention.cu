@@ -427,6 +427,49 @@ void test_sparse(int capacity, int start, int n, bool timing) {
     }
 }
 
+// The selected groups span both sides of the FP32/INT8 boundary. Compare
+// sparse prefill against split decode and the scalar cache reader.
+void test_prefix8(bool timing) {
+    constexpr int start=4096, n=523, capacity=start+n, pitch=(capacity+3)/4;
+    constexpr auto storage=ae::KvStorage::prefix8;
+    constexpr auto words=ae::kv_extent(storage,capacity);
+    Data k(capacity*512), v(capacity*512), keys(words), values(words), qn(256), kn(256);
+    Data q(n*8192), iq(n*512), ik(n*128), iqn(128), ikn(128), pools(pitch*128), tail(384);
+    Data scores(qsa_score_rows*pitch), prefill(n*4096), decode(n*4096), serial(n*4096);
+    Buffer selected(n*512*sizeof(int)), partial(qsa_partial_floats*qsa_split_rows*sizeof(float));
+    Data query(q), index(iq);
+    check(cudaStreamSynchronize(nullptr));
+    Stream s;
+    qsa_append(k,v,kn,keys,values,{},0,start,s,storage);
+    auto run=[&](Data& output,int batch,bool split) {
+        for (int i=0;i<n;i+=batch) {
+            QsaIndex idx{index+i*512,ik+i*128,iqn,ikn,pools,tail,scores,selected.data<int>(),
+                         capacity,nullptr,split ? partial.data<float>() : nullptr};
+            QsaLane lane{keys,values,start+i,idx,nullptr,storage};
+            qsa_indexed(query+i*8192,k+(start+i)*512,v+(start+i)*512,qn,kn,
+                        output+i*4096,lane,std::min(batch,n-i),s);
+        }
+    };
+    auto restore=[&] {
+        check(cudaMemcpyAsync(query,q,q.bytes(),cudaMemcpyDeviceToDevice,s));
+        check(cudaMemcpyAsync(index,iq,iq.bytes(),cudaMemcpyDeviceToDevice,s));
+    };
+    run(prefill,n,true);
+    restore();
+    run(decode,3,true);
+    restore();
+    run(serial,n,false);
+    s.wait();
+    prefill.compare(decode,"prefix8 split decode");
+    prefill.compare(serial,"prefix8 scalar read",1e-5f);
+    if (timing) {
+        restore();
+        measure(s,"QSA prefix8 prefill",n,[&]{run(prefill,n,true);},{&query,&index});
+        restore();
+        measure(s,"QSA prefix8 verify",n,[&]{run(decode,3,true);},{&query,&index});
+    }
+}
+
 // Cut between the two rows sharing an access order. A different next
 // selection must not change the first row's FP32 summation order.
 void test_sparse_prefix(bool mma) {
@@ -493,6 +536,7 @@ int main(int argc, char**) try {
     test_delta<48>(argc>1);
     test_deferred_pairs();
     test_sparse_prefix(device.major>=8);
+    test_prefix8(argc>1);
     std::cout << "GDN and QSA batches match individual steps bit for bit.\n";
 } catch (const std::exception& err) {
     std::cerr << err.what() << '\n';

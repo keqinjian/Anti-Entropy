@@ -225,7 +225,8 @@ def run(args):
                 raise ValueError(f'{name}: baseline input differs. Use matching sources and sampling options.')
     with launch(args) as server:
         report.update(startup_s=server.startup, plan=server.plan)
-        if (server.plan['mtp_max'] != 2 or bool(server.plan['adaptive_mtp']) != (args.mtp == 'auto')
+        depths = (2, 3) if args.mtp == 'auto' else (2,)
+        if (server.plan['mtp_max'] not in depths or bool(server.plan['adaptive_mtp']) != (args.mtp == 'auto')
                 or server.plan['lookup_max'] != 7 or server.plan['prefix_cache']):
             raise ValueError(f'Expected MTP {args.mtp}, lookup 7 and no prefix cache')
         for name, body, expected in cases:

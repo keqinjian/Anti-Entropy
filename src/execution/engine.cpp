@@ -128,10 +128,16 @@ static Request search(const Model& model, const Host& host, const Limits& limits
     const unsigned first=streaming ? 1 : tune.window ? std::min(preferred,r.context) : r.window;
     if (!first) throw std::invalid_argument("context and window must be positive");
 
-    // Plan with the real allocator, before touching weights. A provisional
-    // plan with drafts must not evict experts just to enable speculation.
+    // Keep looking for a fully resident plan before selecting a streamed one.
     const bool plan_only=r.plan_only;
     std::optional<Request> streamed, without_draft;
+    bool mapped_pair=false;
+    // Price alternatives with the allocator. None of these calls load weights.
+    auto price=[&](const Request& request,qwen::Plan& out) {
+        Callbacks callbacks;
+        callbacks.on_plan=[&](const auto& plan) { out=plan; };
+        infer_once(model,host,limits,request,callbacks);
+    };
     const auto* fit=std::getenv("AE_QWEN_PROMPT_WINDOW");
     const bool short_input=fit && std::string_view(fit)=="1" && q4 &&
                            qwen::prompt_window_eligible(r,tune.window,limits.gpus.size());
@@ -164,10 +170,8 @@ static Request search(const Model& model, const Host& host, const Limits& limits
             if (batch) candidate.batch_decode=true;
 
             qwen::Plan p{};
-            Callbacks callbacks;
-            callbacks.on_plan=[&](const auto& plan) { p=plan; };
             try {
-                infer_once(model,host,limits,candidate,callbacks);
+                price(candidate,p);
             } catch (const std::runtime_error& e) {
                 reason=e.what();
                 continue;
@@ -180,9 +184,8 @@ static Request search(const Model& model, const Host& host, const Limits& limits
                 const auto history=planner::kv_cost(p);
                 qwen::Plan compact{};
                 candidate.window=wide/2;
-                callbacks.on_plan=[&](const auto& plan) { compact=plan; };
                 try {
-                    infer_once(model,host,limits,candidate,callbacks);
+                    price(candidate,compact);
                     if (compact.window==wide/2 && compact.slots>=p.slots &&
                         compact.projection_cache_bytes>p.projection_cache_bytes &&
                         (compact.kv_storage()==KvStorage::f32 ||
@@ -193,22 +196,61 @@ static Request search(const Model& model, const Host& host, const Limits& limits
                     // Keep the already feasible wide placement.
                 }
             }
-            candidate.plan_only=plan_only;
             // Flash can process more distinct experts than fit in its bank.
             // Reclaiming the tile after prefill restores the decode capacity.
             if (flash_next) {
+                candidate.plan_only=plan_only;
                 candidate.window=p.window;
                 return candidate;
             }
             if (!p.expert_h2d) {
+                candidate.plan_only=plan_only;
                 // A wider balanced window can displace the draft head.
-                // Try smaller full panels before giving up automatic MTP.
+                // Keep the graph-backed pair ahead of a resident single step.
+                if (!attempt && mapped_pair) return std::move(*streamed);
                 if (attempt || !draft || !tune.window || goal!=Goal::balanced || first<2048) return candidate;
                 if (!without_draft) without_draft=std::move(candidate);
                 if (window/2<1024) return std::move(*without_draft);
                 continue;
             }
-            if (!attempt && (window<=1024 || !tune.window)) {
+            // A streamed IQ verifier amortizes the route readback across a
+            // native draft pair. Wider lookup would also evict its KV loans.
+            // Keep the pair as the fallback, subject to the same RAM grants.
+            if (p.mixed && !streamed && (window<=1024 || !tune.window)) {
+                if (attempt && tune.lookup) candidate.lookup=0;
+                if (candidate.auto_codec && candidate.codec_policy==CodecPolicy::baseline &&
+                    candidate.lookup<=2 && limits.pinned>=p.pinned && candidate.dispatch!=qwen::Dispatch::eager) {
+                    candidate.codec_policy=CodecPolicy::mapped;
+                    qwen::Plan pull{};
+                    try {
+                        price(candidate,pull);
+                        if (pull.graph && pull.mapped_weights && pull.ple_mapping_bytes>=p.ple_mapping_bytes)
+                            p=std::move(pull);
+                    } catch (const std::runtime_error&) {
+                        // The pageable plan already fits. Never raise the pin limit.
+                    }
+                    candidate.codec_policy=p.codec_policy;
+                }
+                mapped_pair=attempt && p.graph && p.mapped_weights;
+                if (p.graph && p.mapped_weights && tune.window && first>window &&
+                    (goal==Goal::prefill || (goal==Goal::balanced && r.context>=8*first)) &&
+                    (r.ids.empty() || r.ids.size()>=first)) {
+                    // A partial enlargement can still fit the original pin grant.
+                    for (unsigned width=first;width>window;width/=2) {
+                        candidate.window=width;
+                        qwen::Plan wide_iq{};
+                        try { price(candidate,wide_iq); }
+                        catch (const std::runtime_error&) { continue; }
+                        if (!qwen::prefer_pull_window(p,wide_iq)) continue;
+                        p=std::move(wide_iq);
+                        break;
+                    }
+                    candidate.window=p.window;
+                }
+                candidate.plan_only=plan_only;
+                streamed=std::move(candidate);
+            } else if (!attempt && (window<=1024 || !tune.window)) {
+                candidate.plan_only=plan_only;
                 if (!streamed) {
                     streamed=std::move(candidate);
                     if (short_input && qwen::pageable_prompt_window_plan(p)) streamed_plan=std::move(p);
@@ -222,7 +264,7 @@ static Request search(const Model& model, const Host& host, const Limits& limits
             }
         }
     }
-    if (without_draft) return std::move(*without_draft);
+    if (without_draft && !mapped_pair) return std::move(*without_draft);
     if (streamed) return std::move(*streamed);
     // Full residency may be impossible on this adapter. Preserve the user's
     // lane count and serialize its GPU steps if batching was only suggested.

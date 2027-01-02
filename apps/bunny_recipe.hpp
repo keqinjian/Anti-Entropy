@@ -2,6 +2,7 @@
 #include "bonsai/runtime.hpp"
 #include "execution/engine.hpp"
 #include "flash/runtime.hpp"
+#include "model/qwen4_profile.hpp"
 #include "server/protocol.hpp"
 
 namespace ae::bunny {
@@ -88,6 +89,11 @@ inline Json capabilities(const Model& model,const Host& host,const Limits& limit
     if (r.parallel>1) axes["batch"]={"off","decode","verify"};
     axes["lookup"]={0,7};
     if (qwen::lookup_limit>=15) axes["lookup"].push_back(15);
+    // IQ has a private bank. Its resident panels still use the cache axis.
+    if (qwen::inspect_weight_profile(model).profile==qwen::WeightProfile::mixed_iq) {
+        axes["codec"]={"baseline","mapped"};
+        return axes;
+    }
     // The operator selects the math contract. Storage and verification can
     // then compete within that contract, including GPU-only controls.
     const bool strict=r.matmul==MatmulMode::strict;
@@ -198,8 +204,10 @@ inline void apply_recipe(const Json& recipe,Request& r,Tuning& tune) {
         tune.sgemm=false;
     }
     if (recipe.contains("cache")) r.projection_cache=recipe.at("cache")=="auto" ? UINT64_MAX : 0;
-    if (recipe.contains("codec"))
+    if (recipe.contains("codec")) {
+        r.auto_codec=false;
         r.codec_policy=parse_codec_policy(recipe.at("codec").get_ref<const std::string&>());
+    }
     if (recipe.contains("cpu_experts")) {
         const bool phase=r.codec_policy==CodecPolicy::phase &&
             (r.matmul==MatmulMode::strict || r.matmul==MatmulMode::flash_iq);
@@ -245,7 +253,8 @@ inline void check_recipe(const Json& recipe,const Json& plan,int primary) {
         throw std::invalid_argument("Bunny cost gating requires at least two draft steps");
     require("batch",plan.at("batch_verify") ? "verify" : plan.at("batch_decode") ? "decode" : "off");
     require("sgemm",plan.at("sgemm") ? "on" : "off");
-    require("cache",plan.at("projection_cache_bytes")==0 ? "off" : "auto");
+    const bool cached=plan.at("projection_cache_bytes")!=0 || plan.value("iq_lift_bytes",0ull)!=0;
+    require("cache",cached ? "auto" : "off");
     require("codec",plan.at("codec_policy"));
     if (recipe.contains("cpu_experts")) {
         require("cpu_experts",plan.at("cpu_gate_slots"));

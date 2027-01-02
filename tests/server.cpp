@@ -562,6 +562,18 @@ void draft_cost() {
     prefix.bands[0]=9;
     check(slow.extend(1,prefix) && slow.widths[1].skipped==7, "unseen confidence bucket blocked");
 
+    ae::draft::DraftCost balanced;
+    check(!balanced.third(.7f) && !balanced.comparing,"low-confidence draft entered the cost comparison");
+    for (int i=0;i<8;++i) {
+        const bool wider=balanced.third(.99f);
+        check(wider==(i>=4),"missing paired draft warmup");
+        const unsigned n=wider ? 3 : 2;
+        balanced.record(n,n,n,wider ? 7.0 : 6.0,prefix);
+    }
+    check(balanced.third(.99f),"productive third draft rejected");
+    balanced.record(3,2,1,13.0,prefix);
+    check(!balanced.third(.99f),"discarded third draft was free");
+
     ae::draft::DraftDepth depth;
     for (unsigned i=0;i<16;++i) depth.observe(1,2);
     check(depth.next()==2, "strong first guesses did not enable pairs");
@@ -575,6 +587,29 @@ void draft_cost() {
     check(depth.next()==0, "vetoes hid failed first guesses");
     for (unsigned i=0;i<16;++i) depth.observe(0,1);
     check(depth.next()==1, "drafting did not resume after cooldown");
+}
+
+void draft_yield() {
+    ae::draft::DraftCost cost;
+    ae::draft::PrefixConfidence weak,strong;
+    weak.append(.75f,0,0);
+    strong.append(.95f,0,0);
+    for (int i=0;i<8;++i) {
+        cost.record(1,1,0,5,weak);
+        cost.record(2,2,1+(i%4==0),6.5,weak);
+        cost.record(2,2,2,6.5,strong);
+    }
+    check(cost.extend(1,weak),"legacy width price changed");
+    // A fast native path makes the same weak continuation uneconomical.
+    for (int i=0;i<8;++i) cost.yield.observe(false,3,3,6);
+    check(cost.extend(1,strong) && !cost.extend(1,weak),"ignored delivered token price");
+    cost.yield.observe(true,8,4,12);
+    check(cost.yield.probes && cost.yield.unit==2,"costly copy inflated native price");
+    cost.yield.observe(true,3,3,5);
+    check(!cost.yield.probes,"successful short copy did not restore width");
+    cost.yield.observe(true,8,1,10);
+    for (int i=0;i<4;++i) cost.yield.observe(true,3,1,5);
+    check(!cost.yield.probes,"copy backoff prevented exploration");
 }
 
 void bunny_recipes() {
@@ -1316,6 +1351,7 @@ int main(int argc, char** argv) try {
     }
     observations();
     draft_cost();
+    draft_yield();
     bunny_recipes();
     scoped_drafts();
     cold_prompt_handoff();

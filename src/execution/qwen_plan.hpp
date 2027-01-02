@@ -1,4 +1,5 @@
 #pragma once
+#include "execution/document_marks.hpp"
 #include "execution/sweep_space.hpp"
 #include "backends/cpu_features.hpp"
 #include "execution/qwen_mtp.hpp"
@@ -102,10 +103,29 @@ constexpr KvPacking fit_kv(unsigned layers,unsigned capacity,uint64_t deficit,bo
 
 // Both policies use the same aligned capacity and physical layer ordering.
 // Adaptive can trade more INT8 at the end for a longer FP32 prefix.
-constexpr KvPacking residency_kv(KvFormat format,unsigned layers,unsigned capacity,uint64_t deficit) {
+constexpr KvPacking residency_kv(KvFormat format,unsigned layers,unsigned capacity,uint64_t deficit,
+                                 bool mixed_iq=false) {
     if (format!=KvFormat::adaptive) return fit_kv(layers,capacity,deficit,format==KvFormat::fit_i8);
     const auto choice=planner::choose_kv(layers,capacity,deficit);
+    // If even all-INT8 cannot stop IQ streaming, keep the dense prefix exact.
+    // One uniform tail pitch lets spare KV pages hold experts between reads.
+    if (mixed_iq && deficit && !choice.half && !choice.i8 && capacity>kv_prefix)
+        return {0,layers,true};
     return {choice.half,choice.i8,choice.prefix};
+}
+
+// A victim can come from any streamed layer. The compute bank has a
+// uniform pitch, while each borrowed projection needs only its own maximum.
+inline codec::LoanLayout packed_loan_layout(const Model& model,const Layout& mem) {
+    unsigned gate=0,up=0,down=0;
+    for (int i=mem.resident;i<mem.segment.end;++i) {
+        const auto prefix="blk."+std::to_string(i)+".";
+        auto bytes=[&](const char* name) { return unsigned(model.find(prefix+name).bytes/256); };
+        gate=std::max(gate,bytes("ffn_gate_exps.weight"));
+        up=std::max(up,bytes("ffn_up_exps.weight"));
+        down=std::max(down,bytes("ffn_down_exps.weight"));
+    }
+    return {gate,gate+up,gate+up+down};
 }
 
 // Price stable workspace loans separately. KV loans expire as history grows.
@@ -146,6 +166,18 @@ struct DraftFiles {
     bool host() const { return !probe.empty() || !taps.empty(); }
 };
 DraftFiles draft_files();
+
+// An auto request reserves a draft pair. Reuse four existing verification
+// rows only when the resolved stage can also run the third split graph.
+inline unsigned planned_mtp(const Request& r,const Assignment& a,const DraftFiles& draft) {
+    const auto& m=a.memory;
+    const bool third=r.mtp==2 && r.adaptive_mtp && !r.mtp_cost && !r.replay && r.parallel==1 &&
+        r.window>=draft_controls+1 && verify_rows(r)>=4 && !draft.device() && !draft.host() &&
+        a.graph && r.matmul==MatmulMode::guarded && m.mixed && !m.map_bytes &&
+        m.segment.begin==0 && m.segment.end==blocks && m.resident==blocks && !m.slots &&
+        m.overlap_verify(a.sm,r);
+    return r.mtp+unsigned(third);
+}
 
 struct ExecutionPlan {
     DraftFiles draft;
@@ -533,7 +565,6 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
         p.goal=req.goal;
         p.parallel=req.parallel;
         p.batch_decode=req.batch_decode;
-        p.mtp=req.mtp;
         p.adaptive_mtp=req.adaptive_mtp;
         p.mtp_cost=req.mtp_cost;
         p.lookup=req.lookup;
@@ -554,6 +585,10 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
             const auto j=device_index(i);
             auto& d=*devices[j];
             auto cap=gpu_budget(d,limits.caps[j],limits.reserve);
+            if (count==1) {
+                p.effective_vram=cap;
+                p.effective_ram=host_cap;
+            }
             if (draft.device()) {
                 if (d.sm<80) throw std::invalid_argument("DFlash2 CUDA requires SM80 or newer");
                 // The draft model and its tap ring compete with optional panels.
@@ -569,9 +604,10 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
             KvPacking packing{format==KvFormat::f16?banks:0,(format==KvFormat::i8 || prefix)?banks:0,prefix};
             auto shape=footprint(req,seg,d.sm,draft_weights,packing);
             if (format==KvFormat::fit || format==KvFormat::fit_i8 || format==KvFormat::adaptive) {
-                const auto full=index.size(seg,req)+shape.work;
+                const auto credit=format==KvFormat::adaptive ? index.iq_input_credit(req,host_cap,limits.pinned) : 0;
+                const auto full=index.size(seg,req)+shape.work-credit;
                 if (full>cap) {
-                    packing=residency_kv(format,banks,physical,full-cap);
+                    packing=residency_kv(format,banks,physical,full-cap,index.mixed);
                     if (packing.half || packing.i8) shape=footprint(req,seg,d.sm,draft_weights,packing);
                 }
             }
@@ -689,23 +725,29 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
             // The shared expert reuses the retired K/V projections while
             // the main graph routes and evaluates the selected experts.
             const bool branch=graph && !req.serial_experts &&
-                              (d.sm==89 || mem.volta_decode(d.sm) || mem.ampere_overlap(d.sm,req) ||
+                              (d.sm==89 || mem.volta_decode(d.sm) || mem.overlap_verify(d.sm,req) ||
                                mem.volta_stream(d.sm,req.matmul,"AE_VOLTA_STREAM_FORK"));
             p.stages.push_back({d.ordinal,seg.begin,seg.end,mem.device_total()+p.dflash_reserve,mem.slots,graph,branch});
             p.stages.back().sm=d.sm;
-            const bool mixed_loans=mem.mixed && mem.map_bytes &&
+            const bool mixed_loans=mem.mixed &&
                 packing.storage(banks,0)==packing.storage(banks,banks-1);
             if ((mem.elastic || mixed_loans) && mem.slots && (mem.map_bytes || (req.parallel==1 && !req.cpu_experts)) &&
                 req.window>1 && req.residency==Residency::automatic) {
                 const auto outputs=output_rows(req);
-                if (req.window>codec::PullMap::max_rows && verify_rows(req)<=codec::PullMap::max_rows) {
+                if (mixed_loans && mem.map_bytes) mem.packed_loan=packed_loan_layout(m,mem);
+                const auto stride=mem.loan_layout().bytes;
+                // Pageable IQ has no captured graph. Wider lookup steps return
+                // all loans and switch back to the full workspace before use.
+                if (req.window>codec::PullMap::max_rows &&
+                    (verify_rows(req)<=codec::PullMap::max_rows || (mixed_loans && !mem.map_bytes))) {
                     const auto full=Workspace(req.window,nullptr,outputs,false,d.sm).bytes;
                     const auto small=Workspace::decode_view(req.window,nullptr,outputs,d.sm).bytes;
-                    mem.work_slots=unsigned((full-small)/(3*mem.slot_bytes()));
+                    mem.work_slots=unsigned((full-small)/stride);
                 }
                 // Fit only mixes widths on fully resident stages. A streamed
                 // stage has one physical pitch for every loanable plane.
-                const SweepSpace space{physical,mem.slots,SweepSpace::plane_count(seg),kv_words(packing.storage(banks,0))};
+                const SweepSpace space{physical,mem.slots,SweepSpace::plane_count(seg),
+                                       kv_words(packing.storage(banks,0)),0,mem.slot_bytes(),stride};
                 // Save two to six Down projections per layer in stable workspace.
                 // Splitting a full slot needs two extra tags in the existing directory.
                 const unsigned split=std::min<unsigned>(mem.work_slots,2*blocks);
@@ -714,7 +756,7 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
                     mem.work_slots-=split;
                     p.expert_down_slots=mem.down_slots=3*split;
                 }
-                const auto total=SweepSpace::loans(physical,0,mem.work_slots,space.planes,space.pitch,mem.slot_bytes());
+                const auto total=space.lend(0,mem.work_slots);
                 mem.mixed_loans=mixed_loans && total;
                 if (!total) mem.work_slots=0;
                 p.stages.back().kv_loan_slots=total-mem.work_slots;
@@ -745,6 +787,7 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
             p.adaptive_layers+=mem.adaptive;
             p.disk_weights+=mem.disk_weights+mem.input_backing;
         }
+        p.mtp=planned_mtp(req,result.stages.back(),draft);
         // A resident stage can finish a whole tile. Either or both
         // streamed stages can retain a window across layer visits.
         result.sweep=p.slots && req.window>1 && req.residency==Residency::automatic &&
@@ -867,6 +910,17 @@ inline ExecutionPlan resolve(const Model& m,const Host& host,const Limits& limit
             p.pinned_peak=std::max(p.pinned_peak,p.pinned);
         }
         p.peak_host_bytes=p.host_weights+p.pinned_peak+assigned;
+        // Solo reads have no parked residual. Spend only spare pageable RAM
+        // after model loading, PLE and all staging buffers have been priced.
+        if (req.prefix_cache && req.parallel==1 && count==1 && !draft.device() && !draft.host() &&
+            req.context>=detail::DocumentMarks::minimum && req.window>=32 && host_cap>p.peak_host_bytes) {
+            const Context state(req,{0,blocks});
+            const auto bytes=state.recurrent_bytes+(req.mtp ? row_bytes+Mtp::tail_width*sizeof(float) : 0);
+            p.document_slots=unsigned(std::min<uint64_t>(detail::DocumentMarks::capacity,
+                                                         (host_cap-p.peak_host_bytes)/bytes));
+            p.document_bytes=bytes*p.document_slots;
+            p.peak_host_bytes+=p.document_bytes;
+        }
         return std::pair{penalty+peak+0.5*total,std::move(result)};
     };
     if (fixed) return candidate(*fixed,false).second;

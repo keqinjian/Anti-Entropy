@@ -9,6 +9,10 @@
 
 ## 采集与对照口径
 
+M5by 起，Qwen4 单卡计划直接输出本次可用的 `effective_vram_bytes` 和
+`effective_ram_bytes`。采集这类计划时，下面的元数据可以省去这两项。
+若同时提供，扫描器会核对数值。旧报告仍须附带实测预算。
+
 原生计划的 `vram_bytes` 是规划分配量，**不是显存预算**。
 实际 GPU 预算取 `min(请求上限, max(当时可用显存 - 每卡保留量, 0))`
 （见 `src/planner/inspect.cpp` 的 `gpu_budget`）。

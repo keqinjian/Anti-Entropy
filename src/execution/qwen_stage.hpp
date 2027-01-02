@@ -120,6 +120,8 @@ class Stage {
     const bool compact_;
     PleIndex index_;
     Pinned rows_,upload_;
+    const unsigned window_,outputs_;
+    const int sm_;
     Buffer bundle_,scratch_,kv_;
     Buffer attention_scratch_;
     Workspace wide_,narrow_,w_;
@@ -172,7 +174,8 @@ class Stage {
     }
     // Guidance changes only which draft rows are scored. Fixed depth
     // still issues both proposals and the target sees every vocabulary row.
-    bool guide_draft() const { return draft_count_==2; }
+    bool third_draft() const { return adaptive_ && draft_count_==3; }
+    bool guide_draft() const { return draft_count_==2 || third_draft(); }
     void select_device() const { check(cudaSetDevice(device_)); }
     void materialize_pairs() {
         if (!pending_.lanes) return;
@@ -759,15 +762,16 @@ public:
           policy_(a,req),
           model_(model,plan_,a.device,cancelled,req.sgemm?&dense_:nullptr,req.matmul,policy_.volta_decode),
           compact_(req.compact),
-          index_(model.parts.front()),rows_(plan_.row_slab),
-          upload_(plan_.transfer),bundle_(plan_.transfer),
-          scratch_(Workspace(req.window,nullptr,output_rows(req),false,a.sm).bytes),
+          index_(model.parts.front()),rows_(plan_.row_slab),upload_(plan_.transfer),
+          window_(req.window),outputs_(output_rows(req)),sm_(a.sm),
+          bundle_(plan_.transfer),
+          scratch_(Workspace(window_,nullptr,outputs_,false,sm_).bytes),
           kv_(Context::shared_bytes(req,plan_.segment)),
           attention_scratch_(Context(req,plan_.segment).scratch_bytes),
-          wide_(req.window,scratch_.data(),output_rows(req),false,a.sm),
-          narrow_(plan_.borrows_workspace() ? Workspace::decode_view(req.window,scratch_.data(),output_rows(req),a.sm) : wide_),
+          wide_(window_,scratch_.data(),outputs_,false,sm_),
+          narrow_(plan_.borrows_workspace() ? Workspace::decode_view(window_,scratch_.data(),outputs_,sm_) : wide_),
           w_(narrow_),state_(req,plan_.segment,a.packing),
-          verify_count_(verify_rows(req)),draft_count_(req.mtp),
+          verify_count_(verify_rows(req)),draft_count_(planned_mtp(req,a,draft)),
           adaptive_(req.adaptive_mtp),
           joint_auto_(req.batch_verify && adaptive_),solo_(journal_solo(req)),
           queue_limit_(plan_.segment.drafts(req)?draft_queue(req):0),
@@ -777,6 +781,14 @@ public:
           tape_(state_,replay_rows(req)),table(ple) {
         if (policy_.tiles==StagePolicy::Tiles::volta) dense_.enable_volta_tail();
         if (policy_.tiles==StagePolicy::Tiles::resident) model_.enable_resident_tiles(dense_);
+        if (planner::striped_verify(a.sm) && plan_.mixed) {
+            for (auto& layer:model_.layers) {
+                for (auto* m:{&layer.recurrent.ba,&layer.attention.iq,&layer.attention.ik,&layer.shared[2]})
+                    if (m->format==cuda::Encoding::Q8_0 &&
+                        ((m->cols==2048 && m->rows<=512) || (m->cols==512 && m->rows==2048)))
+                        m->verify_mask=(1u<<2)|(1u<<3)|(1u<<4);
+            }
+        }
         if (req.prefill_helper) handoff_stream_=std::make_unique<Stream>();
         if (a.shared_branch) shared_fork_=std::make_unique<SharedFork>();
         if (plan_.slots) {
@@ -812,13 +824,15 @@ public:
                     if (guesses && !lane_->verify[guesses])
                         record_backbone(lane_->verify[guesses],-1,1+guesses);
                 };
-                for (unsigned j=0;req.mtp && j<=unsigned(adaptive_);++j) {
-                    auto guesses=req.mtp-j;
+                for (int guesses=draft_count_;guesses>0;--guesses) {
                     if (lane_->mtp) {
                         for (unsigned k=0;k<=draft_pairs_;++k)
-                            lane_->drafts[j][k].record(stream_,[&] { propose(guesses,guide_draft(),k); });
+                            lane_->drafts[draft_count_-guesses][k].record(stream_,[&] {
+                                propose(guesses,guide_draft(),k);
+                            });
                     }
                     capture(guesses);
+                    if (!adaptive_) break;
                 }
                 if (req.lookup>7) capture(7);
                 if (extend_pair(req) && plan_.resident==blocks && !plan_.segment.begin) capture(3);
@@ -970,6 +984,26 @@ public:
     size_t residual_room(unsigned slot,Boundary kind) const { return lanes_[slot]->mark(kind).offset; }
     bool has_backlog() const { return lane_->pending!=0; }
 
+    // A completed input tile has consumed every shifted pair. Its KV and
+    // completed index pools remain in place, only their partial tails roll back.
+    void document_mark(std::byte* slot,bool restore) {
+        activate();
+        if (restore) {
+            forget_guidance();
+            lane_->pending=0;
+        }
+        auto copy=[&](std::byte* live,size_t bytes) {
+            check(cudaMemcpyAsync(restore?live:slot,restore?slot:live,bytes,
+                                  restore?cudaMemcpyHostToDevice:cudaMemcpyDeviceToHost,stream_));
+            slot+=bytes;
+        };
+        copy(lane_->state.data(),state_.recurrent_bytes);
+        if (lane_->mtp) {
+            copy(lane_->prior.data(),row_bytes);
+            lane_->mtp->copy_tail(slot,restore,stream_);
+        }
+    }
+
     void seal_document(size_t capacity) {
         activate();
         lane_->seal_document(capacity,stream_);
@@ -993,19 +1027,21 @@ public:
 
     void propose(int n,bool guided,int queued) {
         auto& mtp=*lane_->mtp;
-        const int first=policy_.progressive && n==2 ? 1 : 0;
-        const float* prior=first ? mtp.hidden()+queued*8192 : lane_->prior.data<float>();
+        const int first=policy_.progressive ? n-1 : 0;
+        // Only the first prediction shares rows with queued committed pairs.
+        const float* prior=first ? mtp.hidden()+(first==1 ? queued*8192 : 0) : lane_->prior.data<float>();
         auto* pick=policy_.progressive?draft_pick():nullptr;
         auto token=[&](int i) { return pick?&pick->id:w_.tokens+i; };
         for (int i=first;i<n;++i) {
             if (i==1) mtp.checkpoint(stream_);
-            const auto* ids=i?token(i-1):w_.position+(policy_.progressive?2:n)+queued;
+            const auto* ids=i?token(i-1):w_.position+(policy_.progressive?draft_count_:n)+queued;
             const auto* positions=w_.position+(i ? queued+i : 0);
             prior=mtp.propose(prior,ids,positions,stream_,guided?w_.logits:nullptr,i?0:queued);
             greedy(mtp.logits(),token(i),vocab,1,stream_,w_.scores,pick?&pick->upper:nullptr);
             if (policy_.calibrate && !i) mtp.adjust_forecast(queued,stream_);
         }
-        if (n>1) mtp.restore(stream_);
+        // Keep the index tail live between the second and third predictions.
+        if (n>1 && !(third_draft() && n==2)) mtp.restore(stream_);
     }
 
     struct DraftLength {
@@ -1019,10 +1055,9 @@ public:
         if (lane_->pending>draft_pairs_) lane_->flush(history,w_.tokens,stream_);
         const int queued=int(lane_->pending);
         lane_->pending=0;
-        // The split graphs share the same two positions, even at the last
-        // token where the generation limit allows only the first guess.
-        const int n=policy_.progressive?2:int(guesses.size());
-        std::array<int,draft_controls> args{};
+        // All split graphs use identical control offsets even at the token cap.
+        const int n=policy_.progressive?draft_count_:int(guesses.size());
+        std::array<int,draft_controls+1> args{};
         std::iota(args.begin(),args.begin()+n+queued,int(history.size())-1-queued);
         std::copy(history.end()-queued,history.end(),args.begin()+n+queued);
         args[n+2*queued]=pending;
@@ -1030,7 +1065,7 @@ public:
         const bool guided=guide_draft() && guide_owner_==lane_;
         if (policy_.calibrate && (!guided || !observed_)) lane_->mtp->clear_bias(stream_);
         auto run=[&](int end) {
-            auto& graph=lane_->drafts[adaptive_ && end==1][queued];
+            auto& graph=lane_->drafts[adaptive_ ? draft_count_-end : 0][queued];
             if (graph && guided==guide_draft() && (end==draft_count_ || adaptive_)) graph.launch(stream_);
             else propose(end,guided,queued);
         };
@@ -1053,9 +1088,14 @@ public:
             const auto step=result.confidence.append(pick.upper,result.issued==1 ? .20f : policy_.continuation_floor,
                                                       std::max(.60f,policy_.continuation_floor));
             result.retained+=step.keep;
-            if (!step.extend || (cost && result.issued<guesses.size() &&
-                                 !cost->extend(result.issued,result.confidence))) break;
+            if (!step.extend || result.issued==guesses.size()) break;
+            if (third_draft()) {
+                if (result.issued==2 && (!cost || !cost->third(result.confidence.score))) break;
+            } else if (cost && !cost->extend(result.issued,result.confidence)) break;
         }
+        // The third graph normally restores the checkpoint. A pair ending
+        // here (including at the output limit) must restore it instead.
+        if (third_draft() && result.issued==2) lane_->mtp->restore(stream_);
         return result;
     }
 
@@ -1491,7 +1531,16 @@ public:
         activate();
         cache_->phase(false,stream_);
         if (plan_.borrows_workspace()) w_=wide_;
-        return {*cache_,w_,n,tile,state_.keys,end,stream_};
+        unsigned retained=0;
+        if (plan_.mixed_loans && plan_.work_slots && plan_.map_bytes && lanes_.size()==1 &&
+            n<=tile && unsigned(n)<window_) {
+            // Match graph controls and logits. Only the transient rows shrink.
+            // Even a partial write invalidates the whole three-projection slot.
+            const auto rows=std::max(n,codec::PullMap::max_rows);
+            w_=Workspace(rows,scratch_.data(),outputs_,false,sm_,window_);
+            retained=cache_->retained_slots(w_.bytes-narrow_.bytes);
+        }
+        return {*cache_,w_,n,tile,state_.keys,end,stream_,true,retained};
     }
 
     void send_window(void* host,int rows) {
@@ -1516,7 +1565,7 @@ public:
                     stream_.wait();
                     return {};
                 }
-                windows.select(j/tile);
+                windows.select(j/tile,i==first);
                 const int count=std::min(tile,n-j);
                 auto chunk=history.first(start+j+count);
                 if (i==0) inputs(chunk,count,nullptr);
@@ -1554,7 +1603,7 @@ public:
                 else if (i+1==stop) {
                     result=deliver(chunk,count,j+count==n?outputs:0);
                     activate();
-                }
+                } else windows.save(j/tile);
             }
             cache_->end_layer(i,w_,(n-1)%tile+1,stream_);
             // Layer 1 uploads from the shared pinned PLE slab. Its last tile
@@ -1658,7 +1707,7 @@ public:
         activate();
         int pos=int(history.size())-n;
         auto& w=w_;
-        if (cache_ && (plan_.elastic || plan_.map_bytes)) {
+        if (cache_ && (plan_.elastic || plan_.map_bytes || plan_.mixed_loans)) {
             // A parked prefill owns the host directory and the wide workspace.
             const bool short_step=n<=codec::PullMap::max_rows && !cache_->sweeping();
             cache_->step(short_step,stream_,unsigned(history.size()),state_,pool_end);

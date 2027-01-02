@@ -872,6 +872,51 @@ __device__ __forceinline__ void load_values(const float* bank, int offset, float
     }
 }
 
+// All four tokens belong to the same page and the same storage format.
+// Resolve the protected prefix once per group, outside the channel loop.
+template<class KV> constexpr bool grouped_prefix = std::is_same_v<KV, kv_i8::Prefix>;
+
+template<class KV>
+struct KvGroup {
+    const float* bank;
+    int offset;
+
+    template<int N, class Query>
+    __device__ __forceinline__ void score(int count, int d, float (&dot)[N], Query query) const {
+        #pragma unroll
+        for (int j = 0; j < dim / 32; ++j) {
+            float x[4];
+            #pragma unroll
+            for (int t = 0; t < 4; ++t)
+                x[t] = load_channel<KV>(bank, offset + min(t, count - 1) * stride + d + j * 32);
+            #pragma unroll
+            for (int h = 0; h < N / 4; ++h) {
+                const float a = query(h, j);
+                #pragma unroll
+                for (int t = 0; t < 4; ++t)
+                    dot[h * 4 + t] = fmaf(a, x[t], dot[h * 4 + t]);
+            }
+        }
+    }
+
+    __device__ __forceinline__ void values(int d, float (&vec)[4][4]) const {
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) load_values<KV>(bank, offset + t * stride + d, vec[t]);
+    }
+};
+
+template<class KV, bool grouped = grouped_prefix<KV>, class Read>
+__device__ __forceinline__ void read_group(const float* bank, int offset, Read read) {
+    if constexpr (grouped) {
+        static_assert(kv_prefix % 4 == 0 && qsa_page_tokens % 4 == 0);
+        constexpr int end = kv_prefix * stride;
+        if (offset < end) read(KvGroup<float>{bank, offset});
+        else read(KvGroup<kv_i8::Row>{bank + end, offset - end});
+    } else {
+        read(KvGroup<KV>{bank, offset});
+    }
+}
+
 // A warp scores four adjacent keys against all query heads in the tile.
 // Decode splits the 16 intervals across CTAs. Prefill folds them locally.
 // Keep the queries in registers for four heads or two warps. Wider
@@ -917,25 +962,18 @@ void attend_tiles(const float* q_gate, float* out, const AE_GRID_CONSTANT Rows r
         const int count = tile_count(length, p);
         if (p != part) __syncthreads();
         tile.map(step, p, count);
-        constexpr int key_unroll = split ? 2 : 1;
+        // The shared-query decode and one-column prefill tiles already
+        // fit their register budget with the scalar prefix reader.
+        constexpr bool grouped = grouped_prefix<KV> && (register_q || (!split && cols == 2));
+        constexpr int key_unroll = split && !grouped ? 2 : 1;
         #pragma unroll key_unroll
         for (int t = warp * 4; t < count; t += warps * 4) {
-            const int key = tile.token(t) * stride + kv + lane;
             float dot[heads * 4] = {};
-            #pragma unroll
-            for (int j = 0; j < dim / 32; ++j) {
-                float x[4];
-                #pragma unroll
-                for (int l = 0; l < 4; ++l)
-                    x[l] = load_channel<KV>(step.cache.keys, key + min(l, count - 1 - t) * stride + j * 32);
-                #pragma unroll
-                for (int h = 0; h < heads; ++h) {
-                    const float a = register_q ? query[h][j] : shared_q[h][lane + j * 32];
-                    #pragma unroll
-                    for (int l = 0; l < 4; ++l)
-                        dot[h * 4 + l] = fmaf(a, x[l], dot[h * 4 + l]);
-                }
-            }
+            read_group<KV, grouped>(step.cache.keys, tile.token(t) * stride, [&](auto group) {
+                group.score(count - t, kv + lane, dot, [&](int h, int j) {
+                    return register_q ? query[h][j] : shared_q[h][lane + j * 32];
+                });
+            });
             const float score = transpose_sum(dot, lane) * (1.f / 16);
             if (lane < heads * 4) tile.weights[lane / 4][t + lane % 4] = score;
         }
@@ -1037,20 +1075,10 @@ void attend_sparse(const float* q_gate, float* out, const AE_GRID_CONSTANT QsaLa
         const int tail = p == partitions - 1 ? extra : 0;
         __syncthreads();
         auto score = [&](int g, int count) {
-            const int k = key + offsets[p * (segment / 4) + g];
             float dot[heads * 4] = {};
-            #pragma unroll
-            for (int j = 0; j < dim / 32; ++j) {
-                float x[4];
-                #pragma unroll
-                for (int l = 0; l < 4; ++l)
-                    x[l] = load_channel<KV>(rows.keys, k + min(l, count - 1) * stride + j * 32);
-                #pragma unroll
-                for (int h = 0; h < heads; ++h)
-                    #pragma unroll
-                    for (int l = 0; l < 4; ++l)
-                        dot[h * 4 + l] = fmaf(query[h][j], x[l], dot[h * 4 + l]);
-            }
+            read_group<KV>(rows.keys, offsets[p * (segment / 4) + g], [&](auto group) {
+                group.score(count, key, dot, [&](int h, int j) { return query[h][j]; });
+            });
             tile.weights[lane / 4][4 * g + lane % 4] = transpose_sum(dot, lane % 4) * (1.f / 16);
         };
         #pragma unroll 1
@@ -1061,10 +1089,10 @@ void attend_sparse(const float* q_gate, float* out, const AE_GRID_CONSTANT QsaLa
         float value[heads][4] = {};
         #pragma unroll 1
         for (int g = 0; g < segment / 4; ++g) {
-            const int v = val + offsets[p * (segment / 4) + g];
             float vec[4][4];
-            #pragma unroll
-            for (int t = 0; t < 4; ++t) load_values<KV>(rows.values, v + t * stride, vec[t]);
+            read_group<KV>(rows.values, offsets[p * (segment / 4) + g], [&](auto group) {
+                group.values(val, vec);
+            });
             #pragma unroll
             for (int h = 0; h < heads; ++h)
                 #pragma unroll

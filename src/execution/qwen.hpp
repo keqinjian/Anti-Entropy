@@ -213,6 +213,7 @@ struct Plan {
     int resident;
     bool graph;
     uint64_t device_bytes, workspace, host_weights, pinned, expert_h2d, ple_h2d;
+    uint64_t effective_vram=0, effective_ram=0; // Single-device grant at plan time, before allocation.
     unsigned window, slots, parallel, context;
     uint64_t per_lane_bytes;
     uint64_t kv_pool_bytes=0, attention_scratch_bytes=0, projection_cache_bytes=0;
@@ -230,6 +231,8 @@ struct Plan {
     unsigned cpu_upload_workers=0; // Dedicated packing workers, excluded from cpu_gate_workers.
     unsigned expert_down_slots=0; // Only the Down projection, excluded from decode_extra_slots.
     uint64_t prefill_buffer_bytes=0, pinned_peak=0, peak_host_bytes=0;
+    uint64_t document_bytes=0; // Pageable snapshots included in peak_host_bytes.
+    unsigned document_slots=0;
     bool batch_decode, prefix_cache, sgemm=false;
     unsigned kv_layers=0, kv_half_layers=0, kv_i8_layers=0;
     bool kv_prefix8=false, kv_prefix16=false;

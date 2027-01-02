@@ -61,6 +61,65 @@ struct DraftCost {
     };
     std::array<Bucket,PrefixConfidence::depths> widths{};
 
+    // Price a delivered token across both depths. One-guess turns mostly
+    // follow low confidence and overstate what another token usually costs.
+    struct Yield {
+        double unit=0, loss=0;
+        unsigned tokens=0, probes=0;
+
+        void observe(bool copy,unsigned rows,unsigned kept,double ms) {
+            if (!copy) {
+                const auto prior=std::min(tokens,32u);
+                unit=(unit*prior+ms)/(prior+kept);
+                tokens+=kept;
+            } else if (probes) {
+                // A fully accepted short probe can resume wide copies early.
+                if (kept==rows) probes=0;
+                else --probes;
+            } else if (tokens>=16 && unit>0) {
+                // Charge rejected rows too. Limit credit from an earlier
+                // verbatim passage and periodically retry the original width.
+                loss=std::max(-1.,loss+ms/unit-kept);
+                if (loss>=2) {
+                    probes=4;
+                    loss=0;
+                }
+            }
+        }
+    } yield;
+
+    // Compare widths at similar prefix confidence. Charge a trimmed
+    // proposal to the width actually issued, including its draft cost.
+    struct Arm {
+        unsigned n=0;
+        double ms=0,tokens=0;
+        void add(double elapsed,unsigned kept) {
+            const auto count=std::min(++n,16u);
+            ms+=(elapsed-ms)/count;
+            tokens+=(kept-tokens)/count;
+        }
+    };
+    struct Trial {
+        Arm pair, triple;
+        unsigned decisions=0;
+        bool extend() {
+            if (pair.n<4) return false;
+            if (triple.n<4) return true;
+            const bool faster=triple.ms*pair.tokens<pair.ms*triple.tokens;
+            return faster!=(++decisions%16==0);
+        }
+    };
+    std::array<Trial,2> trials{};
+    unsigned comparing=0;
+
+    bool third(float joint) {
+        if (joint<.80f) return false;
+        comparing=joint>=.95f ? 2 : 1;
+        const bool use=trials[comparing-1].extend();
+        widths[2].skipped+=!use;
+        return use;
+    }
+
     static unsigned band(const PrefixConfidence& path,unsigned index) {
         return index<path.size ? unsigned(path.bands[index]>=9) : 2;
     }
@@ -74,7 +133,7 @@ struct DraftCost {
         auto& hit=next.continuation[band(path,depth-1)];
         if (prev.batches<4 || hit.samples<6 || next.batches<4) return true;
         const double marginal=next.recent_ms-prev.recent_ms;
-        const double unit=prev.recent_ms*prev.batches/(prev.batches+prev.accepted);
+        const double unit=yield.unit ? yield.unit : prev.recent_ms*prev.batches/(prev.batches+prev.accepted);
         // A short prior favours keeping the existing policy on marginal calls.
         const double gain=unit*(hit.hits+2)/(hit.samples+2);
         if (gain>=marginal || ++hit.vetoes%8==0) return true;
@@ -83,6 +142,11 @@ struct DraftCost {
     }
 
     void record(unsigned issued,unsigned verified,unsigned accepted,double ms,const PrefixConfidence& path) {
+        if (comparing) {
+            auto& t=trials[comparing-1];
+            (issued==3 ? t.triple : t.pair).add(ms,accepted+1);
+            comparing=0;
+        }
         auto& b=widths[issued-1];
         ++b.batches;
         b.verified+=verified;

@@ -19,6 +19,10 @@ constexpr FlashRtPeers flash_rt_peers(int primary,bool packed_pairs) {
     return primary==89 ? FlashRtPeers{89,packed_pairs ? 70 : 0} : FlashRtPeers{};
 }
 
+// Narrow batched Q8 projections benefit from channel stripes on SM120.
+// Ampere uses a different register tile for the same rows.
+constexpr bool striped_verify(int sm) { return sm==120; }
+
 struct MatrixCaps {
     std::optional<MatmulMode> qwen_boost;
     FlashRole flash_boost=FlashRole::none;

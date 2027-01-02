@@ -93,6 +93,18 @@ def arrival_lines(response, start):
         yield pending, elapsed
 
 
+def arrival_events(response, start):
+    """Dispatch SSE data only once the terminating blank line arrives."""
+    parts = []
+    for line, elapsed in arrival_lines(response, start):
+        line = line.removesuffix(b"\r")
+        if line.startswith(b"data:"):
+            parts.append(line[5:].removeprefix(b" "))
+        elif not line and parts:
+            yield b"\n".join(parts).strip(), elapsed
+            parts.clear()
+
+
 def checked_usage(usage, limit):
     if not isinstance(usage, dict):
         raise RuntimeError("invalid usage")
@@ -132,10 +144,7 @@ def turn(port, headers, model, history, limit):
             response = conn.getresponse()
             if response.status != 200:
                 raise RuntimeError(f"chat/completions HTTP {response.status}")
-            for line, elapsed in arrival_lines(response, start):
-                if not line.startswith(b"data:"):
-                    continue
-                data = line[5:].strip()
+            for data, elapsed in arrival_events(response, start):
                 if data == b"[DONE]":
                     break
                 event = json.loads(data)
@@ -233,15 +242,24 @@ def scenarios(suite):
     return [[(k, v)] for k, v in groups[suite].items()]
 
 
+def decode_rate(rows):
+    if rows and all(r["decode_tps"] for r in rows):
+        tokens = sum(r["usage"]["completion_tokens"] - 1 for r in rows)
+        return tokens / sum(r["last"] - r["first"] for r in rows)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--model")
     parser.add_argument("--label", default="")
+    parser.add_argument("--output", type=int, default=1024, help="maximum tokens per scored reply")
     parser.add_argument("--suite", choices=("more", "records", "all", "review"), default="all",
                         help="all combines more and records; review runs six separate multi-turn requests")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
+    if args.output < 2:
+        parser.error("--output must allow at least two tokens")
     check_benchmark_host()
     headers = {"Content-Type": "application/json"}
     if key := os.getenv("AE_API_KEY"):
@@ -260,7 +278,7 @@ def main():
         history = []
         for name, prompt in task:
             history.append(dict(role="user", content=prompt))
-            row = turn(args.port, headers, args.model, history, 1024)
+            row = turn(args.port, headers, args.model, history, args.output)
             has_answer = history[-1]["role"] == "assistant"
             row.update(name=name, check=assess(name, history[-1]["content"]) if has_answer else None)
             rows.append(row)
@@ -274,15 +292,21 @@ def main():
                 # No visible answer, or an unhandled tool call: do not invent
                 # an assistant turn simply to continue a multi-turn benchmark.
                 break
-    speed = None
     skipped = sum(map(len, tasks))-len(rows)
-    if rows and not skipped and all(r["decode_tps"] for r in rows):
-        speed = sum(r["usage"]["completion_tokens"]-1 for r in rows)/sum(r["last"]-r["first"] for r in rows)
+    speed = None if skipped else decode_rate(rows)
     summary = dict(decode_tps=speed, wall_s=sum(r["wall"] for r in rows), skipped=skipped,
                    **{status: sum(r["status"] == status for r in rows)
                       for status in ("completed", "truncated", "tool", "no_visible", "failed")})
-    scenario = hashlib.sha256(json.dumps(tasks).encode()).hexdigest()
-    result = dict(label=args.label, model=args.model, suite=args.suite, scenario=scenario, summary=summary, records=rows)
+    if args.suite == "all" and not skipped:
+        # Do not mix structured records with free writing when judging draft efficiency.
+        open_ended = {"rollback", "merge", "storage"}
+        summary["open_tps"] = decode_rate([r for r in rows if r["name"] in open_ended])
+        summary["structured_tps"] = decode_rate([r for r in rows if r["name"] not in open_ended])
+    # Preserve the original scenario fingerprint with the original token limit.
+    case = tasks if args.output == 1024 else (tasks, args.output)
+    scenario = hashlib.sha256(json.dumps(case).encode()).hexdigest()
+    result = dict(label=args.label, model=args.model, suite=args.suite, output=args.output,
+                  scenario=scenario, summary=summary, records=rows)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf8")
     print(summary)

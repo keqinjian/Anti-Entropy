@@ -6,6 +6,7 @@
 #include "backends/greedy.cuh"
 #include "backends/qwen_ops.cuh"
 #include "flash/draft_ops.cuh"
+#include "flash/quant.hpp"
 #include "model/container.hpp"
 
 #include <cuda_fp16.h>
@@ -48,7 +49,7 @@ struct Buffer {
 
 // Independent reference. Reconstruct the two 128-value halves in storage
 // order, then perform the dot product in double, without simulating CUDA.
-void unpack(Encoding type, const Byte* p, float* y, int cols) {
+void unpack(std::string_view name, Encoding type, const Byte* p, float* y, int cols) {
     auto half = [](const Byte* a) {
         __half h;
         std::memcpy(&h, a, 2);
@@ -72,10 +73,17 @@ void unpack(Encoding type, const Byte* p, float* y, int cols) {
                 y[i + j] = half(p) * static_cast<signed char>(p[2 + j]);
     } else if (type == Encoding::F32) {
         std::memcpy(y, p, 4 * cols);
-    } else {
+    } else if (type == Encoding::F16 || type == Encoding::BF16) {
         for (int i = 0; i < cols; ++i, p += 2)
             y[i] = type == Encoding::F16 ? half(p)
                 : std::bit_cast<float>((unsigned(p[0]) << 16) | (unsigned(p[1]) << 24));
+    } else {
+        for (const auto& c : ae::flash::quant::codecs) {
+            if (c.name != name) continue;
+            for (int i = 0; i < cols; i += c.width, p += c.bytes) c.decode(p, y + i);
+            return;
+        }
+        throw std::runtime_error("missing reference decoder");
     }
 }
 
@@ -107,7 +115,7 @@ void verify(std::ifstream& file, const ae::Tensor& t) {
     std::vector<float> got(n * sy), row(cols), exact(cols);
     check(cudaMemcpy(got.data(), result.p, got.size() * sizeof(float), cudaMemcpyDeviceToHost));
     check(cudaMemcpy(exact.data(), decoded.p, cols * sizeof(float), cudaMemcpyDeviceToHost));
-    unpack(type, w.data() + pitch * (nr - 1), row.data(), cols);
+    unpack(t.type, type, w.data() + pitch * (nr - 1), row.data(), cols);
     if (std::memcmp(exact.data(), row.data(), cols * sizeof(float)))
         throw std::runtime_error("row bit mismatch: " + t.name);
 
@@ -115,7 +123,7 @@ void verify(std::ifstream& file, const ae::Tensor& t) {
     for (int j = 0; j < n; ++j) {
         const int base = routed ? ids[j] * rows : 0;
         for (int r = 0; r < rows; ++r) {
-            unpack(type, w.data() + pitch * (base + r), row.data(), cols);
+            unpack(t.type, type, w.data() + pitch * (base + r), row.data(), cols);
             double expected = 0;
             for (int i = 0; i < cols; ++i) expected += double(row[i]) * x[j * sx + i];
             const double diff = got[j * sy + r] - expected;
@@ -320,11 +328,25 @@ void verify_fused(std::ifstream& file, const ae::Tensor& a, const ae::Tensor& b,
             for (int n : {2, 3}) check_packed(n, panel.p);
         }
     } else {
-        matvec(q8, left.p, input.p, ref.p, 2048, 512, nullptr);
-        matvec(q8, right.p, input.p, gate.p, 2048, 512, nullptr);
-        swiglu(ref.p, gate.p, 512, nullptr);
-        gate_up_q8(left.p, right.p, input.p, out.p, nullptr);
-        compare(ref.p, out.p, count);
+        for (int n : {1, 2, 3}) {
+            for (int i = 0; i < n; ++i) {
+                matvec(q8, left.p, input.p + i * 2048, ref.p + i * count, 2048, count, nullptr);
+                matvec(q8, right.p, input.p + i * 2048, gate.p + i * count, 2048, count, nullptr);
+            }
+            if (n > 1) {
+                verify_q8(left.p, input.p, out.p, 2048, count, n, nullptr);
+                compare(ref.p, out.p, n * count);
+            }
+            swiglu(ref.p, gate.p, n * count, nullptr);
+            gate_up_q8(left.p, right.p, input.p, out.p, nullptr, n);
+            compare(ref.p, out.p, n * count);
+        }
+        // The same contiguous Q8 blocks also form a 2048 x 512 projection.
+        Buffer<float> down(batch * 2048), expected(batch * 2048);
+        for (int i = 0; i < batch; ++i)
+            matvec(q8, left.p, input.p + i * count, expected.p + i * 2048, count, 2048, nullptr);
+        verify_q8(left.p, input.p, down.p, count, 2048, batch, nullptr);
+        compare(expected.p, down.p, batch * 2048);
         // Reuse the real 512 x 2048 Q8 gate for dense, signed dot products.
         verify_winners(left.p, rows, x);
     }

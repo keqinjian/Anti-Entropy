@@ -76,6 +76,13 @@ struct SlotMoves {
     int dst[PullMap::routes*PullMap::max_rows], exchange[PullMap::routes*PullMap::max_rows];
 };
 
+// Byte offsets of Up and Down inside one borrowed expert. Gate starts
+// at zero. A loan can pack projections more tightly than the compute bank.
+struct LoanLayout {
+    unsigned up,down,bytes;
+    static constexpr LoanLayout uniform(unsigned span) { return {span,2*span,3*span}; }
+};
+
 // One bank contains gate, up and down at equal byte strides. The source
 // projections are CUDA-mapped host memory. IDs are unique within each row.
 struct PullBank {
@@ -91,6 +98,7 @@ struct PullBank {
     int transient=0;
     // A mixed GGUF has tightly packed source rows and a padded device bank.
     unsigned packed[3]={};
+    LoanLayout loan=LoanLayout::uniform(unsigned(span));
 };
 
 // The CPU only writes raw FP32 dot products. Activation and down remain
@@ -110,6 +118,7 @@ void finish_gates(PullMap,const GateTask*,int* slots,float* gate,float* up,cudaS
 void gather_gate_inputs(const float* x,const int* rows,int count,float* packed,cudaStream_t,int width=2048);
 void scatter_experts(const float* y,const int* picks,int count,float* routed,cudaStream_t,int width=2048);
 void move_experts(PullBank,SlotMoves,int count,cudaStream_t);
+void restore_experts(PullBank,SlotMoves,int count,cudaStream_t);
 void pull_experts(PullMap,PullBank,int layer,int per_layer,const int* ids,int row_stride,int rows,
                   int* slots,bool final_layer,cudaStream_t);
 }

@@ -1,5 +1,5 @@
 #include "codec/ple.hpp"
-#if defined(_M_X64) || defined(__SSSE3__)
+#if defined(_M_X64) || defined(__x86_64__)
 #include "backends/cpu_features.hpp"
 #include <tmmintrin.h>
 #endif
@@ -27,31 +27,37 @@ constexpr size_t iq4_bytes=4*18;
 
 // IQ4_NL already uses a half scale per 32 columns. Its signed codebook
 // values fit in Q8 exactly, so no floating point rescaling is necessary.
+#if defined(_M_X64) || defined(__x86_64__)
+#if defined(__GNUC__)
+__attribute__((target("ssse3")))
+#endif
+void unpack_iq4(const std::byte* src,Packed& dst) {
+    // A complete IQ4_NL lookup table fits in a single shuffle register.
+    static constexpr auto table=[] {
+        std::array<int8_t,16> codes{};
+        for (int i=0;i<16;++i) codes[i]=int8_t(flash::grid::iq4[i]);
+        return codes;
+    }();
+    const auto lut=std::bit_cast<__m128i>(table);
+    const auto mask=_mm_set1_epi8(15);
+    for (int b=0;b<4;++b) {
+        auto* out=dst.data()+34*b;
+        std::memcpy(out,src+18*b,2);
+        const auto pair=_mm_loadu_si128(reinterpret_cast<const __m128i*>(src+18*b+2));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out+2),_mm_shuffle_epi8(lut,_mm_and_si128(pair,mask)));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out+18),_mm_shuffle_epi8(lut,_mm_and_si128(_mm_srli_epi16(pair,4),mask)));
+    }
+}
+#endif
+
 void pack_row(const std::byte* src,size_t stride,Packed& dst) {
     if (stride==sizeof(Packed)) {
         std::memcpy(dst.data(),src,sizeof(Packed));
         return;
     }
-#if defined(_M_X64) || defined(__SSSE3__)
-    // A complete IQ4_NL lookup table fits in a single shuffle register.
+#if defined(_M_X64) || defined(__x86_64__)
     static const bool simd=cpu::supports_avx2();
-    if (simd) {
-        static constexpr auto table=[] {
-            std::array<int8_t,16> codes{};
-            for (int i=0;i<16;++i) codes[i]=int8_t(flash::grid::iq4[i]);
-            return codes;
-        }();
-        const auto lut=std::bit_cast<__m128i>(table);
-        const auto mask=_mm_set1_epi8(15);
-        for (int b=0;b<4;++b) {
-            auto* out=dst.data()+34*b;
-            std::memcpy(out,src+18*b,2);
-            const auto pair=_mm_loadu_si128(reinterpret_cast<const __m128i*>(src+18*b+2));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(out+2),_mm_shuffle_epi8(lut,_mm_and_si128(pair,mask)));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(out+18),_mm_shuffle_epi8(lut,_mm_and_si128(_mm_srli_epi16(pair,4),mask)));
-        }
-        return;
-    }
+    if (simd) return unpack_iq4(src,dst);
 #endif
     for (int b=0;b<4;++b) {
         const auto* block=reinterpret_cast<const unsigned char*>(src)+18*b;
@@ -235,7 +241,14 @@ void PleTable::gather(const qwen::PleIndex& index,std::span<const int> history,s
             const auto end=std::min(lo+32,dst.size());
             const auto start=Clock::now();
             for (;lo<end;++lo) read(ids_at(lo),dst[lo]);
-            if (elapsed(start)>150) break;  // 512 rows, microseconds
+            // Linux hints cost a syscall per row. Allow a microsecond per
+            // mapped row before switching the rest of the tile to readahead.
+#ifdef __linux__
+            constexpr int cold_us=512;
+#else
+            constexpr int cold_us=150;
+#endif
+            if (elapsed(start)>cold_us) break;
         }
         if (readers_>1 && slots_.size() && dst.size()-lo>=96)
             return gather_parallel(index,history,dst.subspan(lo));

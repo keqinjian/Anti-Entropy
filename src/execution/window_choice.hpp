@@ -1,7 +1,19 @@
 #pragma once
 #include "execution/qwen.hpp"
+#include "model/qwen4_profile.hpp"
 
 namespace ae::qwen {
+
+// The wider prefill scratch can be lent back after prefill. Charge only
+// the slots still missing in decode, with one average layer as the limit.
+inline bool prefer_pull_window(const Plan& base,const Plan& wide) {
+    const auto retained=[](const Plan& p) { return p.expert_cache_bytes+p.expert_work_bytes; };
+    return wide.graph && wide.mapped_weights && wide.window>base.window &&
+           wide.ple_mapping_bytes>=base.ple_mapping_bytes && wide.document_slots>=base.document_slots &&
+           wide.kv_i8_layers==base.kv_i8_layers && wide.kv_half_layers==base.kv_half_layers &&
+           wide.kv_prefix8==base.kv_prefix8 &&
+           retained(wide)+base.expert_full_bytes/blocks>=retained(base);
+}
 
 // Only a known, single invocation can price its workspace by its input.
 // Servers and explicitly selected windows retain the original policy.

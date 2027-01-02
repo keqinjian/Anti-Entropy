@@ -78,7 +78,7 @@ static void rolling(const ae::Model& model,const ae::Host& host,const ae::Limits
 // Use the same article on each GPU arrangement. Each question gets an
 // independent full replay under another account, including every logit.
 static void document(const ae::Model& model,const ae::Host& host,const ae::Limits& limits,
-                     const std::filesystem::path& article,std::vector<unsigned> cuts) {
+                     const std::filesystem::path& article,std::vector<unsigned> cuts,bool solo) {
     using namespace ae;
     std::ifstream in(article,std::ios::binary);
     std::string text(std::istreambuf_iterator<char>{in},{});
@@ -88,12 +88,13 @@ static void document(const ae::Model& model,const ae::Host& host,const ae::Limit
     if (source.size()<prefix+4096) throw std::invalid_argument("supply a document with at least 20480 tokens");
     Request cfg;
     cfg.context=32768;
-    cfg.kv_pool_tokens=65536;
+    cfg.kv_pool_tokens=solo?0:65536;
     cfg.window=4096;
-    cfg.parallel=2;
+    cfg.parallel=solo?1:2;
     cfg.mtp=2;
     cfg.history_repair=64; // Exercise the rolling cursor while the document remains hot.
-    cfg.prefix_cache=cfg.batch_decode=cfg.adaptive_mtp=true;
+    cfg.prefix_cache=cfg.adaptive_mtp=true;
+    cfg.batch_decode=!solo;
     cfg.prefill_helper=!cuts.empty();
     cfg.prefill_cuts=std::move(cuts);
 #ifdef AE_CUBLAS
@@ -105,13 +106,21 @@ static void document(const ae::Model& model,const ae::Host& host,const ae::Limit
         r.principal="first-"+std::to_string(suffix);
         r.ids.assign(source.begin(),source.begin()+prefix+suffix-64);
         r.ids.insert(r.ids.end(),source.end()-64,source.end());
-        r.max_tokens=96;
-        const auto index=r.ids.size()-40;
+        const bool deep=solo && suffix==2683;
+        r.max_tokens=solo?24:96;
+        const auto index=r.ids.size()-(deep?9216:40);
         const auto original=r.ids[index];
         r.ids[index]=original==42 ? 43 : 42;
         const auto first=engine.run(r);
-        if (first.cached_tokens || first.generated.size()<=64)
-            throw std::runtime_error("expected a cold generation past a rolling checkpoint");
+        if (first.cached_tokens || (!solo && first.generated.size()<=64))
+            throw std::runtime_error("expected cold generation with document checkpoints");
+        if (solo) {
+            auto follow=r;
+            follow.ids.push_back(42);
+            follow.max_tokens=1;
+            if (engine.run(follow).cached_tokens!=r.ids.size())
+                throw std::runtime_error("lost exact prompt before edit");
+        }
         r.ids[index]=original;
         std::vector<float> ref;
         Callbacks trace;
@@ -126,8 +135,9 @@ static void document(const ae::Model& model,const ae::Host& host,const ae::Limit
             count+=scores.size();
         };
         const auto cold=engine.run(r,trace);
-        if (first.document_prefix.retained_tokens!=prefix || warm.document_prefix.restored_tokens!=prefix ||
-            warm.cached_tokens!=prefix || cold.cached_tokens || warm.generated!=cold.generated ||
+        const auto expected=deep?8192u:prefix;
+        if (first.document_prefix.retained_tokens!=prefix || warm.document_prefix.restored_tokens!=expected ||
+            warm.cached_tokens!=expected || cold.cached_tokens || warm.generated!=cold.generated ||
             !count || count!=ref.size() || (!cfg.prefill_cuts.empty() && !cold.document_prefix.relay_bytes))
             throw std::runtime_error("wrong document boundary or different cold execution");
         std::cout<<"suffix="<<suffix<<" reused="<<warm.cached_tokens<<" identical="<<count
@@ -143,9 +153,10 @@ int main(int argc,char** argv) try {
 #endif
     using namespace ae;
     const bool checkpoint=argc==3 && std::filesystem::path(argv[2])=="--rolling";
-    const bool branch=argc>=4 && std::filesystem::path(argv[2])=="--document";
+    const bool solo=argc==4 && std::filesystem::path(argv[2])=="--solo-edit";
+    const bool branch=solo || (argc>=4 && std::filesystem::path(argv[2])=="--document");
     if (argc!=2 && !checkpoint && !branch)
-        throw std::runtime_error("ae_replay_test DIR [--rolling | --document FILE [HELPER_END ...]]");
+        throw std::runtime_error("ae_replay_test DIR [--rolling | --solo-edit FILE | --document FILE [HELPER_END ...]]");
     Limits limits;
     limits.gpus={0};
     limits.caps={UINT64_MAX};
@@ -164,7 +175,7 @@ int main(int argc,char** argv) try {
     limit_cores(limits.cores);
     auto model=read_model(std::array{std::filesystem::path(argv[1])});
     if (branch) {
-        document(model,host,limits,argv[3],std::move(cuts));
+        document(model,host,limits,argv[3],std::move(cuts),solo);
         return 0;
     }
     if (checkpoint) {

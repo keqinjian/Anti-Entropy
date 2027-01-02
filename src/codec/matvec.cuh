@@ -48,7 +48,7 @@ inline constexpr int hc_verify_down_bytes = 260 * 8192 / 32 * 34;
 inline constexpr int hc_verify_bytes = hc_verify_down_bytes + 8192 * 256 / 32 * 34;
 void pack_hc_verify(const void* down, const void* up, void* panel, cudaStream_t stream);
 
-// Two, three or eight tokens in the layout emitted by norm4_packed.
+// Two to four or eight tokens in the layout emitted by norm4_packed.
 // With a verification panel, packed holds n * 256 temporary floats.
 void mix_q8_packed(const void* down, const void* up, const float* normal, float* low,
                    float* x, int rows, cudaStream_t stream, int n, int candidate = hc_candidate::automatic,

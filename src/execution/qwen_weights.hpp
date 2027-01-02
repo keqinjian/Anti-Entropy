@@ -6,6 +6,7 @@
 #include "codec/q6_rows.cuh"
 #include "codec/winner.cuh"
 #include "codec/dense.cuh"
+#include "codec/expert_pull.hpp"
 #include "planner/inspect.hpp"
 #include "model/qwen4_profile.hpp"
 #include <array>
@@ -71,6 +72,10 @@ struct Layout {
     uint64_t expert_total=0;
     uint64_t pitch=expert_bytes;
     uint64_t slot_bytes() const { return pitch; }
+    codec::LoanLayout packed_loan{};
+    codec::LoanLayout loan_layout() const {
+        return packed_loan.bytes ? packed_loan : codec::LoanLayout::uniform(unsigned(pitch));
+    }
     int resident=blocks;  // first layer requiring streaming
     unsigned slots=0,upload_slots=0,file_readers=1,load_readers=1;
     unsigned work_slots=0,down_slots=0; // full experts, then individual Down projections
@@ -101,11 +106,12 @@ struct Layout {
     bool volta_decode(int sm) const {
         return sm==70 && (q6x4 || mixed) && !slots && resident==segment.end;
     }
-    // SM86 benefits from overlapping the shared expert and verifying
-    // the first draft early, including when routed weights live on host.
-    bool ampere_overlap(int sm,const Request& req) const {
-        return sm==86 && req.parallel==1 && stream_boost(req.matmul) &&
-               (mixed || map_bytes) && !req.prefill_helper;
+    // Run the shared branch alongside routed experts and decide whether
+    // to extend a draft after its first token. Keep unmeasured layouts out.
+    bool overlap_verify(int sm,const Request& req) const {
+        if (req.parallel!=1 || req.prefill_helper || !stream_boost(req.matmul)) return false;
+        if (sm==86) return mixed || map_bytes;
+        return mixed && (sm==120 || (sm==89 && map_bytes));
     }
     bool volta_stream(int sm,MatmulMode mode,const char* option) const {
         return sm==70 && slots && stream_boost(mode,option);
@@ -144,6 +150,7 @@ public:
     WeightIndex(const Model&,bool indexed);
     std::string_view variant;
     bool mixed=false;
+    uint64_t iq_input_credit(const Request&,uint64_t ram,uint64_t pinned) const;
     unsigned map_input(Layout&,const Request&,uint64_t cap,uint64_t ram,uint64_t pinned,uint64_t table) const;
     uint64_t size(Segment seg,const Request& req) const {
         return prefix[seg.end]-prefix[seg.begin]+(seg.begin==0 || seg.drafts(req) ? embedding : 0)+
@@ -218,7 +225,8 @@ struct Matrix {
     }
 
     void operator()(const float* in,float* out,cudaStream_t s,int n=1) const {
-        if (n<=3 && (verify_mask&(1u<<n))) {
+        if (n<=4 && (verify_mask&(1u<<n))) {
+            if (format==cuda::Encoding::Q8_0) return cuda::verify_q8(data,in,out,cols,rows,n,s);
             if (format==cuda::Encoding::Q6_K) return cuda::verify_q6_output(data,in,out,n,s);
             return cuda::verify_q5(verify,in,out,rows,n,s);
         }

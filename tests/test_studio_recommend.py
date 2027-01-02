@@ -240,6 +240,28 @@ class StudioRecommendTest(unittest.TestCase):
             self.assertEqual(chosen.config["inference"]["lookup"], 0 if direct else 7)
             self.assertEqual(offer.get("pin_offer"), None if direct else dict(ram_mib=cfg["ram_mib"], pinned_mib=2560))
 
+    def test_iq3_keeps_requested_history_and_prices_draft_before_fallback(self):
+        cfg = native.defaults(HOST, [GPU], WEIGHTS)
+        cfg.update(context=16384, kv_format="adaptive", pinned_mib=2048)
+        rows = recommend(HOST, [GPU], cfg, variant="iq3_xxs")
+        self.assertTrue(all(r["config"]["kv_format"] == "adaptive" for r in rows))
+        base = SimpleNamespace(config=rows[0]["config"], host=HOST, plan=dict(
+            stages=[dict(end=40)], resident_expert_layers=40, max_expert_h2d_per_step=0,
+            expert_cache_bytes=14 << 30, expert_full_bytes=14 << 30, mtp_max=0))
+
+        def preview(config):
+            direct = config["codec_policy"] == "mapped"
+            plan = dict(matmul="guarded", graph=direct, host_weights=1320 << 20, mtp_max=2,
+                        expert_cache_bytes=13 << 30, mapped_expert_bytes=(1320 << 20) if direct else 0)
+            return SimpleNamespace(plan=plan, config=config, host=HOST)
+
+        offer, fallback = preview_iq3(rows[1], base, "guarded", preview, pin_limit=128)
+        self.assertIs(fallback, base)
+        self.assertEqual(offer["pin_offer"]["pinned_mib"], 1832)
+        _, fast = preview_iq3(rows[1], base, "guarded", preview, pin_limit=2048)
+        self.assertEqual(fast.config["codec_policy"], "mapped")
+        self.assertEqual(fast.plan["mtp_max"], 2)
+
     def test_iq3_prices_workspace_but_not_expiring_kv(self):
         cfg = native.defaults(HOST, [GPU], WEIGHTS)
         def preview(config):

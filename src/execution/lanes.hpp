@@ -1,4 +1,5 @@
 #pragma once
+#include "execution/document_marks.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -29,6 +30,7 @@ struct History {
     std::vector<int> pages;
     size_t checkpoint=0; // Committed generation cursor, without its own logits.
     size_t document=0;   // Earlier window inside prompt, independent of the reply.
+    DocumentMarks marks;
     bool busy=false;
     uint64_t used=0;
 
@@ -42,11 +44,20 @@ struct History {
         // complete prompt match also has the cached first distribution.
         if (checkpoint && prompt.size()>checkpoint && starts(prompt)) return prompt.size();
         if (checkpoint && checkpoint<ids.size() && starts(std::span(live).first(checkpoint))) return checkpoint;
+        if (marks.latest()) {
+            const auto diff=std::mismatch(prompt.begin(),prompt.end(),ids.begin(),ids.end());
+            const auto common=size_t(diff.first-prompt.begin());
+            if (common==prompt.size()) return common;
+            unsigned hit=0;
+            for (auto at:marks.positions)
+                if (at<=common && at<ids.size()) hit=std::max(hit,at);
+            return hit;
+        }
         if (starts(prompt)) return prompt.size();
         return document && document<ids.size() && starts(std::span(prompt).first(document)) ? document : 0;
     }
     void discard_live() { live.clear(); checkpoint=0; }
-    void invalidate() { discard_live(); document=0; prompt.clear(); logits.clear(); }
+    void invalidate() { discard_live(); document=0; marks={}; prompt.clear(); logits.clear(); }
 };
 
 // Decide while the lease still owns this slot. A cancelled or throwing

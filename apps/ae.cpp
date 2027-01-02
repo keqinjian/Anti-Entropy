@@ -204,6 +204,8 @@ void report_plan(const qwen::Plan& p,const qwen::Request& r,const Selection& sel
               << ",\"boost_matmul\":" << (boost ? quote(matmul_name(*boost)) : "null")
               << ",\"codec_policy\":" << quote(codec_policy_name(p.codec_policy))
               << ",\"handoff\":" << quote(codec::transfer_name(p.handoff));
+    if (p.effective_vram)
+        out << ",\"effective_vram_bytes\":" << p.effective_vram << ",\"effective_ram_bytes\":" << p.effective_ram;
     if (model_id=="qwen4-35b-a3b")
         out << ",\"variant\":" << quote(p.variant)
             << ",\"weight_profile\":" << quote(p.mixed ? "mixed_iq" : "uniform_q6");
@@ -223,6 +225,8 @@ void report_plan(const qwen::Plan& p,const qwen::Request& r,const Selection& sel
               << ",\"expert_full_bytes\":" << p.expert_full_bytes
               << ",\"kv_pool_tokens\":" << p.kv_pool_tokens << ",\"kv_pool_bytes\":" << p.kv_pool_bytes
               << ",\"flash_turn_cache\":" << (p.flash_turn_cache?"true":"false")
+              << ",\"document_slots\":" << p.document_slots
+              << ",\"document_bytes\":" << p.document_bytes
               << ",\"flash_checkpoint_bytes\":" << p.flash_checkpoint_bytes
               << ",\"flash_checkpoint_full_bytes\":" << checkpoint.full_bytes
               << ",\"flash_checkpoint_tokens\":" << checkpoint.tokens

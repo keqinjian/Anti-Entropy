@@ -62,7 +62,7 @@ def loopback(chunks):
                 try:
                     self.wfile.write(f"{len(block):x}\r\n".encode() + block + b"\r\n" + trailer)
                     self.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError):
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     break  # A rejected stream may close before all fixture bytes are sent.
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
@@ -180,6 +180,26 @@ class SpecCompareTest(unittest.TestCase):
         self.assertEqual(row["status"], "failed")
         self.assertIn("missing usage", row["error"])
 
+    def test_done_requires_a_complete_event_but_no_read_after_it(self):
+        prefix = [content("one"), content(" two"), *complete(4)[:-1]]
+        for tail in (b"data: [DONE]", b"data: [DONE]\n", b"data: [DONE]\r\n"):
+            with self.subTest(tail=tail):
+                row, history = self.turn(prefix + [tail])
+                self.assertEqual(row["status"], "failed")
+                self.assertIsNone(row["decode_tps"])
+                self.assertEqual(history[-1]["role"], "user")
+        row, history = self.turn(prefix + [b"data: [DONE]\n", b"\ndata: invalid\n\n"])
+        self.assertEqual(row["status"], "completed")
+        self.assertEqual(history[-1]["content"], "one two")
+
+    def test_multiline_event_arrives_at_blank_line(self):
+        blocks = [b'data: {"choices":\r\n', b'data: []}\r\n', b'\r\n']
+        with patch.object(spec_compare, "perf_counter", side_effect=[1., 2., 3.]):
+            reader = unittest.mock.Mock()
+            reader.read1.side_effect = blocks + [b""]
+            events = list(spec_compare.arrival_events(reader, 0))
+        self.assertEqual(events, [(b'{"choices":\n[]}', 3.)])
+
     def test_terminal_status_and_partial_evidence(self):
         prefix = [ROLE, content("one"), content(" two")]
         stream_error = b'data: {"error":{"message":"fixture error"}}\r\n\r\n'
@@ -264,6 +284,15 @@ class SpecCompareTest(unittest.TestCase):
                     self.assertEqual(exc.exception.code, expected_exit)
             result = json.loads(output.read_text(encoding="utf8"))
         return result, requests
+
+    def test_decode_rate_counts_only_tokens_after_first_and_weights_by_time(self):
+        def row(tokens, seconds):
+            return dict(usage=dict(completion_tokens=tokens), first=0.2, last=0.2+seconds,
+                        decode_tps=(tokens-1)/seconds)
+        rows = [row(11, 1), row(61, 4)]
+        self.assertAlmostEqual(spec_compare.decode_rate(rows), 14.0)
+        rows[1]["decode_tps"] = None
+        self.assertIsNone(spec_compare.decode_rate(rows))
 
     def test_cli_does_not_grade_or_continue_tool_only_turn(self):
         def chunks(body):

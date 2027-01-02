@@ -535,18 +535,19 @@ void affine_input(Dense& prefix, Stream& stream) {
         compare(n);
     }
 
-    // Reuse the panel buffer for the three-token verification path.
-    constexpr int rows=3;
+    // Reuse the panel buffer for short verification.
     if (paired || direct_dp4a) {
-        for (int count=1;count<=rows;++count) {
+        for (int count=1;count<=3;++count) {
             check(cudaMemsetAsync(c.data(),0xff,m*count*4,stream));
             volta_q5_qkvz(a.data(),b.data<float>(),c.data<float>(),count,cache.data<float>(),stream);
             compare(count);
         }
     } else {
         cache_q5(a.data(),cache.data(),m,stream);
-        verify_q5(cache.data(),b.data<float>(),c.data<float>(),m,rows,stream);
-        compare(rows);
+        for (int count:{3,4}) {
+            verify_q5(cache.data(),b.data<float>(),c.data<float>(),m,count,stream);
+            compare(count);
+        }
     }
 }
 

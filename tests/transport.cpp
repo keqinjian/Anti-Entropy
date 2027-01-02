@@ -151,6 +151,58 @@ static void rolling_prefix() {
     if (h.match(ids,"a")) throw std::runtime_error("cancelled prefix still advertised");
 }
 
+static void document_edits() {
+    using namespace ae::qwen::detail;
+    for (auto size:{32768u,210000u}) for (auto tile:{1024u,2048u,4096u}) {
+        History h;
+        h.principal="owner";
+        h.prompt.resize(size);
+        h.live=h.prompt;
+        h.marks=DocumentMarks::targets(0,size,tile,DocumentMarks::capacity);
+        auto ids=h.prompt;
+        ids[size-9216]=1;
+        const auto match=h.match(ids,"owner");
+        if (match>size-9216 || match<size-16384 || match%tile || h.match(ids,"guest") ||
+            h.match(h.prompt,"owner")!=size || h.match(std::span(ids).first(match),"owner")>=match)
+            throw std::runtime_error("wrong document rewind, logits boundary or principal");
+        h.marks.retain(match);
+        if (h.marks.latest()!=match) throw std::runtime_error("stale snapshot after edit");
+        { HistoryCommit cancelled{h}; }
+        if (h.marks.latest() || h.match(ids,"owner")) throw std::runtime_error("cancelled document reused");
+    }
+    if (DocumentMarks::targets(0,32768,1024,0).latest() ||
+        DocumentMarks::targets(32000,32768,1024,4).latest())
+        throw std::runtime_error("document mark without room or committed tile");
+
+    // Grow through short live and exact-prompt appends, then edit across
+    // several turns. A single moving tail would strand the earlier marks.
+    auto append=[](unsigned size,unsigned step,unsigned turns,unsigned live,unsigned budget) {
+        History h;
+        h.principal="owner";
+        h.marks=DocumentMarks::targets(0,size,4096,4);
+        unsigned writes=0;
+        for (unsigned turn=0;turn<turns;++turn) {
+            const auto cuts=h.marks.updates(size+live,size+step,4096,4,size);
+            for (unsigned i=0;i<4;++i) if (auto at=cuts.positions[i]) {
+                if (at<size+live || at>size+step || (live && at==size+live))
+                    throw std::runtime_error("snapshot with uncommitted draft pairs");
+                h.marks.positions[i]=at;
+                ++writes;
+            }
+            size+=step;
+        }
+        h.prompt.resize(size);
+        auto ids=h.prompt;
+        ids[size-9216]=1;
+        auto hit=h.match(ids,"owner");
+        if (!writes || writes>budget || hit>size-9216 || size-hit>24576)
+            throw std::runtime_error("ineffective document marks after appends");
+    };
+    append(4096,4096,40,0,20);
+    append(32768,8192,20,0,20);
+    append(32768,256,100,64,4);
+}
+
 static void prefill_pacing() {
     using namespace ae::qwen::detail;
     PrefillPace pace{22.5};
@@ -220,6 +272,7 @@ int main() {
     helper_leases();
     shared_panels();
     rolling_prefix();
+    document_edits();
     prefill_pacing();
     int slots[2]={-1,-1},next=0;
     auto send=[&](int i,int slot){ slots[slot]=i; };
