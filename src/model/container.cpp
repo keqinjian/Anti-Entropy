@@ -130,21 +130,42 @@ string decimal(T x) {
     return {buf, end};
 }
 
-string scalar(Reader& r, u32 kind) {
+// Scalar metadata and block reads use the same value type and conversion.
+template<class F>
+decltype(auto) numeric_type(u32 kind, F f) {
     switch (kind) {
-    case 0: return decimal(r.read<uint8_t>());
-    case 1: return decimal(r.read<int8_t>());
-    case 2: return decimal(r.read<uint16_t>());
-    case 3: return decimal(r.read<int16_t>());
-    case 4: return decimal(r.read<u32>());
-    case 5: return decimal(r.read<int32_t>());
-    case 6: return decimal(r.read<float>());
-    case 7: return decimal(r.read<uint8_t>());
-    case 8: return r.str();
-    case 10: return decimal(r.read<u64>());
-    case 11: return decimal(r.read<int64_t>());
-    case 12: return decimal(r.read<double>());
+    case 0: case 7: return f.template operator()<uint8_t>();
+    case 1: return f.template operator()<int8_t>();
+    case 2: return f.template operator()<uint16_t>();
+    case 3: return f.template operator()<int16_t>();
+    case 4: return f.template operator()<u32>();
+    case 5: return f.template operator()<int32_t>();
+    case 6: return f.template operator()<float>();
+    case 10: return f.template operator()<u64>();
+    case 11: return f.template operator()<int64_t>();
+    case 12: return f.template operator()<double>();
     default: throw runtime_error("unsupported GGUF metadata type");
+    }
+}
+
+string scalar(Reader& r, u32 kind) {
+    if (kind==8) return r.str();
+    return numeric_type(kind, [&]<class T> { return decimal(r.read<T>()); });
+}
+
+template<class T>
+void numeric_array(Reader& r, u64 count, vector<string>& values) {
+    // Avoid a stream read and extent check per element of a large fixed
+    // width array (e.g. the vocabulary token-type table). The output and
+    // its materialization limit are unchanged; scratch is one 4 KiB block.
+    array<T,4096/sizeof(T)> chunk;
+    while (count) {
+        const auto n=min<u64>(count,chunk.size());
+        const auto bytes=n*sizeof(T);
+        r.consume(bytes);
+        r.in.read(reinterpret_cast<char*>(chunk.data()),bytes);
+        for (size_t i=0;i<n;++i) values.push_back(decimal(chunk[i]));
+        count-=n;
     }
 }
 
@@ -487,7 +508,9 @@ std::vector<std::string> strings(const Container& file, std::string_view key) {
             "GGUF array exceeds 256 MiB materialization limit");
     std::vector<std::string> values;
     values.reserve(static_cast<size_t>(a.count));
-    for (u64 i = 0; i < a.count; ++i) values.push_back(scalar(r, a.type));
+    if (a.type==8) {
+        for (u64 i=0;i<a.count;++i) values.push_back(r.str());
+    } else numeric_type(a.type,[&]<class T> { numeric_array<T>(r,a.count,values); });
     require(r.pos == r.limit, "GGUF array extent changed");
     return values;
 }
