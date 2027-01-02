@@ -25,6 +25,54 @@ nibbles; IQ4_XS all 64 subgroup scale codes and 16 nonlinear codes. Distinct
 position signatures across the fixture prevent masked address swaps.
 A known one-bit mutation must be rejected at column zero.
 
+## CPU block-dot diagnosis (IQ3_XXS, IQ3_S)
+
+The same probe compares each 256-value native block independently. Pass an
+optional decimal uint32 seed (default 4721, including zero as a valid seed):
+
+```bash
+bash tests/reference/quant_probe/run.sh 4721
+```
+
+Each format has 864 block dots (8 input rows × 3 expert banks × 12 rows × 3
+blocks). Input rows include all zero, all one, alternating signs, and five
+seeded rows from a 32-bit integer recurrence with exactly representable
+binary fractions. The packed fixture already includes positive and negative
+scales, half subnormal/minimum normal, maximum finite half, and diverse signs.
+A separate hand-computable zero-scale block uses nonzero inputs and signs.
+
+Two summaries explicitly isolate failure sources:
+
+- `decoder`: compare the FP64 sum of each native scalar-decoded block with
+  the FP64 sum of the logical values retained independently before packing.
+  The allowed difference is zero. For these constructed dyadic inputs and
+  common half scale per block, the products and sums fit FP64 exactly.
+- `accumulation`: compare the CPU simulation of the raw 32-lane FP32 FMA
+  tree (eight FMAs per lane, five additions) with the FP64 sum of those
+  *same decoded values*. The per-block absolute bound is
+  γ₁₃ × Σ|wᵢxᵢ|, with γ₁₃ = 13u/(1−13u), u = 2⁻²⁴.
+
+Both report maximum absolute error and relative L2 = sqrt(Σe²/Σr²), where
+r is the reference dot for that stage. The relative norm is a summary, not
+the acceptance bound; zero reference norm returns zero for zero error and
+infinity otherwise. Nonfinite results fail with infinite error. The first
+over-limit coordinate is zero-based `(input,expert_id,row,block)`, traversed
+in physical bank order (173, 5, 251). It includes actual, expected and
+allowed absolute error. The existing exact per-weight comparison remains
+necessary: cancellation or zero activation can hide unpacking errors in dots.
+
+For a manual check, key zero with unit scale, zero gain bits and positive signs
+decodes to 256 ones in both formats. With x₀=2, x₁=−1, x₂=4 and every other x=0,
+the dot is exactly 5. Flipping the first sign bit in a second identical
+block changes it to 1 (the IQ3_XXS parity sign on x₇ has zero contribution).
+The intentional decoder mutation reports first over-limit (0,173,0,1),
+max absolute error 4, relative L2 4/sqrt(50), and no accumulation error.
+This negative control is checked separately and must fail comparison to
+the original logical block for the overall probe to succeed.
+
+These are synthetic CPU diagnostics. No GPU kernel ran; the per-block FP32
+tree is a reference calculation and is not an independent runtime execution path.
+
 On a CUDA build use the existing test target:
 ```bash
 cmake --build build --target ae_iq3xxs_test

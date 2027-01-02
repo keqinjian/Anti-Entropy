@@ -147,10 +147,10 @@ struct Fixture {
 };
 
 struct Dot { double sum,magnitude; float warp; };
-inline Dot dot(const float* w,const float* x) {
+inline Dot dot(const float* w,const float* x,int count=cols) {
     double sum=0,magnitude=0;
     float lane[32]{};
-    for (int i=0;i<cols;++i) {
+    for (int i=0;i<count;++i) {
         const double p=double(w[i])*x[i];
         sum+=p;
         magnitude+=std::abs(p);
