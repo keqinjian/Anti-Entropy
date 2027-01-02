@@ -3,6 +3,9 @@
 #include <array>
 #include <cmath>
 #include <functional>
+#ifdef AE_QWEN_OBSERVE
+#include <vector>
+#endif
 
 namespace ae::cpu {
 namespace {
@@ -83,9 +86,19 @@ void qwen_qsa(QwenQsaState& state,QwenQsaInput in,QwenQsaWeights w,
     const auto end=start+rows;
     if (!rows) return;
     const auto visible=std::min(end,qwen_qsa_max_visible);
+    auto scores=visible;
+    if (scratch.mode!=GqaHostMode::scalar) {
+        if (!scratch.workers || !gqa_host_available(qwen_qsa_shape,scratch.mode))
+            throw std::invalid_argument("Qwen QSA shared-head mode unavailable");
+        if (!scratch.crew.end) scratch.crew.end=scratch.workers->size();
+        if (scratch.crew.begin>=scratch.crew.end || scratch.crew.end>scratch.workers->size())
+            throw std::invalid_argument("Qwen QSA invalid shared-head crew");
+        scores=gqa_host_scratch_floats(qwen_qsa_shape,scratch.mode,visible,
+                                       scratch.crew.end-scratch.crew.begin);
+    }
     if (scratch.query.size()<qwen_qsa_query ||
         (indexed && scratch.tail.size()<qwen_qsa_live_tail) ||
-        scratch.attention.slots.size()<visible || scratch.attention.scores.size()<visible ||
+        scratch.attention.slots.size()<visible || scratch.attention.scores.size()<scores ||
         (end/group>keep && (scratch.selected.size()<keep || scratch.candidates.size()<keep)))
         throw std::invalid_argument("Qwen QSA scratch too small");
     // Check all ranges before doing even the first append. Distinct float and
@@ -139,6 +152,13 @@ void qwen_qsa(QwenQsaState& state,QwenQsaInput in,QwenQsaWeights w,
 #ifdef AE_QWEN_OBSERVE
         const bool capture=probe.capture && probe.wanted && probe.wanted(probe.context,pos);
         QsaHostCutoff cutoff;
+        const bool replay=capture && indexed && probe.replay_wanted && probe.replay &&
+                          probe.replay_wanted(probe.context,pos);
+        if (replay && ((pos+1)/group<=keep || (pos+1)/group>1024))
+            throw std::invalid_argument("QSA replay outside bounded sparse range");
+        std::array<float,qsa_index_heads*qsa_index_width> replay_q;
+        std::vector<float> replay_scores(replay?(pos+1)/group:0);
+        QsaHostReplay replay_bank{replay_q,replay_scores};
 #endif
         if (indexed) {
             auto raw_iq=in.index_query.subspan(r*index_query,index_query);
@@ -151,16 +171,23 @@ void qwen_qsa(QwenQsaState& state,QwenQsaInput in,QwenQsaWeights w,
             groups=qsa_index_select(index.pools,pos,raw_iq,w.index_query_norm,
                                     scratch.selected,scratch.candidates
 #ifdef AE_QWEN_OBSERVE
-                                    ,{},capture?&cutoff:nullptr
+                                    ,{},capture?&cutoff:nullptr,replay?&replay_bank:nullptr
 #endif
                                     );
         }
 #ifdef AE_QWEN_OBSERVE
         if (capture) probe.capture(probe.context,pos,groups,cutoff);
+        if (replay) probe.replay(probe.context,pos,replay_q,
+            index.pools.first(replay_scores.size()*qsa_index_width),replay_scores);
 #endif
         const GqaRow row{pos,groups};
-        gqa_attention(qwen_qsa_shape,{state.keys,state.values},std::span(&row,1),q,
-                      out.subspan(r*qwen_qsa_output,qwen_qsa_output),scratch.attention);
+        auto result=out.subspan(r*qwen_qsa_output,qwen_qsa_output);
+        if (scratch.mode==GqaHostMode::scalar)
+            gqa_attention(qwen_qsa_shape,{state.keys,state.values},std::span(&row,1),q,result,scratch.attention);
+        else
+            gqa_attention_host(qwen_qsa_shape,{state.keys,state.values},std::span(&row,1),q,result,
+                               {scratch.attention.slots,scratch.attention.scores},
+                               *scratch.workers,scratch.crew,scratch.mode);
     }
     // Completed pools newly appended by this call begin strictly after the
     // old committed group prefix. Only the live tail requires a private copy.

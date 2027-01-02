@@ -34,6 +34,34 @@ void plans() {
     auto expected=indexed.bytes()+p.workspace.bytes()+tokens+sampler+2*MiB+3*MiB+4*MiB+15*MiB+256*MiB;
     check(p.total==expected && p.state_bytes==indexed.bytes() &&
           p.worker_bytes==15*MiB && p.available==limits.ram, "allocation budget differs from byte sum");
+    for (auto mode:{cpu::GqaHostMode::shared4,cpu::GqaHostMode::shared8}) {
+        for (unsigned cores:{1u,2u,4u,8u}) {
+            const auto tile=mode==cpu::GqaHostMode::shared4?4u:8u;
+            const auto scores=std::min(cores,16/tile)*tile*(2051+256);
+            CpuWorkspaceLayout candidate(indexed,cores,mode);
+            check(candidate.gqa_score_floats()==scores && candidate.slots()==2051,
+                  "shared GQA scratch accounting");
+            check(candidate.bytes()==p.workspace.bytes()+4*(scores-2051),"shared GQA budget delta");
+        }
+        auto candidate=cpu_ram_plan(host,limits,indexed,weights,false,mode);
+        auto exact=limits; exact.ram=candidate.total;
+        check(cpu_ram_plan(host,exact,indexed,weights,false,mode).total==exact.ram,
+              "exact shared GQA grant rejected");
+        --exact.ram;
+        reject([&]{cpu_ram_plan(host,exact,indexed,weights,false,mode);});
+        check(cpu_ram_plan(host,exact,indexed,weights).total==expected,
+              "explicit scalar fallback does not fit old grant");
+        CpuStateLayout small(2053,1);
+        CpuWorkspaceLayout bound(small,3,mode);
+        std::vector<float> f(bound.floats());
+        std::vector<std::size_t> slots(bound.slots());
+        std::vector<int> ids(bound.ids());
+        std::vector<cpu::QsaHostCandidate> candidates(bound.candidates());
+        auto b=bound.bind(1,f,slots,ids,candidates);
+        check(b.qsa_mode==mode && b.qsa_attention.scores.size()==bound.gqa_score_floats(),
+              "shared GQA arena binding");
+        reject([&]{bound.bind(1,std::span(f).first(f.size()-1),slots,ids,candidates);});
+    }
     auto trial=cpu_ram_plan(host,limits,indexed,weights,true);
     check(trial.total==expected+indexed.bytes() && trial.state_bytes==2*indexed.bytes(),
           "private state copy not budgeted");

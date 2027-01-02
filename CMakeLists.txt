@@ -91,7 +91,7 @@ set(_ae_host_reference_sources
     tests/cpu_attention.cpp tests/cpu_qsa_index.cpp tests/hc_host.cpp
     src/backends/cpu_projection.cpp src/backends/cpu_projection_avx2.cpp src/backends/cpu_qwen_qsa.cpp
     src/execution/qwen_cpu_reader.cpp src/execution/qwen_cpu_runtime.cpp tests/qwen4_cpu_weights.cpp tests/cpu_projection.cpp tests/cpu_qwen_qsa.cpp
-    tests/qwen_cpu_forward.cpp tests/qwen_cpu_state.cpp tests/qwen_cpu_reader.cpp tests/qwen_cpu_request.cpp)
+    tests/qwen_cpu_forward.cpp tests/qwen_cpu_state.cpp tests/qwen_cpu_reader.cpp tests/qwen_cpu_request.cpp tests/qwen_history_edit.cpp)
 if(MSVC)
   set_source_files_properties(${_ae_host_reference_sources} PROPERTIES COMPILE_OPTIONS "/fp:strict")
 else()
@@ -404,6 +404,10 @@ if(BUILD_TESTING)
   add_executable(ae_qwen_cpu_request_test tests/qwen_cpu_request.cpp)
   target_link_libraries(ae_qwen_cpu_request_test PRIVATE ae_core Threads::Threads)
   add_test(NAME qwen_cpu_request COMMAND ae_qwen_cpu_request_test)
+  add_executable(ae_qwen_history_edit_test tests/qwen_history_edit.cpp)
+  target_link_libraries(ae_qwen_history_edit_test PRIVATE ae_core Threads::Threads)
+  add_test(NAME qwen_history_edit COMMAND ae_qwen_history_edit_test)
+  set_tests_properties(qwen_history_edit PROPERTIES TIMEOUT 120)
   set_tests_properties(qwen4_cpu_weights qwen_cpu_state cpu_projection cpu_qwen_qsa
     qwen_cpu_forward qwen_cpu_reader qwen_cpu_request PROPERTIES TIMEOUT 120)
   add_executable(ae_flash_test tests/flash.cpp)

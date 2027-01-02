@@ -39,6 +39,29 @@ def row(rows, layer, boundary):
 
 
 class Compare(unittest.TestCase):
+    def test_cpu_implementation_modes_are_provenance(self):
+        a,b=fixture(),fixture()
+        a[0].update(cpu_gqa_mode="scalar",cpu_gdn_step="scalar")
+        b[0].update(cpu_gqa_mode="shared4",cpu_gdn_step="avx2_fma")
+        ab=diff.compare(load(a),load(b))["cpu_implementation_modes"]
+        self.assertEqual(ab,dict(reference=dict(gqa="scalar",gdn="scalar"),
+                                 candidate=dict(gqa="shared4",gdn="avx2_fma"),status="different"))
+        self.assertEqual(diff.compare(load(a),load(a))["cpu_implementation_modes"]["status"],"same")
+        self.assertEqual(diff.compare(load(a),load(fixture()))["cpu_implementation_modes"],
+                         dict(reference=dict(gqa="scalar",gdn="scalar"),
+                              candidate=dict(gqa="unknown",gdn="unknown"),status="unknown"))
+        cuda=fixture(backend="cuda-eager")
+        self.assertEqual(diff.compare(load(a),load(cuda))["cpu_implementation_modes"],
+                         dict(reference=dict(gqa="scalar",gdn="scalar"),candidate=None,status="not_applicable"))
+        for fields in (dict(cpu_gqa_mode="shared4"),dict(cpu_gqa_mode="bogus",cpu_gdn_step="scalar"),
+                       dict(cpu_gqa_mode="scalar",cpu_gdn_step="bogus")):
+            bad=fixture();bad[0].update(fields)
+            with self.assertRaisesRegex(ValueError,"invalid CPU observation implementation modes"):
+                load(bad)
+        cuda[0].update(cpu_gqa_mode="scalar",cpu_gdn_step="scalar")
+        with self.assertRaisesRegex(ValueError,"invalid CPU observation implementation modes"):
+            load(cuda)
+
     def test_exact_hash_without_sample_claim(self):
         a, b = fixture(), fixture(backend="cuda-eager")
         row(b,0,"attn_mix")["bits_hash"] = "1"*16

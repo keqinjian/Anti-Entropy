@@ -22,7 +22,7 @@ class CpuQwenTrialTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("EXPERIMENTAL", result.stdout)
         self.assertIn("not validated on real 35B weights", result.stdout)
-        for flag in ("--plan", "--tokens-file", "--trace", "--input-ids", "--output-ids"):
+        for flag in ("--plan", "--tokens-file", "--trace", "--input-ids", "--output-ids", "--gqa"):
             self.assertIn(flag, result.stdout)
         self.assertEqual(result.stderr, "")
         for args in [(), ("--cores", "1", "--ram-mib", "1024", "--plan")]:
@@ -48,6 +48,8 @@ class CpuQwenTrialTests(unittest.TestCase):
                 (("--tokens", "1", "--observe-file", out, "--observe-timing", "--trace"), "cannot be combined"),
                 (("--tokens", "1", "--observe-file", out, "--observe-pos", "0", "--max-tokens", "2"), "requires --max-tokens 1"),
                 (("--tokens", "1", "--observe-file", out, "--observe-pos", "1", "--max-tokens", "1"), "present in the actual input"),
+                (("--tokens", "1", "--observe-file", out, "--observe-pos", "0", "--max-tokens", "1", "--observe-qsa-layer", "35"), "QSA replay requires"),
+                (("--tokens", "1", "--observe-file", out, "--observe-pos", "2051", "--max-tokens", "1", "--context", "4096", "--window", "16", "--observe-qsa-layer", "34"), "QSA replay requires"),
             ]:
                 result = self.run_trial(*common, *args)
                 self.assertEqual(result.returncode, 2, result.stderr)
@@ -73,6 +75,8 @@ class CpuQwenTrialTests(unittest.TestCase):
                 ((*common, "--input-mib", "0", "--plan"), "invalid integer"),
                 ((*common, "--input-mib", "1024", "--plan"), "invalid integer"),
                 ((*common, "--input-mib", "9", "--plan"), "--input-mib reserve exceeds"),
+                ((*common, "--gqa", "shared12", "--plan"), "--gqa expects"),
+                ((*common, "--gqa", "auto", "--plan"), "--gqa expects"),
                 ((*common, "--core", "fast", "--plan"), "--core expects"),
                 ((*common, "--experts", "fast", "--plan"), "--experts expects"),
                 ((*common, "--experts", "fit", "--experts", "stream", "--plan"), "duplicate argument"),

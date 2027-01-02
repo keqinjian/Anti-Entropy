@@ -123,7 +123,7 @@ void recur(Reader& reader,const CpuGdn& p,CpuState& state,std::size_t layer,
 
 template<class Reader>
 void attend(Reader& reader,const CpuQsa& p,CpuState& state,std::size_t layer,
-            std::size_t start,std::size_t rows,CpuForwardScratch& w) {
+            std::size_t start,std::size_t rows,CpuForwardScratch& w,Workers& workers,Crew crew) {
     const auto indexed=state.layout().pool_count()!=0;
     auto x=take(w.mix,rows*HC::width);
     auto arena=w.attention_projection;
@@ -151,12 +151,19 @@ void attend(Reader& reader,const CpuQsa& p,CpuState& state,std::size_t layer,
             auto* c=static_cast<Context*>(data);
             c->trace->selection(pos,int(c->layer),"qsa_groups",ids,{},
                                 {cut.kept.id,cut.rejected.id,cut.kept.score,cut.rejected.score});
+        },
+        [](void* data,std::size_t pos) { auto* c=static_cast<Context*>(data);
+            return c->trace->replay_wanted(pos,int(c->layer)); },
+        [](void* data,std::size_t pos,std::span<const float> query,std::span<const float> pools,
+           std::span<const float> scores) {
+            auto* c=static_cast<Context*>(data);
+            c->trace->qsa_replay(pos,int(c->layer),query,pools,scores);
         }};
 #endif
     observe::measure(&observe::Timing::qsa,[&]{
         cpu::qwen_qsa(lane,{q,k,v,iq,ik},{nq,nk,inq,ink},
                       take(w.attention_result,rows*cpu::qwen_qsa_output),
-                      {w.qsa_query,w.qsa_tail,w.qsa_selected,w.qsa_candidates,w.qsa_attention}
+                      {w.qsa_query,w.qsa_tail,w.qsa_selected,w.qsa_candidates,w.qsa_attention,w.qsa_mode,&workers,crew}
 #ifdef AE_QWEN_OBSERVE
                       ,probe.trace?selection:cpu::QsaSelectionProbe{}
 #endif
@@ -270,7 +277,7 @@ void cpu_forward_layer(Reader& reader,const CpuLayer& layer,const CpuPle& ple,
 #ifdef AE_QWEN_OBSERVE
     record("attn_mix",w.mix,HC::width);
 #endif
-    if (layer.sparse) attend(reader,layer.attention,state,id,start,rows,w);
+    if (layer.sparse) attend(reader,layer.attention,state,id,start,rows,w,workers,crew);
     else recur(reader,layer.recurrent,state,id,rows,w,workers,crew,step);
 #ifdef AE_QWEN_OBSERVE
     record("attention",w.attention_result,GDN::values);

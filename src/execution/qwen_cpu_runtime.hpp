@@ -3,6 +3,8 @@
 #include "execution/qwen_cpu_state.hpp"
 #include "execution/qwen_cpu_reader.hpp"
 #include "execution/qwen.hpp"
+#include <algorithm>
+#include <stdexcept>
 
 namespace ae::qwen {
 
@@ -15,7 +17,18 @@ struct CpuTextOptions {
     std::uint64_t staging_bytes=8*MiB;
     std::size_t input_bytes=MiB; // explicit raw text limit, before tokenization
     bool gdn_simd=false;         // opt-in scalar-identical host candidate
+    cpu::GqaHostMode gqa=cpu::GqaHostMode::scalar; // explicit trial; no change to defaults
+    std::uint64_t diagnostic_reserve_bytes=0; // trial-only; native plan excludes this scratch
 };
+// Preview and final runtime planning use the same subtraction. Keep the
+// original grant unchanged until the final host snapshot is known.
+inline std::uint64_t cpu_trial_available_ram(std::uint64_t grant,std::uint64_t free,
+                                             std::uint64_t diagnostic_reserve) {
+    const auto available=std::min(grant,free);
+    if (diagnostic_reserve>available)
+        throw std::invalid_argument("CPU Qwen diagnostic RAM reserve exceeds available RAM");
+    return available-diagnostic_reserve;
+}
 struct CpuTextPlan {
     CpuWeights weights;
     CpuRamPlan ram;

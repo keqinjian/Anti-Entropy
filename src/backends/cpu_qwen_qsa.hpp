@@ -1,6 +1,6 @@
 #pragma once
 
-#include "backends/cpu_attention.hpp"
+#include "backends/cpu_attention_host.hpp"
 #include "backends/cpu_qsa_index.hpp"
 
 namespace ae::cpu {
@@ -38,13 +38,16 @@ struct QwenQsaScratch {
     std::span<float> query,tail; // one normalized query row (8192); private tail (384)
     std::span<int> selected;   // 512, if any sparse row
     std::span<QsaHostCandidate> candidates; // 512, if any sparse row
-    GqaScratch attention; // slots/scores each at least min(new cursor,2051)
+    GqaScratch attention; // scalar scores or caller-priced shared-head scratch
+    GqaHostMode mode=GqaHostMode::scalar;
+    Workers* workers=nullptr; // borrowed session workers for shared mode
+    Crew crew{};
 };
 
 // Append at state.position; output [rows,16,256]. All input rows are immutable.
 // Capacity inferred from KV extents. All writable spans must be mutually
-// disjoint and not alias any read-only argument. No allocation; only bounded
-// per-row scratch. On failure: position, live tail and committed KV/index
+// disjoint and not alias any read-only argument. Normally no allocation; only
+// bounded per-row scratch. Explicit research replay allocates a bounded score bank. On failure: position, live tail and committed KV/index
 // pools are unchanged. Output/scratch/uncommitted bank suffix may be dirty;
 // caller must discard output from a failed call. Reset by setting position=0;
 // stale unused slots are never read. Committed state must come from this
@@ -55,6 +58,11 @@ struct QsaSelectionProbe {
     void* context=nullptr;
     bool (*wanted)(void*,std::size_t)=nullptr;
     void (*capture)(void*,std::size_t,std::span<const int>,const QsaHostCutoff&)=nullptr;
+    // One explicitly requested sparse row; no score or query copies otherwise.
+    // Replay spans are borrowed only for the duration of the callback.
+    bool (*replay_wanted)(void*,std::size_t)=nullptr;
+    void (*replay)(void*,std::size_t,std::span<const float>,std::span<const float>,
+                   std::span<const float>)=nullptr;
 };
 #endif
 void qwen_qsa(QwenQsaState& state,QwenQsaInput in,QwenQsaWeights weights,

@@ -37,7 +37,7 @@ void help() {
         "Usage: ae_cpu_qwen_trial WEIGHTS --cores N --ram-mib N\n"
         "  [--context 2048] [--window 16] [--max-tokens 64]\n"
         "  [--core stream|fit|resident] [--experts stream|fit|resident]\n"
-        "  [--staging-mib 8] [--input-mib 1] [--gdn-simd]\n"
+        "  [--staging-mib 8] [--input-mib 1] [--gdn-simd] [--gqa scalar|shared4|shared8]\n"
         "  --plan                           (metadata only; does not load weights)\n"
         "  OR --prompt TEXT [--plain]       (chat template by default)\n"
         "  OR --prompt-file PATH [--plain]  (bounded UTF-8 input file)\n"
@@ -49,6 +49,7 @@ void help() {
 #ifdef AE_QWEN_OBSERVE
         "  [--observe-file NEW_PATH --observe-pos POS,POS,...] (at most eight absolute zero-based rows)\n"
         "  [--observe-file NEW_PATH --observe-timing] (separate CPU inclusive phase ledger)\n"
+        "  [--observe-qsa-layer L]          (one sparse position, exact normalized Q/K and scores)\n"
 #endif
         "No GPU, HTTP, Studio, tools, prefix cache or speculative decoding.\n";
 }
@@ -68,6 +69,20 @@ CpuCoreResidency residency(std::string_view mode,std::string_view key) {
     throw std::invalid_argument(std::string(key)+" expects stream, fit or resident");
 }
 
+cpu::GqaHostMode gqa_mode(std::string_view mode) {
+    if (mode=="scalar") return cpu::GqaHostMode::scalar;
+    if (mode=="shared4") return cpu::GqaHostMode::shared4;
+    if (mode=="shared8") return cpu::GqaHostMode::shared8;
+    throw std::invalid_argument("--gqa expects scalar, shared4 or shared8");
+}
+std::string_view gqa_name(cpu::GqaHostMode mode) {
+    switch (mode) {
+    case cpu::GqaHostMode::scalar: return "scalar";
+    case cpu::GqaHostMode::shared4: return "shared4";
+    case cpu::GqaHostMode::shared8: return "shared8";
+    default: throw std::logic_error("unexpected CPU Qwen GQA mode");
+    }
+}
 struct Trial {
     std::filesystem::path path,prompt_file,tokens_file;
     Limits grant;
@@ -78,6 +93,7 @@ struct Trial {
     std::filesystem::path observe_file;
     std::vector<std::size_t> observe_pos;
     bool observe_timing=false;
+    int observe_qsa_layer=-1;
 #endif
 };
 
@@ -140,6 +156,7 @@ Trial parse(std::span<const std::string> args) {
         else if (key=="--tokens") token_ids=value();
         else if (key=="--tokens-file") t.tokens_file=utf8_path(value());
         else if (key=="--plain") t.request.plain=true;
+        else if (key=="--gqa") t.options.gqa=gqa_mode(value());
         else if (key=="--gdn-simd") t.options.gdn_simd=true;
         else if (key=="--output-ids") t.output_ids=true;
         else if (key=="--trace") t.trace=true;
@@ -147,6 +164,7 @@ Trial parse(std::span<const std::string> args) {
 #ifdef AE_QWEN_OBSERVE
         else if (key=="--observe-file") t.observe_file=utf8_path(value());
         else if (key=="--observe-timing") t.observe_timing=true;
+        else if (key=="--observe-qsa-layer") t.observe_qsa_layer=int(number(value(),0,39));
         else if (key=="--observe-pos") {
             auto data=value();
             for (;;) {
@@ -162,7 +180,7 @@ Trial parse(std::span<const std::string> args) {
         else throw std::invalid_argument("unknown argument: "+std::string(key));
     }
 #ifdef AE_QWEN_OBSERVE
-    if (seen.contains("--observe-file") || seen.contains("--observe-pos") || t.observe_timing) {
+    if (seen.contains("--observe-file") || seen.contains("--observe-pos") || t.observe_timing || t.observe_qsa_layer>=0) {
         if (t.request.plan_only || t.observe_file.empty() || (t.observe_pos.empty()!=t.observe_timing))
             throw std::invalid_argument("observation requires --observe-file and exactly one of --observe-pos or --observe-timing, not --plan");
         if (std::filesystem::exists(t.observe_file)) throw std::invalid_argument("observation file already exists");
@@ -175,15 +193,21 @@ Trial parse(std::span<const std::string> args) {
             throw std::invalid_argument("duplicate or out-of-context observation position");
         if (!t.observe_pos.empty() && t.request.max_tokens!=1)
             throw std::invalid_argument("positional observation requires --max-tokens 1");
+        observe::validate_replay_request(t.observe_qsa_layer,t.observe_pos,t.request.window);
+        if (t.observe_qsa_layer>=0) {
+            if (t.grant.ram<=MiB) throw std::invalid_argument("QSA replay requires 1 MiB diagnostic RAM reserve");
+            t.options.diagnostic_reserve_bytes=MiB;
+        }
     }
 #endif
     if (!t.grant.cores || !t.grant.ram)
         throw std::invalid_argument("--cores and --ram-mib are required explicit grants");
-    if (t.options.staging_bytes>t.grant.ram)
+    const auto native_ram=cpu_trial_available_ram(t.grant.ram,t.grant.ram,t.options.diagnostic_reserve_bytes);
+    if (t.options.staging_bytes>native_ram)
         throw std::invalid_argument("--staging-mib exceeds --ram-mib");
     // The runtime prices tokenizer memory at 128 times the input allowance.
     // Refuse an infeasible allowance before even reading a prompt file.
-    if (std::uint64_t(t.options.input_bytes)*128>t.grant.ram)
+    if (std::uint64_t(t.options.input_bytes)*128>native_ram)
         throw std::invalid_argument("--input-mib reserve exceeds --ram-mib");
     if (t.request.window>t.request.context)
         throw std::invalid_argument("--window cannot exceed --context");
@@ -255,8 +279,10 @@ void report_plan(std::ostream& out,const CpuTextPlan& plan,const Limits& grant) 
        <<",\"model_id\":\"qwen4-35b-a3b\",\"variant\":"<<quote(s.variant)
        <<",\"context\":"<<s.context<<",\"window\":"<<s.window
        <<",\"cores\":"<<ram.cores<<",\"requested_ram_bytes\":"<<grant.ram
-       <<",\"available_ram_bytes\":"<<ram.available<<",\"planned_peak_ram_bytes\":"<<ram.total
-       <<",\"state_bytes\":"<<ram.state_bytes<<",\"workspace_bytes\":"<<ram.workspace_bytes
+       <<",\"available_ram_bytes\":"<<ram.available<<",\"planned_peak_ram_bytes\":"<<ram.total;
+    if (plan.options.diagnostic_reserve_bytes)
+        out<<",\"diagnostic_reserve_bytes\":"<<plan.options.diagnostic_reserve_bytes;
+    out<<",\"state_bytes\":"<<ram.state_bytes<<",\"workspace_bytes\":"<<ram.workspace_bytes
        <<",\"worker_bytes\":"<<ram.worker_bytes<<",\"reserve_bytes\":"<<ram.weights.reserve
        <<",\"text_input_limit_bytes\":"<<plan.options.input_bytes
        <<",\"text_input_reserve_bytes\":"<<std::uint64_t(plan.options.input_bytes)*128
@@ -272,6 +298,8 @@ void report_plan(std::ostream& out,const CpuTextPlan& plan,const Limits& grant) 
        <<",\"routed_weight_bytes\":"<<w.routed<<",\"required_weight_bytes\":"<<w.required
        <<",\"streamed_weight_bytes\":"<<s.disk_weights
        <<",\"kv_format\":\"f32\",\"gdn_simd_requested\":"<<(plan.options.gdn_simd?"true":"false")
+       <<",\"gqa_mode\":"<<quote(gqa_name(plan.options.gqa))
+       <<",\"gqa_score_scratch_bytes\":"<<ram.workspace.gqa_score_floats()*sizeof(float)
        <<",\"gdn_step\":"<<quote(step==cpu::detail::gdn_step_reference?"scalar":"avx2_fma")
        <<"}\n";
 }
@@ -398,7 +426,7 @@ int run(std::span<const std::string> args) {
     if (trial.grant.cores>host.cores)
         throw std::invalid_argument("requested more physical cores than available");
     if (!trial.prompt_file.empty() || !trial.tokens_file.empty()) {
-        if (std::uint64_t(trial.options.input_bytes)*128>std::min(trial.grant.ram,host.free_ram))
+        if (std::uint64_t(trial.options.input_bytes)*128>cpu_trial_available_ram(trial.grant.ram,host.free_ram,trial.options.diagnostic_reserve_bytes))
             throw std::invalid_argument("--input-mib reserve exceeds available RAM");
         if (!trial.prompt_file.empty())
             trial.request.prompt=read_input_file(trial.prompt_file,trial.options.input_bytes,"--prompt-file");
@@ -434,8 +462,12 @@ int run(std::span<const std::string> args) {
         observation_file.open(trial.observe_file,std::ios::binary);
         if (!observation_file) throw std::runtime_error("cannot open observation file");
         observation_file.imbue(std::locale::classic());
+        const auto& plan=runtime.plan();
+        const auto step=cpu::gdn_host_step(plan.options.gdn_simd);
         observation.emplace(observation_file,"cpu",trial.observe_pos,trial.observe_timing,
-                            runtime.plan().weights.variant,model.bytes,model.parts.size());
+                            plan.weights.variant,model.bytes,model.parts.size(),trial.observe_qsa_layer,
+                            observe::CpuModes{gqa_name(plan.options.gqa),
+                                step==cpu::detail::gdn_step_reference?"scalar":"avx2_fma"});
     }
     observe::CpuTraceScope tracing(observation?&*observation:nullptr);
 #endif

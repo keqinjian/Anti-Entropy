@@ -55,6 +55,11 @@ CpuWeightReader::Stats difference(CpuWeightReader::Stats a,CpuWeightReader::Stat
 CpuTextPlan plan_cpu_text(const Model& model,const Host& host,const Limits& limits,
                           const Request& request,CpuTextOptions options) {
     validate_cpu_text_request(request);
+    auto native_limits=limits;
+    if (options.diagnostic_reserve_bytes)
+        native_limits.ram=cpu_trial_available_ram(limits.ram,host.free_ram,options.diagnostic_reserve_bytes);
+    if (!cpu::gqa_host_available(cpu::qwen_qsa_shape,options.gqa))
+        throw std::invalid_argument("CPU Qwen requested GQA mode unavailable; use --gqa scalar");
     if (!options.input_bytes || options.input_bytes>std::size_t(std::numeric_limits<int>::max()/2))
         throw std::invalid_argument("CPU Qwen text-byte budget out of range");
     if (!request.ids.empty() || !request.prompt.empty() || !request.messages.empty()) validate_input(request);
@@ -88,13 +93,13 @@ CpuTextPlan plan_cpu_text(const Model& model,const Host& host,const Limits& limi
     memory.resident=core+experts;
     // Charge explicit forced residency before optional choices. Optional
     // core first: these projections are needed on every target pass.
-    auto ram=cpu_ram_plan(host,limits,layout,memory);
+    auto ram=cpu_ram_plan(host,native_limits,layout,memory,false,options.gqa);
     auto fit=[&](CpuCoreResidency mode,std::uint64_t bytes,std::uint64_t& grant) {
         if (mode==CpuCoreResidency::fit && bytes<=ram.available-ram.total &&
             bytes<=std::numeric_limits<std::size_t>::max()) {
             grant=bytes;
             memory.resident+=bytes;
-            ram=cpu_ram_plan(host,limits,layout,memory);
+            ram=cpu_ram_plan(host,native_limits,layout,memory,false,options.gqa);
         }
     };
     fit(options.core,weights.storage.core,core);

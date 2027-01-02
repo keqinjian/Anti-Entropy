@@ -297,6 +297,29 @@ void runtime_plan(const MetadataFile& file) {
           stream.summary.stages.empty() && stream.summary.kv_capacity==r.context,
           "streamed CPU report disagrees with plan");
     const auto minimum=stream.ram.total;
+    // Original request remains immutable across probes. A smaller final
+    // host availability must still leave the one MiB diagnostic reserve.
+    auto observed=opt;
+    observed.diagnostic_reserve_bytes=MiB;
+    auto final_host=h; final_host.free_ram=minimum+MiB;
+    const auto live=plan_cpu_text(m,final_host,l,r,observed);
+    check(live.ram.available==minimum && live.ram.total==minimum &&
+          live.options.diagnostic_reserve_bytes==MiB &&
+          live.summary.effective_ram==minimum && l.ram==8192*MiB,
+          "diagnostic reserve lost after lower final host probe");
+    --final_host.free_ram;
+    rejects([&]{plan_cpu_text(m,final_host,l,r,observed);},
+            "one byte below final host+diagnostic grant accepted");
+    auto request_cap=l;request_cap.ram=minimum+MiB;
+    check(plan_cpu_text(m,h,request_cap,r,observed).ram.available==minimum,
+          "diagnostic reserve double-debited or lost at explicit grant boundary");
+    --request_cap.ram;
+    rejects([&]{plan_cpu_text(m,h,request_cap,r,observed);},
+            "one byte below explicit diagnostic-inclusive grant accepted");
+    check(cpu_trial_available_ram(64ull*1024*MiB,32ull*1024*MiB,MiB)==32767*MiB &&
+          cpu_trial_available_ram(64ull*1024*MiB,30ull*1024*MiB,MiB)==30719*MiB,
+          "trial reserve not applied to each fresh snapshot");
+
     l.ram=minimum;
     opt.core=CpuCoreResidency::fit;
     check(plan_cpu_text(m,h,l,r,opt).ram.weights.resident==0,"CPU auto resident exceeded current RAM grant");
@@ -308,6 +331,28 @@ void runtime_plan(const MetadataFile& file) {
           resident.ram.total==l.ram && resident.summary.workspace==minimum &&
           resident.summary.disk_weights+resident.summary.host_weights==resident.weights.storage.required,
           "CPU resident accounting does not exactly consume grant");
+    for (auto mode:{cpu::GqaHostMode::shared4,cpu::GqaHostMode::shared8}) {
+        auto candidate=opt; candidate.gqa=mode;
+        if (!cpu::gqa_host_available(cpu::qwen_qsa_shape,mode)) {
+            rejects([&]{plan_cpu_text(m,h,l,r,candidate);},"unavailable GQA mode accepted");
+            continue;
+        }
+        auto shared=plan_cpu_text(m,h,l,r,candidate);
+        const auto delta=4*(16*(2048+256)-2048);
+        check(!shared.resident_core_bytes && shared.ram.total==minimum+delta &&
+              shared.options.gqa==mode && shared.ram.workspace_bytes==stream.ram.workspace_bytes+delta,
+              "shared GQA scratch not charged before optional residency");
+        auto exact=l;exact.ram=shared.ram.total;
+        check(plan_cpu_text(m,h,exact,r,candidate).ram.total==exact.ram,"exact GQA RAM grant refused");
+        --exact.ram;
+        rejects([&]{plan_cpu_text(m,h,exact,r,candidate);},"short GQA RAM grant accepted");
+        candidate.diagnostic_reserve_bytes=MiB;
+        auto final=h;final.free_ram=shared.ram.total+MiB;
+        check(plan_cpu_text(m,final,l,r,candidate).ram.total==shared.ram.total,
+              "GQA scratch and replay reserve not priced independently");
+        --final.free_ram;
+        rejects([&]{plan_cpu_text(m,final,l,r,candidate);},"short combined GQA+diagnostic RAM accepted");
+    }
     --l.ram;
     check(!plan_cpu_text(m,h,l,r,opt).ram.weights.resident,"CPU fit policy exceeded boundary");
     opt.core=CpuCoreResidency::resident;

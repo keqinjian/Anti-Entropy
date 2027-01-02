@@ -30,6 +30,12 @@ struct QsaHostCandidate {
 struct QsaHostCutoff {
     QsaHostCandidate kept{0,-1},rejected{0,-1};
 };
+// Optional research-only storage for the actual scalar operands and score bank.
+// The two writable spans must be mutually disjoint and disjoint from all
+// selector input, output and scratch spans (unchecked caller precondition).
+struct QsaHostReplay {
+    std::span<float> query,scores;
+};
 #endif
 
 // Explicit opt-in dot kernel. The query uses channel-major [128,4]
@@ -213,13 +219,16 @@ inline std::span<const int> qsa_index_select(std::span<const float> pools,
     std::span<int> selected,std::span<QsaHostCandidate> scratch,
     QsaIndexAcceleration accel={}
 #ifdef AE_QWEN_OBSERVE
-    ,QsaHostCutoff* cutoff=nullptr
+    ,QsaHostCutoff* cutoff=nullptr,QsaHostReplay* replay=nullptr
 #endif
     ) {
     constexpr auto width=qsa_index_width,heads=qsa_index_heads,keep=qsa_index_selected;
     const auto groups=detail::qsa_index_visible_groups(pools,position,raw_q,qnorm);
 #ifdef AE_QWEN_OBSERVE
     if (cutoff) *cutoff={};
+    if (replay && (groups<=keep || accel.dot || replay->query.size()!=heads*width ||
+                   replay->scores.size()!=groups))
+        throw std::invalid_argument("invalid QSA scalar replay capture");
 #endif
     if (groups<=keep) return {};
     detail::qsa_index_require_scratch(selected,scratch);
@@ -227,6 +236,7 @@ inline std::span<const int> qsa_index_select(std::span<const float> pools,
     auto* heap=scratch.data();
     auto insert=[&](std::size_t id,float score) {
 #ifdef AE_QWEN_OBSERVE
+        if (replay) replay->scores[id]=score;
         if (cutoff && id>=keep) {
             const QsaHostCandidate candidate{score,int(id)};
             const auto excluded=detail::qsa_index_better(candidate,heap[0])?heap[0]:candidate;
@@ -241,6 +251,9 @@ inline std::span<const int> qsa_index_select(std::span<const float> pools,
         std::copy(raw_q.begin(),raw_q.end(),q.begin());
         for (std::size_t h=0;h<heads;++h)
             detail::qsa_index_normalize(q.data()+h*width,qnorm,position);
+#ifdef AE_QWEN_OBSERVE
+        if (replay) std::copy(q.begin(),q.end(),replay->query.begin());
+#endif
         for (std::size_t g=0;g<groups;++g) {
             const auto* key=pools.data()+g*width;
             float score=0;

@@ -65,6 +65,17 @@ struct Probe final : ae::qwen::detail::QwenDiagnosticProbe {
             copy(ids.data(),state.selected+offset*cuda::qsa_selected,ids.size(),s);
             copy(scores.data(),state.scores+offset*state.pool_count,groups,s);
             trace.selection(absolute,layer,"qsa_groups",ids,{},obs::cutoff(scores,ids));
+            if (trace.replay_wanted(absolute,layer)) {
+                // Single full stage starts at layer zero. QSA pools survive
+                // selecting and attending; read only the causal visible prefix.
+                if (!state.index_q || !state.pools || groups>obs::replay_max_groups)
+                    throw std::logic_error("QSA replay inputs unavailable");
+                std::array<float,512> query;
+                std::vector<float> pools(groups*128);
+                copy(query.data(),state.index_q+offset*512,query.size(),s);
+                copy(pools.data(),state.pools+std::size_t(layer/4)*state.pool_count*128,pools.size(),s);
+                trace.qsa_replay(absolute,layer,query,pools,scores);
+            }
         });
         vectors(layer,n,"attention",w.attn,4096,s);
     }
@@ -142,7 +153,7 @@ void require_unpaused(const std::filesystem::path& executable) {
 int run(std::span<const std::string> args,const std::filesystem::path& executable) {
     if (args.empty() || (args.size()==1 && args.front()=="--help")) {
         std::cout<<"ae_qwen_observe_gpu WEIGHTS --tokens-file PATH --observe-file NEW_PATH --observe-pos POS[,POS] "
-                    "--gpu N --cores N --ram-mib N --vram-mib N --pinned-mib N --context N --window 1..16\n"
+                    "--gpu N --cores N --ram-mib N --vram-mib N --pinned-mib N --context N --window 1..16 [--observe-qsa-layer L]\n"
                     "Fixed teacher-forced input, one sampled output, resident single-card eager Strict. Diagnostic only.\n";
         return args.empty()?2:0;
     }
@@ -151,6 +162,7 @@ int run(std::span<const std::string> args,const std::filesystem::path& executabl
     Limits l;
     std::filesystem::path tokens,output;
     std::vector<std::size_t> positions;
+    int replay_layer=-1;
     std::set<std::string_view> seen;
     for (std::size_t i=1;i<args.size();++i) {
         std::string_view k=args[i];
@@ -160,6 +172,7 @@ int run(std::span<const std::string> args,const std::filesystem::path& executabl
         if (k=="--tokens-file") tokens=path(v);
         else if (k=="--observe-file") output=path(v);
         else if (k=="--observe-pos") positions=ids<std::size_t>(v,obs::max_positions,262143);
+        else if (k=="--observe-qsa-layer") replay_layer=int(number(v,39));
         else if (k=="--gpu") l.gpus={int(number(v,std::numeric_limits<int>::max()))};
         else if (k=="--cores") l.cores=unsigned(number(v,std::numeric_limits<unsigned>::max()));
         else if (k=="--ram-mib") l.ram=number(v,mib_max)*MiB;
@@ -178,6 +191,9 @@ int run(std::span<const std::string> args,const std::filesystem::path& executabl
     check_context(r.ids.size(),r.max_tokens,r.context);
     if (positions.empty() || *std::max_element(positions.begin(),positions.end())>=r.ids.size())
         throw std::invalid_argument("observed positions must be present in the fixed input");
+    obs::validate_replay_request(replay_layer,positions,r.window);
+    if (replay_layer>=0 && l.ram<=MiB)
+        throw std::invalid_argument("QSA replay requires 1 MiB diagnostic RAM reserve");
     require_unpaused(executable);
     auto weights=path(args.front());
     auto model=read_model(std::span(&weights,1));
@@ -186,6 +202,10 @@ int run(std::span<const std::string> args,const std::filesystem::path& executabl
     require_unpaused(executable);
     auto host=probe_limited(l.gpus,l.cores);
     if (l.cores>host.cores) throw std::invalid_argument("requested more physical cores than available");
+    if (replay_layer>=0) {
+        if (host.free_ram<=MiB) throw std::invalid_argument("QSA replay requires 1 MiB available diagnostic RAM");
+        l.ram=std::min(l.ram,host.free_ram)-MiB;
+    }
     auto check_plan=[](const Plan& p) {
         if (p.resident!=blocks || p.slots || p.graph || p.stages.size()!=1 || p.window>16 ||
             p.matmul!=MatmulMode::strict || p.kv_half_layers || p.kv_i8_layers)
@@ -207,7 +227,7 @@ int run(std::span<const std::string> args,const std::filesystem::path& executabl
     std::ofstream file(output,std::ios::binary);
     if (!file) throw std::runtime_error("cannot open observation output");
     file.imbue(std::locale::classic());
-    obs::Trace trace(file,"cuda-eager",positions,false,inspect_weight_profile(model).variant,model.bytes,model.parts.size());
+    obs::Trace trace(file,"cuda-eager",positions,false,inspect_weight_profile(model).variant,model.bytes,model.parts.size(),replay_layer);
     Probe observer(trace,r.ids);
     Callbacks cb;
     cb.on_plan=check_plan;

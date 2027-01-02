@@ -24,6 +24,13 @@
 namespace ae::qwen::observe {
 inline constexpr std::string_view schema="ae.qwen.observe.v1";
 inline constexpr std::size_t max_positions=8, sample_count=64, layer_count=40;
+inline constexpr std::size_t replay_max_groups=1024;
+inline void validate_replay_request(int layer,std::span<const std::size_t> positions,unsigned window) {
+    if (layer==-1) return;
+    if (layer<0 || layer>=int(layer_count) || layer%4!=3 || positions.size()!=1 ||
+        positions.front()<2051 || positions.front()>=replay_max_groups*4 || !window || window>16)
+        throw std::invalid_argument("QSA replay requires one sparse position 2051..4095, QSA layer and window 1..16");
+}
 
 // Little-endian bytes, even on another host. A fingerprint is a diagnostic
 // for exact inequality, not a cryptographic identity or proof of equality.
@@ -98,10 +105,14 @@ decltype(auto) measure(double Timing::* field,F&& fn) {
     return std::forward<F>(fn)();
 }
 
+// CPU implementation provenance, not part of the fixed-input identity.
+// Empty values intentionally represent an older or explicitly unlabeled trace.
+struct CpuModes { std::string_view gqa,gdn; };
 class Trace {
     struct Row { std::size_t position=0; int token=0; std::uint64_t prefix=0; };
     std::ostream& out_;
     std::string_view backend_,variant_;
+    CpuModes modes_;
     std::uint64_t model_bytes_;
     std::size_t shards_;
     std::array<std::size_t,max_positions> wanted_{};
@@ -112,7 +123,8 @@ class Trace {
         "attn_input","attn_mix","attention","ffn_input","ffn_mix","router_logits","layer_output",
         "experts","qsa_groups"};
     std::array<std::bitset<layer_count*layer_boundaries.size()+1>,max_positions> coverage_{};
-    bool timing_=false;
+    bool timing_=false,replay_done_=false;
+    int replay_layer_=-1;
     std::array<std::array<Timing,layer_count+2>,2> times_{}; // embedding, 40 layers, head
 
     const Row* row(std::size_t position) const {
@@ -137,8 +149,8 @@ class Trace {
         if (seen.test(index)) throw std::logic_error("duplicate Qwen observation boundary");
         seen.set(index);
     }
-    void header(std::string_view kind,const Row& r,int layer,std::string_view boundary) {
-        mark(r,layer,boundary);
+    void header(std::string_view kind,const Row& r,int layer,std::string_view boundary,bool count=true) {
+        if (count) mark(r,layer,boundary);
         out_<<"{\"schema\":\""<<schema<<"\",\"backend\":\""<<backend_<<"\",\"kind\":\""<<kind
             <<"\",\"position\":"<<r.position<<",\"token\":"<<r.token<<",\"prefix_hash\":";
         hex_hash(out_,r.prefix);
@@ -148,12 +160,17 @@ class Trace {
     void checked() { if (!out_) throw std::runtime_error("Qwen observation output failed"); }
 public:
     Trace(std::ostream& out,std::string_view backend,std::span<const std::size_t> positions,bool timing,
-          std::string_view variant,std::uint64_t model_bytes,std::size_t shards)
-        :out_(out),backend_(backend),variant_(variant),model_bytes_(model_bytes),shards_(shards),
-         count_(positions.size()),timing_(timing) {
+          std::string_view variant,std::uint64_t model_bytes,std::size_t shards,int replay_layer=-1,CpuModes modes={})
+        :out_(out),backend_(backend),variant_(variant),modes_(modes),model_bytes_(model_bytes),shards_(shards),
+         count_(positions.size()),timing_(timing),replay_layer_(replay_layer) {
+        validate_replay_request(replay_layer,positions,16);
         if ((backend!="cpu" && backend!="cuda-eager") || count_>max_positions || (bool(count_)==timing) ||
             (variant!="q6_k_xl" && variant!="iq3_xxs") || !model_bytes || !shards)
             throw std::invalid_argument("Qwen observation requires either 1..8 positions or timing alone");
+        if ((!modes_.gqa.empty() || !modes_.gdn.empty()) &&
+            (backend_!="cpu" || (modes_.gqa!="scalar" && modes_.gqa!="shared4" && modes_.gqa!="shared8") ||
+             (modes_.gdn!="scalar" && modes_.gdn!="avx2_fma")))
+            throw std::invalid_argument("invalid CPU Qwen observation implementation modes");
         std::copy(positions.begin(),positions.end(),wanted_.begin());
         std::sort(wanted_.begin(),wanted_.begin()+count_);
         if (std::adjacent_find(wanted_.begin(),wanted_.begin()+count_)!=wanted_.begin()+count_)
@@ -162,7 +179,7 @@ public:
     void begin_run(std::span<const int> ids) {
         if (count_ && wanted_[count_-1]>=ids.size())
             throw std::invalid_argument("observed positions must be present in the actual input");
-        prompt_=ids.size(); live_count_=rows_=0; times_={}; coverage_={};
+        prompt_=ids.size(); live_count_=rows_=0; times_={}; coverage_={}; replay_done_=false;
         out_<<"{\"schema\":\""<<schema<<"\",\"backend\":\""<<backend_
             <<"\",\"kind\":\"metadata\",\"prompt_tokens\":"<<prompt_
             <<",\"prompt_hash\":";
@@ -173,7 +190,11 @@ public:
             <<",\"variant\":\""<<variant_<<"\",\"model_bytes\":"<<model_bytes_
             <<",\"shards\":"<<shards_<<",\"positions\":[";
         for (std::size_t i=0;i<count_;++i) out_<<(i?",":"")<<wanted_[i];
-        out_<<"]}\n"; checked();
+        out_<<']';
+        if (replay_layer_>=0) out_<<",\"qsa_replay_layer\":"<<replay_layer_;
+        if (!modes_.gqa.empty())
+            out_<<",\"cpu_gqa_mode\":\""<<modes_.gqa<<"\",\"cpu_gdn_step\":\""<<modes_.gdn<<'"';
+        out_<<"}\n"; checked();
     }
     void tile(std::span<const int> history,std::size_t start,std::size_t rows) {
         if (!rows || start>history.size() || rows>history.size()-start)
@@ -240,6 +261,35 @@ public:
         }
         out_<<"}\n"; checked();
     }
+    bool replay_wanted(std::size_t pos,int layer) const {
+        return layer==replay_layer_ && wanted(pos);
+    }
+    // Byte-independent exact FP32 words, one bounded private record. No
+    // model weights, raw prompt or future pooled groups are included.
+    void qsa_replay(std::size_t pos,int layer,std::span<const float> query,
+                    std::span<const float> pools,std::span<const float> scores) {
+        const auto* r=row(pos);
+        const auto groups=(pos+1)/4;
+        if (!r || !replay_wanted(pos,layer) || replay_done_ || groups<=512 ||
+            groups>replay_max_groups || query.size()!=512 || pools.size()!=groups*128 ||
+            scores.size()!=groups)
+            throw std::logic_error("unexpected QSA replay payload");
+        const auto words=[&](std::string_view name,std::span<const float> values) {
+            constexpr char hex[]="0123456789abcdef";
+            out_<<",\""<<name<<"\":\"";
+            for (float v:values) {
+                if (!std::isfinite(v)) throw std::runtime_error("nonfinite QSA replay payload");
+                const auto bits=std::bit_cast<std::uint32_t>(v);
+                char word[8];
+                for (unsigned i=0;i<8;++i) word[i]=hex[(bits>>(28-4*i))&15];
+                out_.write(word,8);
+            }
+            out_<<'"';
+        };
+        header("qsa_replay",*r,layer,"qsa_groups",false);
+        words("query_f32",query); words("pools_f32",pools); words("scores_f32",scores);
+        out_<<"}\n"; checked(); replay_done_=true;
+    }
     Timing* timing_layer(int layer) {
         if (!timing_) return nullptr;
         if (layer<-1 || layer>int(layer_count)) throw std::invalid_argument("Qwen observation layer out of range");
@@ -248,6 +298,7 @@ public:
         return &t;
     }
     void require_complete() const {
+        if (replay_layer_>=0 && !replay_done_) throw std::runtime_error("missing QSA replay payload");
         for (std::size_t i=0;i<count_;++i) {
             // mark() admits only the expected unique boundaries. A head is
             // required only when the final fixed input row is selected.

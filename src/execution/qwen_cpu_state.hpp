@@ -1,6 +1,6 @@
 #pragma once
 
-#include "backends/cpu_attention.hpp"
+#include "backends/cpu_qwen_qsa.hpp"
 #include "backends/cpu_qsa_index.hpp"
 #include "backends/gdn_host.hpp"
 #include "backends/hc_host.hpp"
@@ -181,10 +181,13 @@ struct CpuForwardScratch {
     std::span<int> qsa_selected;
     std::span<cpu::QsaHostCandidate> qsa_candidates;
     cpu::GqaScratch qsa_attention;
+    cpu::GqaHostMode qsa_mode=cpu::GqaHostMode::scalar;
 };
 
 class CpuWorkspaceLayout {
     CpuStateLayout state_;
+    cpu::GqaHostMode mode_;
+    std::size_t scores_;
     static constexpr std::size_t residual=cpu::HcShape::residual;
     static constexpr std::size_t low=cpu::HcShape::block_low;
     static constexpr std::size_t rank=cpu::HcShape::rank;
@@ -195,10 +198,17 @@ class CpuWorkspaceLayout {
     static constexpr std::size_t vectors=7*residual; // PLE 3 norms + decoded 4-tap conv
     std::size_t for_rows(std::size_t rows) const {
         return rows*per_row+vectors+vocab+
-            residual+(state_.pool_count()?CpuStateLayout::tail_floats:0)+slots();
+            residual+(state_.pool_count()?CpuStateLayout::tail_floats:0)+scores_;
     }
 public:
-    explicit CpuWorkspaceLayout(CpuStateLayout state):state_(state) {}
+    explicit CpuWorkspaceLayout(CpuStateLayout state,unsigned workers=1,
+                                cpu::GqaHostMode mode=cpu::GqaHostMode::scalar)
+        :state_(state),mode_(mode) {
+        if (!workers) throw std::invalid_argument("CPU Qwen workspace requires a nonempty crew");
+        scores_=mode==cpu::GqaHostMode::scalar ? slots() :
+            cpu::gqa_host_scratch_floats(cpu::qwen_qsa_shape,mode,slots(),workers);
+    }
+    std::size_t gqa_score_floats() const { return scores_; }
     std::size_t floats() const { return for_rows(state_.window()); }
     std::size_t slots() const {
         return std::min(state_.context(),CpuStateLayout::dense_limit+cpu::qsa_index_group-1);
@@ -240,7 +250,8 @@ public:
         out.qsa_query=take(residual);
         out.qsa_tail=take(state_.pool_count()?CpuStateLayout::tail_floats:0);
         out.qsa_selected=ids_buf.last(candidates()); out.qsa_candidates=candidates_buf;
-        out.qsa_attention={slots_buf,take(slots())};
+        out.qsa_attention={slots_buf,take(scores_)};
+        out.qsa_mode=mode_;
         return out;
     }
 };
@@ -264,7 +275,8 @@ struct CpuRamPlan {
 };
 
 inline CpuRamPlan cpu_ram_plan(const Host& host,const Limits& limits,CpuStateLayout state,
-                               CpuWeightMemory weights,bool private_copy=false) {
+                               CpuWeightMemory weights,bool private_copy=false,
+                               cpu::GqaHostMode gqa=cpu::GqaHostMode::scalar) {
     if (!limits.gpus.empty() || !limits.caps.empty() || !limits.cores || limits.cores>host.cores)
         throw std::invalid_argument("CPU Qwen needs an explicit feasible CPU-only grant");
     auto sum=[](uint64_t a,uint64_t b) {
@@ -277,7 +289,7 @@ inline CpuRamPlan cpu_ram_plan(const Host& host,const Limits& limits,CpuStateLay
             throw std::invalid_argument("CPU Qwen RAM budget overflow");
         return a*b;
     };
-    CpuRamPlan p{state,CpuWorkspaceLayout(state),limits.cores,weights,private_copy};
+    CpuRamPlan p{state,CpuWorkspaceLayout(state,limits.cores,gqa),limits.cores,weights,private_copy};
     p.available=std::min(host.free_ram,limits.ram);
     p.state_bytes=product(state.bytes(),private_copy?2:1);
     p.workspace_bytes=p.workspace.bytes();

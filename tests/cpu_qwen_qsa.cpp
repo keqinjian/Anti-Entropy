@@ -3,9 +3,11 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -80,11 +82,12 @@ struct Storage {
     std::vector<std::size_t> slots;
     std::vector<int> ids;
     std::vector<QsaHostCandidate> candidates;
-    Storage(std::size_t cap,bool index=true):
+    Storage(std::size_t cap,bool index=true,GqaHostMode mode=GqaHostMode::scalar,unsigned crew=1):
         k(cap*kwidth,poison),v(cap*kwidth,poison),pools(index?cap/4*iwidth:0,poison),
         tail(index?3*iwidth:0,poison),state{k,v,{pools,tail},0},
-        query(qwidth,poison),shadow(index?3*iwidth:0,poison),scores(std::min(cap,qwen_qsa_max_visible),poison),
-        slots(scores.size()),ids(cap>=2052?512:0),candidates(ids.size()) {}
+        query(qwidth,poison),shadow(index?3*iwidth:0,poison),scores(mode==GqaHostMode::scalar?std::min(cap,qwen_qsa_max_visible):
+            gqa_host_scratch_floats(qwen_qsa_shape,mode,std::min(cap,qwen_qsa_max_visible),crew),poison),
+        slots(std::min(cap,qwen_qsa_max_visible)),ids(cap>=2052?512:0),candidates(ids.size()) {}
     QwenQsaScratch scratch() { return {query,shadow,ids,candidates,{slots,scores}}; }
 };
 
@@ -220,11 +223,12 @@ void equivalent(std::span<const float> a,std::span<const float> b,const char* me
     check(a.size()==b.size() && std::equal(a.begin(),a.end(),b.begin()),message);
 }
 
-void scenario(std::size_t start,std::size_t n,bool indexed,bool ranked=true) {
+void scenario(std::size_t start,std::size_t n,bool indexed,bool ranked=true,
+              GqaHostMode mode=GqaHostMode::scalar,ae::Workers* workers=nullptr,ae::Crew crew={}) {
     const auto cap=start+n+3; // Uncommitted suffix remains poisoned.
     Weights w(indexed);
     Input in(start,n,indexed,ranked);
-    Storage batch(cap,indexed),split(cap,indexed);
+    Storage batch(cap,indexed),split(cap,indexed,mode,workers?crew.end-crew.begin:1);
     Oracle oracle(w,cap),second(w,cap);
     oracle.seed(batch,start,ranked);
     second.seed(split,start,ranked);
@@ -232,12 +236,15 @@ void scenario(std::size_t start,std::size_t n,bool indexed,bool ranked=true) {
     qwen_qsa(batch.state,in.view(0,n),w.view(),out,batch.scratch());
     for (std::size_t i=0;i<n;) {
         const auto count=std::min(n-i,i%3+1);
+        auto scratch=split.scratch();
+        scratch.mode=mode; scratch.workers=workers; scratch.crew=crew;
         qwen_qsa(split.state,in.view(i,count),w.view(),
-                  std::span(chunked).subspan(i*owidth,count*owidth),split.scratch());
+                  std::span(chunked).subspan(i*owidth,count*owidth),scratch);
         i+=count;
     }
     check(batch.state.position==start+n && split.state.position==start+n,"cursor");
     equivalent(out,chunked,"split output mismatch");
+    check(std::memcmp(out.data(),chunked.data(),out.size()*sizeof(float))==0,"split bitwise output mismatch");
     equivalent(std::span(batch.k).first((start+n)*kwidth),std::span(split.k).first((start+n)*kwidth),"split K mismatch");
     equivalent(std::span(batch.v).first((start+n)*kwidth),std::span(split.v).first((start+n)*kwidth),"split V mismatch");
     if (indexed) {
@@ -280,11 +287,17 @@ void scenario(std::size_t start,std::size_t n,bool indexed,bool ranked=true) {
     equivalent(actual,expected,"reset exposed stale history");
 }
 
-void rejected() {
+void rejected(GqaHostMode mode=GqaHostMode::scalar) {
     constexpr std::size_t start=7,n=3,cap=start+n;
     Weights w;
     Input good(start,n);
-    Storage state(cap),reference(cap);
+    ae::Workers workers(2);
+    Storage state(cap,true,mode,workers.size()),reference(cap);
+    auto make_scratch=[&]{
+        auto scratch=state.scratch();
+        scratch.mode=mode; scratch.workers=&workers;
+        return scratch;
+    };
     Oracle oracle(w,cap),other(w,cap);
     oracle.seed(state,start);
     other.seed(reference,start);
@@ -307,23 +320,29 @@ void rejected() {
     };
     auto bad=good.view(0,n);
     bad.value=bad.value.first(bad.value.size()-1);
-    reject(bad,w.view(),out,state.scratch());
+    reject(bad,w.view(),out,make_scratch());
     auto norm=w.view();
     norm.key_norm={};
-    reject(good.view(0,n),norm,out,state.scratch());
-    reject(good.view(0,n),w.view(),std::span(out).first(out.size()-1),state.scratch());
-    auto scratch=state.scratch();
-    scratch.attention.scores=scratch.attention.scores.first(cap-1);
+    reject(good.view(0,n),norm,out,make_scratch());
+    reject(good.view(0,n),w.view(),std::span(out).first(out.size()-1),make_scratch());
+    auto scratch=make_scratch();
+    scratch.attention.scores=scratch.attention.scores.first(scratch.attention.scores.size()-1);
     reject(good.view(0,n),w.view(),out,scratch);
-    scratch=state.scratch();
-    scratch.attention.scores=std::span(state.k).first(cap);
+    if (mode!=GqaHostMode::scalar) {
+        scratch=make_scratch(); scratch.workers=nullptr;
+        reject(good.view(0,n),w.view(),out,scratch);
+        scratch=make_scratch(); scratch.crew={1,3};
+        reject(good.view(0,n),w.view(),out,scratch);
+    }
+    scratch=make_scratch();
+    scratch.attention.scores=std::span(state.k).first(scratch.attention.scores.size());
     reject(good.view(0,n),w.view(),out,scratch);
     bad=good.view(0,n);
     bad.index_key=std::span(state.tail).first(n*iwidth); // state and input alias
-    reject(bad,w.view(),out,state.scratch());
+    reject(bad,w.view(),out,make_scratch());
     Input too_many(start,n+1);
     F oversized((n+1)*owidth);
-    reject(too_many.view(0,n+1),w.view(),oversized,state.scratch());
+    reject(too_many.view(0,n+1),w.view(),oversized,make_scratch());
     check(out.front()==42 && std::isnan(state.k[start*kwidth]),"validation wrote output or bank");
 
     // Failure after appending completed group + new tail must not damage
@@ -331,11 +350,11 @@ void rejected() {
     auto bad_data=good;
     bad_data.q[2*qwidth]=poison;
     bool failed=false;
-    try { qwen_qsa(state.state,bad_data.view(0,n),w.view(),out,state.scratch()); }
+    try { qwen_qsa(state.state,bad_data.view(0,n),w.view(),out,make_scratch()); }
     catch (const std::runtime_error&) { failed=true; preserve(); }
     check(failed && !std::isnan(state.k[start*kwidth]),"late failure not exercised");
     F expected(n*owidth);
-    qwen_qsa(state.state,good.view(0,n),w.view(),out,state.scratch());
+    qwen_qsa(state.state,good.view(0,n),w.view(),out,make_scratch());
     qwen_qsa(reference.state,good.view(0,n),w.view(),expected,reference.scratch());
     equivalent(out,expected,"replay output");
     equivalent(state.k,reference.k,"replay keys");
@@ -347,7 +366,7 @@ void rejected() {
     const Input extra(cap,1);
     F extra_out(owidth,42);
     failed=false;
-    try { qwen_qsa(state.state,extra.view(0,1),w.view(),extra_out,state.scratch()); }
+    try { qwen_qsa(state.state,extra.view(0,1),w.view(),extra_out,make_scratch()); }
     catch (const std::invalid_argument&) { failed=true; }
     check(failed && state.state.position==cap && extra_out.front()==42,"capacity exhaustion");
     equivalent(state.k,reference.k,"end-of-capacity mutated keys");
@@ -357,6 +376,33 @@ void rejected() {
     // requiring any scratch allocations.
     qwen_qsa(state.state,{},w.view(),{},{});
     check(state.state.position==cap,"empty append");
+}
+
+// The normalized Q/K inputs remain finite but the FP32 dot overflows
+// inside the worker callback. The reusable crew must be joined before the
+// exception escapes, and a cold retry must overwrite the failed suffix.
+void worker_failure(GqaHostMode mode) {
+    ae::Workers workers(2);
+    Storage state(1,false,mode,workers.size()),fresh(1,false);
+    Weights normal(false),huge(false);
+    std::fill(huge.q.begin(),huge.q.end(),1e20f);
+    std::fill(huge.k.begin(),huge.k.end(),1e20f);
+    Input in(0,1,false);
+    std::fill(in.q.begin(),in.q.end(),1.f);
+    std::fill(in.k.begin(),in.k.end(),1.f);
+    F out(owidth),expected(owidth);
+    auto scratch=state.scratch();scratch.mode=mode;scratch.workers=&workers;
+    bool failed=false;
+    try { qwen_qsa(state.state,in.view(0,1),huge.view(),out,scratch); }
+    catch (const std::runtime_error& e) {
+        failed=std::string_view(e.what())=="nonfinite GQA score";
+    }
+    check(failed && state.state.position==0 && std::isfinite(state.k.front()),
+          "worker arithmetic failure did not preserve cursor");
+    qwen_qsa(state.state,in.view(0,1),normal.view(),out,scratch);
+    qwen_qsa(fresh.state,in.view(0,1),normal.view(),expected,fresh.scratch());
+    check(std::memcmp(out.data(),expected.data(),out.size()*sizeof(float))==0,
+          "worker failure retry differs");
 }
 
 void dense_capacity() {
@@ -376,7 +422,17 @@ int main() {
     scenario(5,8,true,false); // Nontrivial index projection/RoPE, cross a live tail.
     scenario(2046,10,true); // 2048 dense, 2051 tail, 2052 sparse, next group-tie.
     rejected();
+    ae::Workers workers(5);
+    for (auto mode:{GqaHostMode::shared4,GqaHostMode::shared8}) {
+        if (!gqa_host_available(qwen_qsa_shape,mode)) continue;
+        rejected(mode);
+        worker_failure(mode);
+        scenario(0,9,false,true,mode,&workers,{1,2});
+        scenario(5,8,true,false,mode,&workers,{1,3});
+        scenario(2046,10,true,true,mode,&workers,{1,5});
+    }
     dense_capacity();
     std::cout << "Qwen4 CPU QSA layer checks; max abs attention " << worst_attention
               << ", key " << worst_key << ", index " << worst_index << '\n';
+    return 0;
 }

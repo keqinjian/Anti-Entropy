@@ -186,7 +186,8 @@ struct Lane {
     std::vector<int> ids;
     std::vector<cpu::QsaHostCandidate> candidates;
     CpuState state;
-    Lane(unsigned context,unsigned window):layout(context,window),work(layout),
+    Lane(unsigned context,unsigned window,unsigned threads=1,cpu::GqaHostMode mode=cpu::GqaHostMode::scalar):
+        layout(context,window),work(layout,threads,mode),
         backing(layout.floats()),scratch(work.floats()),slots(work.slots()),ids(work.ids()),
         candidates(work.candidates()),state(layout,backing) {}
     CpuForwardScratch bind(std::size_t rows) { return work.bind(rows,scratch,slots,ids,candidates); }
@@ -398,10 +399,10 @@ void actual_ple_qsa(Workers& workers) {
 }
 
 
-void full_synthetic(Workers& workers) {
+void full_synthetic(Workers& workers,cpu::GqaHostMode mode=cpu::GqaHostMode::scalar) {
     constexpr unsigned context=4,window=3;
     Fixture fixture(context);
-    Lane chunked(context,window), cold(context,window);
+    Lane chunked(context,window,workers.size(),mode), cold(context,window);
     Reader a(false,workers), b(false,workers);
     const std::array<int,3> ids{71,93,11};
     auto work=chunked.bind(2);
@@ -461,6 +462,8 @@ int main() try {
     actual_layer(workers);
     actual_ple_qsa(workers);
     full_synthetic(workers);
+    for (auto mode:{cpu::GqaHostMode::shared4,cpu::GqaHostMode::shared8})
+        if (cpu::gqa_host_available(cpu::qwen_qsa_shape,mode)) full_synthetic(workers,mode);
     return 0;
 } catch(const std::exception& e) {
     std::cerr<<e.what()<<'\n';

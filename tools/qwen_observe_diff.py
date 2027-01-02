@@ -3,6 +3,7 @@ import argparse
 import json
 import math
 import re
+import struct
 from pathlib import Path
 
 SCHEMA = "ae.qwen.observe.v1"
@@ -89,12 +90,14 @@ def load(lines):
     records = {}
     identities = {}
     finished = False
+    replay = None
     for text in lines:
-        require(not finished and len(text) <= 1024 * 1024, "unexpected or oversized observation record")
+        require(not finished and len(text) <= 2 * 1024 * 1024, "unexpected or oversized observation record")
         row = json.loads(text)
         require(isinstance(row, dict) and row.get("schema") == SCHEMA and
                 row.get("backend") in ("cpu", "cuda-eager"), "wrong observation schema/backend")
         if meta is None:
+            require(len(text) <= 1024 * 1024, "oversized ordinary observation record")
             require(row.get("kind") == "metadata" and row.get("timing_comparable") is False and
                     row.get("weight_identity") == "unverified_same_local_gguf_required" and
                     row.get("variant") in ("q6_k_xl", "iq3_xxs") and
@@ -105,12 +108,36 @@ def load(lines):
                     all(integer(p) and 0 <= p < row["prompt_tokens"] for p in row["positions"]) and
                     row["positions"] == sorted(set(row["positions"])), "invalid metadata or timing-only report")
             meta = row
+            if "cpu_gqa_mode" in meta or "cpu_gdn_step" in meta:
+                require(meta["backend"]=="cpu" and meta.get("cpu_gqa_mode") in ("scalar","shared4","shared8") and
+                        meta.get("cpu_gdn_step") in ("scalar","avx2_fma"), "invalid CPU observation implementation modes")
+            if "qsa_replay_layer" in meta:
+                layer = meta["qsa_replay_layer"]
+                require(integer(layer) and 0 <= layer < 40 and layer % 4 == 3 and
+                        len(meta["positions"]) == 1 and 2051 <= meta["positions"][0] < 4096,
+                        "invalid bounded QSA replay request")
             continue
         require(row["backend"] == meta["backend"], "mixed backends")
         if row["kind"] == "finish":
+            require(len(text) <= 1024 * 1024, "oversized ordinary observation record")
             require(row["reason"] in ("stop", "length"), "incomplete observation")
             finished = True
             continue
+        if row["kind"] == "qsa_replay":
+            require(replay is None and "qsa_replay_layer" in meta and
+                    integer(row["layer"]) and integer(row["position"]) and
+                    row["layer"] == meta["qsa_replay_layer"] and row["position"] == meta["positions"][0] and
+                    row["boundary"] == "qsa_groups", "unexpected or duplicate QSA replay")
+            groups = (row["position"] + 1)//4
+            for field, count in (("query_f32", 512), ("pools_f32", groups*128), ("scores_f32", groups)):
+                blob = row[field]
+                require(isinstance(blob,str) and len(blob)==count*8 and re.fullmatch(r"[0-9a-f]+",blob),
+                        "invalid QSA replay word bank")
+                require(all(math.isfinite(v[0]) for v in struct.iter_unpack(">f",bytes.fromhex(blob))),
+                        "nonfinite QSA replay word bank")
+            replay = row
+            continue
+        require(len(text) <= 1024 * 1024, "oversized ordinary observation record")
         validate_record(row, meta)
         k = key(row)
         identity = tuple(row[field] for field in ("token", "prefix_hash", "tile_start", "tile_rows", "phase"))
@@ -140,7 +167,32 @@ def load(lines):
                 expected.add("qsa_groups")
             require(all((p, layer, boundary) in records for boundary in expected),
                     f"missing layer observations at position {p}, layer {layer}")
+    if "qsa_replay_layer" in meta:
+        require(replay is not None, "missing QSA replay payload")
+        corresponding=records[(meta["positions"][0],meta["qsa_replay_layer"],"qsa_groups")]
+        require(all(replay[field] == corresponding[field] for field in ("token","prefix_hash","tile_start","tile_rows","phase"))
+                and integer(replay["token"]) and integer(replay["tile_start"]) and integer(replay["tile_rows"])
+                and corresponding["tile_rows"] <= 16, "different QSA replay history or tile")
+        meta["_qsa_replay"] = replay
     return meta, records
+
+
+def mode_provenance(reference,candidate):
+    # These are provenance only. Comparing different explicitly chosen
+    # implementations is the point of a diagnostic. Legacy CPU reports
+    # are unknown, never implicitly labeled scalar.
+    def modes(meta):
+        if meta["backend"]!="cpu":
+            return None
+        return dict(gqa=meta.get("cpu_gqa_mode","unknown"),gdn=meta.get("cpu_gdn_step","unknown"))
+    a,b=modes(reference),modes(candidate)
+    if a is None or b is None:
+        status="not_applicable"
+    elif "unknown" in (*a.values(),*b.values()):
+        status="unknown"
+    else:
+        status="same" if a==b else "different"
+    return dict(reference=a,candidate=b,status=status)
 
 
 def compare(left, right, atol=1e-5, rtol=1e-4):
@@ -151,7 +203,7 @@ def compare(left, right, atol=1e-5, rtol=1e-4):
     require(all(ma[k] == mb[k] for k in ("prompt_tokens", "prompt_hash")), "different actual prompt")
     require(ma["positions"] == mb["positions"] and set(a) == set(b), "different observation coverage")
     result = dict(schema="ae.qwen.observe.diff.v1", reference=ma["backend"], candidate=mb["backend"],
-                  weight_identity="unverified_same_local_gguf_required", records=len(a), first_exact=None, first_sample_tolerance=None, first_nonfinite=None,
+                  weight_identity="unverified_same_local_gguf_required", cpu_implementation_modes=mode_provenance(ma,mb), records=len(a), first_exact=None, first_sample_tolerance=None, first_nonfinite=None,
                   first_set_change=None, first_rank_change=None, first_weight_tolerance=None, differences=[])
     for k in sorted(a, key=lambda x: (x[0], x[1], ORDER[x[2]])):
         x, y = a[k], b[k]
