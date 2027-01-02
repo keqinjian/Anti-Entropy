@@ -202,13 +202,26 @@ def select(pairs, allowed=(), max_lost=0):
     menu = {name: options(name) for name in allowed}
     result = dict(status="keep", selected=DEFAULT, options=[], max_lost=max_lost, trials={})
     base, best = None, 1.
+    seen = set()
     for i, reports in enumerate(pairs):
         key = f"pair_{i}"
+        duplicate = None
         try:
             name = schedule(reports[0]["plan"])
-            if name in menu and name not in result["trials"]:
-                key = name
+            # Register before validating evidence, even for unapproved or
+            # failed runs. A second report cannot erase the first verdict.
+            if name in seen:
+                duplicate = f"duplicate schedule: {name}"
+                result.update(status="keep", selected=DEFAULT, options=[])
+                result.setdefault("error", duplicate)
+            else:
+                seen.add(name)
+                if name in menu:
+                    key = name
             row = evidence(*reports)
+            if duplicate and name == DEFAULT:
+                result["trials"][key] = dict(reasons=[duplicate])
+                continue
             if i == 0:
                 if name != DEFAULT:
                     raise ValueError("first pair must use default Boost")
@@ -217,20 +230,21 @@ def select(pairs, allowed=(), max_lost=0):
                               holdout=dict(suite=quality["suite"], effort=quality["effort"],
                                            passed=quality["summary"]["passed"], total=quality["summary"]["total"]))
                 continue
-            if name == DEFAULT or name in result["trials"]:
-                result.update(status="keep", selected=DEFAULT, options=[], error=f"duplicate schedule: {name}")
-                return result
             if name not in menu:
-                result["trials"][name] = dict(reasons=["not_authorized"])
+                reasons = ([duplicate] if duplicate else []) + ["not_authorized"]
+                result["trials"][key if duplicate else name] = dict(reasons=reasons)
                 continue
             trial = compare(base, row, max_lost)
             trial["stats"] = row["score"]["stats"]
-            result["trials"][name] = trial
-            if not trial["reasons"] and trial["score"] > best:
+            if duplicate:
+                trial["reasons"].insert(0, duplicate)
+            result["trials"][key] = trial
+            if not result.get("error") and not trial["reasons"] and trial["score"] > best:
                 best = trial["score"]
                 result.update(status="suggest", selected=name, options=menu[name])
-        except (KeyError, TypeError, ValueError, ZeroDivisionError) as exc:
-            result["trials"][key] = dict(reasons=[f"invalid evidence: {exc}"])
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError, ZeroDivisionError) as exc:
+            reasons = ([duplicate] if duplicate else []) + [f"invalid evidence: {exc}"]
+            result["trials"][key] = dict(reasons=reasons)
             if not i:
                 break
     return result
