@@ -71,6 +71,20 @@ int main() {
                 }
             });
             if (!ok) return 2;
+
+            // A partition's caller may fail while the borrowed closure is
+            // still used by another stage. Both must retire before unwinding.
+            for (unsigned failing:{0u,1u}) {
+                std::atomic<bool> retired{false};
+                bool threw=false;
+                try {
+                    workers.partition(2,[&](unsigned i,ae::Crew team) {
+                        if (i==failing) throw std::runtime_error("stage failed");
+                        if (check(workers,team,17)) retired=true;
+                    });
+                } catch (const std::runtime_error&) { threw=true; }
+                if (!threw || !retired || !check(workers,{},17)) return 5;
+            }
         }
         for (unsigned jobs:{1u,3u,8u}) {
             bool threw=false;
