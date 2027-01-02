@@ -4,7 +4,7 @@ import json
 import os
 from pathlib import Path
 import stat
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 
 if __package__:
     from . import doctor, studio_weights
@@ -35,15 +35,27 @@ def directory(value):
     return path
 
 
-def walk(root, groups):
+class _ScanSuperseded(Exception):
+    """Leave a stale generation without publishing an incomplete inventory."""
+
+
+def _check_scan(stop):
+    if stop is not None and stop.is_set():
+        raise _ScanSuperseded
+
+
+def walk(root, groups, stop=None):
     pending = deque([root])
     visited = 0
     issue = ""
     while pending:
+        _check_scan(stop)
         folder = pending.popleft()
         try:
             with os.scandir(folder) as entries:
                 for entry in entries:
+                    if stop is not None and stop.is_set():
+                        raise _ScanSuperseded
                     visited += 1
                     if visited > MAX_ENTRIES:
                         return "已达扫描上限，请选择更具体的模型目录。"
@@ -74,7 +86,7 @@ def add_file(groups, path):
     return True
 
 
-def inspect(first, files, downloaded):
+def inspect(first, files, downloaded, stop=None):
     split = SPLIT.fullmatch(first.name)
     name, total = (split[1], int(split[3])) if split else (first.stem, 1)
     parts = len(files)
@@ -82,13 +94,18 @@ def inspect(first, files, downloaded):
                 bytes=0, downloaded=downloaded, model_id=None, variant=None, quantization=None)
     issue = ""
     try:
-        item["bytes"] = sum(path.stat().st_size for path in files.values())
+        size = 0
+        for path in files.values():
+            _check_scan(stop)
+            size += path.stat().st_size
+        item["bytes"] = size
         if not 1 <= min(files) <= max(files) <= total:
             issue = "分片编号超出范围，请检查文件名。"
         elif parts < total:
             missing = next(i for i in range(1, total+1) if i not in files)
             issue = f"缺少第 {missing} 片。" if total-parts == 1 else f"共缺 {total-parts} 片，从第 {missing} 片开始核对。"
         else:
+            _check_scan(stop)
             result = doctor.weights_check(first)
             if result["status"] != "ok":
                 issue = result["message"]
@@ -102,7 +119,8 @@ def inspect(first, files, downloaded):
     return dict(item, ready=not issue, issue=issue)
 
 
-def inventory(paths, downloads, initial=None):
+def inventory(paths, downloads, initial=None, stop=None):
+    _check_scan(stop)
     groups, roots, downloaded = {}, [], set()
     # --weights identifies one input. Never register its parent as a search root.
     initial_first = None
@@ -111,18 +129,22 @@ def inventory(paths, downloads, initial=None):
             path = local_folder(str(initial)).resolve()
             if not path.name:
                 raise ValueError("请选择本机模型目录。")
+            _check_scan(stop)
             files = model_files(path)
             initial_first = files[0]
             for file in files:
+                _check_scan(stop)
                 add_file(groups, file)
         except (OSError, ValueError, RuntimeError):
             pass
     # Receipts authorize only the named files, never a walk of the download parent.
     for folder, variant in downloads:
+        _check_scan(stop)
         try:
             folder = directory(folder)
             shards = studio_weights.shards(variant)
             for name, _, _ in shards:
+                _check_scan(stop)
                 path = folder / name
                 if path.is_file() and not path.is_symlink():
                     add_file(groups, path)
@@ -130,17 +152,20 @@ def inventory(paths, downloads, initial=None):
         except (OSError, ValueError, RuntimeError):
             continue
     for path in paths:
+        _check_scan(stop)
         try:
-            issue = walk(directory(path), groups)
+            issue = walk(directory(path), groups, stop)
         except (OSError, ValueError, RuntimeError):
             issue = "目录不可用，请重新定位。"
         roots.append(dict(path=path, issue=issue))
     items = []
     for first, files in groups.items():
-        item = inspect(first, files, first in downloaded)
+        _check_scan(stop)
+        item = inspect(first, files, first in downloaded, stop)
         if first == initial_first:
             item["initial"] = str(initial)
         items.append(item)
+    _check_scan(stop)
     items.sort(key=lambda m: (not m["ready"], not m["downloaded"], m["name"].casefold(), m["folder"]))
     return dict(roots=roots, items=items, scanning=False)
 
@@ -153,6 +178,7 @@ class Library:
         self.downloads = ()
         self.worker = None
         self.revision = 0
+        self._scan_stop = Event()
         self.paths = []
         self.view = dict(roots=[], items=[], scanning=False)
         try:
@@ -169,8 +195,10 @@ class Library:
         # Only an interactive session needs a catalog. Calibration and CLI
         # recommendations must not open unrelated model files on startup.
         with self.lock:
+            previous = self.initial
             self.initial = initial
-            if self.paths or initial:
+            # Clearing the explicit input also invalidates a previous scan.
+            if self.paths or initial or previous:
                 self._schedule()
 
     def snapshot(self, download):
@@ -212,6 +240,12 @@ class Library:
         return dict(directories=len(paths))
 
     def _schedule(self):
+        # The revision check still protects publication. A generation-local
+        # event also avoids reading the rest of a directory or checking GGUF
+        # files after the owner has changed the requested inventory. Never
+        # interrupt an in-flight filesystem operation or weight check.
+        self._scan_stop.set()
+        self._scan_stop = Event()
         self.revision += 1
         self.view = dict(roots=[dict(path=p, issue="") for p in self.paths], items=[], scanning=True)
         if self.worker is None:
@@ -222,8 +256,11 @@ class Library:
         while True:
             with self.lock:
                 revision, paths, downloads = self.revision, self.paths, self.downloads
+                initial, stop = self.initial, self._scan_stop
             try:
-                view = inventory(paths, downloads, self.initial)
+                view = inventory(paths, downloads, initial, stop)
+            except _ScanSuperseded:
+                continue
             except Exception:
                 view = dict(roots=[dict(path=p, issue="") for p in paths], items=[], scanning=False,
                             issue="扫描未完成，请检查目录后重试。")
