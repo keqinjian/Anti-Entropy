@@ -64,14 +64,19 @@ public:
         if (error) std::rethrow_exception(error);
     }
 
+    // Adapter closures below are borrowed via std::ref: run() retires all
+    // helpers before returning or rethrowing. The reference wrapper keeps
+    // the std::function conversion allocation-free, even for larger captures.
+
     // Give each live stage one submitting thread and split the remaining
     // file readers into disjoint ranges, all within the same CPU budget.
     template<class F>
     void partition(unsigned count,F&& f) {
         const auto extra=size()-count;
-        run([&](unsigned i) {
+        auto task=[&](unsigned i) {
             f(i,Crew{count-1+extra*i/count,count+extra*(i+1)/count});
-        },{0,count});
+        };
+        run(std::ref(task),{0,count});
     }
 
     // The secondary loader owns helper 1 and the high-numbered readers.
@@ -112,10 +117,11 @@ public:
         // run() assigns consecutive helpers. The second leader takes the
         // first group, the caller takes the remaining helper indices.
         const auto mid=team.begin+helpers;
-        run([&](unsigned i) {
+        auto task=[&](unsigned i) {
             if (i==team.begin) main(Crew{mid,end});
             else other(Crew{i,mid+1});
-        },{team.begin,team.begin+2});
+        };
+        run(std::ref(task),{team.begin,team.begin+2});
     }
 
     template<class F>
@@ -125,10 +131,11 @@ public:
         const auto n=std::min(count,(team.end?team.end:size())-team.begin);
         if (!n) return;
         if (n==1) { f(0,count); return; }
-        run([&](unsigned i) {
+        auto task=[&](unsigned i) {
             const auto j=i-team.begin;
             f(count*j/n,count*(j+1)/n);
-        },{team.begin,team.begin+n});
+        };
+        run(std::ref(task),{team.begin,team.begin+n});
     }
 
     template<class F>
@@ -140,13 +147,14 @@ public:
             return;
         }
         std::atomic<unsigned> next{0};
-        run([&](unsigned id){
+        auto task=[&](unsigned id){
             for (;;) {
                 auto i=next.fetch_add(1,std::memory_order_relaxed);
                 if (i>=n) return;
                 f(id,i);
             }
-        },{team.begin,team.begin+active});
+        };
+        run(std::ref(task),{team.begin,team.begin+active});
     }
 };
 
