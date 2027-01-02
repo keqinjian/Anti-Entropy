@@ -1,9 +1,33 @@
 """Studio's local adapter. Only control a child that this process started."""
+import json
+import sys
+
+# The Tk file picker is launched with -I -S, which deliberately excludes
+# the script directory from sys.path. Handle it before adapter imports.
+if __name__ == "__main__":
+    if len(sys.argv) != 2 or sys.argv[1] not in ("file", "directory"):
+        print("usage: studio_runtime.py file|directory", file=sys.stderr)
+        raise SystemExit(2)
+
+    from tkinter import Tk, filedialog
+
+    root = Tk()
+    try:
+        root.withdraw()
+        root.attributes("-topmost", True)
+        if sys.argv[1] == "file":
+            selected = filedialog.askopenfilename(parent=root, title="选择本地 GGUF", filetypes=[("GGUF", "*.gguf")])
+        else:
+            selected = filedialog.askdirectory(parent=root, title="选择本地模型或草稿目录", mustexist=True)
+    finally:
+        root.destroy()
+    print(json.dumps(selected))
+    raise SystemExit(0)
+
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 import http.client
 from importlib.util import find_spec
-import json
 import os
 from pathlib import Path
 import re
@@ -11,7 +35,6 @@ import secrets
 import signal
 import socket
 import subprocess
-import sys
 import threading
 import time
 
@@ -849,17 +872,3 @@ class Service:
             if stream := self.stream:
                 stream.interrupt()
             stop_process(self.child)
-
-
-if __name__ == "__main__":
-    from tkinter import Tk, filedialog
-
-    root = Tk()
-    root.withdraw()
-    root.attributes("-topmost", True)
-    if sys.argv[1] == "file":
-        selected = filedialog.askopenfilename(parent=root, title="选择本地 GGUF", filetypes=[("GGUF", "*.gguf")])
-    else:
-        selected = filedialog.askdirectory(parent=root, title="选择本地模型或草稿目录", mustexist=True)
-    root.destroy()
-    print(json.dumps(selected))
