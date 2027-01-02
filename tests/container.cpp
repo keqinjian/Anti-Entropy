@@ -147,6 +147,64 @@ static void gguf_metadata(const fs::path& path) {
     fs::remove(path);
 }
 
+// Fixed-width metadata crosses both 4 KiB read boundaries and a short
+// tail. Verify the exact independent decimal values and row order for all
+// GGUF numeric scalar encodings, not just the usual token-type int32 table.
+static void gguf_numeric_arrays(const fs::path& path) {
+    std::vector<std::pair<std::string,std::vector<std::string>>> expected;
+    {
+        std::ofstream out(path,std::ios::binary);
+        auto put=[&](auto value){ out.write(reinterpret_cast<const char*>(&value),sizeof value); };
+        auto text=[&](std::string_view value){ put(std::uint64_t(value.size())); out << value; };
+        out << "GGUF";
+        put(std::uint32_t{3}); put(std::uint64_t{0}); put(std::uint64_t{13});
+        auto write=[&]<class T>(std::uint32_t kind,std::array<T,3> pattern,
+                               std::array<std::string,3> decimal,
+                               size_t n=2*4096/sizeof(T)+3,std::string_view suffix={}) {
+            const auto key="numeric."+std::to_string(kind)+std::string(suffix);
+            text(key);
+            put(std::uint32_t{9}); put(kind); put(std::uint64_t(n));
+            auto& values=expected.emplace_back(key,std::vector<std::string>{}).second;
+            values.reserve(n);
+            for (size_t i=0;i<n;++i) {
+                put(pattern[i%pattern.size()]);
+                values.push_back(decimal[i%decimal.size()]);
+            }
+        };
+        write(0,std::array<std::uint8_t,3>{0,255,13},{"0","255","13"});
+        write(1,std::array<std::int8_t,3>{-128,127,-1},{"-128","127","-1"});
+        write(2,std::array<std::uint16_t,3>{0,65535,257},{"0","65535","257"});
+        write(3,std::array<std::int16_t,3>{-32768,32767,-257},{"-32768","32767","-257"});
+        write(4,std::array<std::uint32_t,3>{0,0xffffffffu,65537},{"0","4294967295","65537"});
+        write(5,std::array<std::int32_t,3>{-2147483647-1,2147483647,-65537},
+              {"-2147483648","2147483647","-65537"});
+        write(5,std::array<std::int32_t,3>{17,-1,0},{"17","-1","0"},1024,".exact_block");
+        write(5,std::array<std::int32_t,3>{-1,0,1},{"-1","0","1"},1,".one");
+        write(6,std::array<float,3>{-1.25f,0.5f,-0.f},{"-1.25","0.5","-0"});
+        write(7,std::array<std::uint8_t,3>{1,0,1},{"1","0","1"});
+        write(10,std::array<std::uint64_t,3>{0,0xffffffffffffffffULL,4294967297ULL},
+              {"0","18446744073709551615","4294967297"});
+        write(11,std::array<std::int64_t,3>{-9223372036854775807LL-1,9223372036854775807LL,-4294967297LL},
+              {"-9223372036854775808","9223372036854775807","-4294967297"});
+        write(12,std::array<double,3>{0.125,-12345.75,1.0},{"0.125","-12345.75","1"});
+        // GGUF ends its header at the next alignment boundary, with no tensors.
+        out << std::string((32-std::uint64_t(out.tellp())%32)%32,'\0');
+        check(out.good());
+    }
+    auto file=ae::inspect(path);
+    for (const auto& [key,values]:expected) {
+        check(ae::strings(file,key)==values);
+        auto bad=file;
+        --bad.arrays.at(key).bytes;
+        rejects([&]{ ae::strings(bad,key); },"invalid GGUF array extent");
+    }
+    // Actual file truncation after inspection must fail before materializing.
+    const auto& last=file.arrays.at("numeric.12");
+    fs::resize_file(path,last.offset+last.bytes-1);
+    rejects([&]{ ae::strings(file,"numeric.12"); },"truncated GGUF array");
+    fs::remove(path);
+}
+
 static void iq4_rows(const fs::path& path) {
     // One row per head. The first straddles a page and the other fifteen
     // exercise both nibble lanes with distinct scales and row offsets.
@@ -253,6 +311,7 @@ static void fixtures() {
     for (const auto& p : {index, a, b, path / "other.safetensors", path}) fs::remove(p);
     gguf_files(path);
     gguf_metadata(path);
+    gguf_numeric_arrays(path);
     iq4_rows(path);
 
     std::array<ae::Container, 2> split;
