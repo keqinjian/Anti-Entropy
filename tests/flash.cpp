@@ -8,6 +8,7 @@
 #include "planner/expert_quote.hpp"
 #include "planner/stage_cost.hpp"
 
+#include <bit>
 #include <chrono>
 #include <fstream>
 #include <iostream>
@@ -296,6 +297,68 @@ static bool check_host_split() {
     return slots.lookup(13)<0 && slots.lookup(4)<0;
 }
 
+// Check every updated state cell and pre-normalization value after each
+// time step against the original three-pass scalar arithmetic.
+static bool check_host_recurrent_step() {
+    using namespace ae::flash::detail;
+    constexpr unsigned dim=128;
+    const auto reference_dot=[](const float* a,const float* b) {
+        float lane[16]{};
+        for (unsigned i=0;i<dim;++i) lane[i%16]+=a[i]*b[i];
+        for (unsigned step=8;step;step/=2)
+            for (unsigned j=0;j<step;++j) lane[j]+=lane[j+step];
+        return lane[0];
+    };
+    const auto exact=[](const auto& a,const auto& b) {
+        return std::equal(a.begin(),a.end(),b.begin(),[](float x,float y) {
+            return std::bit_cast<std::uint32_t>(x)==std::bit_cast<std::uint32_t>(y);
+        });
+    };
+    std::uint32_t seed=23521;
+    const auto draw=[&] {
+        seed=1664525u*seed+1013904223u;
+        return float(int((seed>>12)%16385)-8192)/93121.f;
+    };
+    for (unsigned trial=0;trial<6;++trial) {
+        // Unaligned state plus a nonzero head offset in the last fixture.
+        const unsigned offset=trial==5 ? dim*dim+1 : 1;
+        std::vector<float> ref(offset+dim*dim+1,-1.f);
+        for (unsigned i=offset;i<offset+dim*dim;++i) {
+            const auto x=draw();
+            ref[i]=trial==3 ? -0.f : trial==4 ? std::ldexp(x,-125) :
+                   trial==5 ? std::ldexp(x,70) : x;
+        }
+        auto scalar=ref, simd=ref;
+        std::vector<float> q(dim+2),k(q),v(q),y(dim+2,-1.f),a(y),b(y);
+        for (unsigned step=0;step<(trial==0 ? 32u : 8u);++step) {
+            for (unsigned i=1;i<=dim;++i) {
+                q[i]=trial==3 ? -0.f : draw();
+                k[i]=trial==3 ? 0.f : draw();
+                v[i]=trial==3 ? -0.f : trial==4 ? std::ldexp(draw(),-125) : draw();
+            }
+            const float decay=trial==1 ? 0.f : trial==2 ? 1.f : .78f+std::abs(draw());
+            const float beta=trial==2 ? 0.f : trial==1 ? 1.f : .5f+draw();
+            for (unsigned j=0;j<dim;++j) {
+                auto* m=ref.data()+offset+j*dim;
+                const float delta=(v[1+j]-decay*reference_dot(k.data()+1,m))*beta;
+                for (unsigned t=0;t<dim;++t) m[t]=decay*m[t]+delta*k[t+1];
+                y[1+j]=reference_dot(q.data()+1,m);
+            }
+            recurrent_step_scalar(scalar.data()+offset,q.data()+1,k.data()+1,v.data()+1,decay,beta,a.data()+1);
+            if (trial==0 && step==16) {
+                // Reject a different proposed step, restore the exact state,
+                // then repeat the verified path with no hidden kernel state.
+                auto saved=simd;
+                recurrent_step(simd.data()+offset,q.data()+1,k.data()+1,v.data()+1,.25f,.9f,b.data()+1);
+                simd=std::move(saved);
+            }
+            recurrent_step(simd.data()+offset,q.data()+1,k.data()+1,v.data()+1,decay,beta,b.data()+1);
+            if (!exact(ref,scalar) || !exact(ref,simd) || !exact(y,a) || !exact(y,b)) return false;
+        }
+    }
+    return true;
+}
+
 static bool check_cpu_int8_policy() {
     using namespace ae;
     using namespace ae::flash;
@@ -418,6 +481,10 @@ static bool check_cpu_int8_ffn() {
 int main() {
     if (!check_cpu_int8_policy() || !check_cpu_int8_ffn()) {
         std::cerr<<"Flash CPU INT8 integration mismatch\n";
+        return 1;
+    }
+    if (!check_host_recurrent_step()) {
+        std::cerr<<"Flash CPU recurrent state or output mismatch\n";
         return 1;
     }
     if (!check_iq_policy()) {

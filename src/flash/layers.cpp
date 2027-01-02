@@ -23,7 +23,7 @@
 namespace ae::flash::detail {
 namespace {
 constexpr unsigned streams=4, stack=streams*width, rank=320;
-constexpr unsigned state=128, keys=16, values=48, qk_width=keys*state;
+constexpr unsigned state=recurrent_width, keys=16, values=48, qk_width=keys*state;
 constexpr unsigned inner=values*state, channels=2*qk_width+inner;
 constexpr unsigned q_heads=24, kv_heads=2, head=256, kv=kv_heads*head;
 constexpr float eps=1.e-6f;
@@ -500,12 +500,7 @@ struct Delta {
                 const float b=sigmoid(beta[i*values+h]);
                 auto* gate=z.data()+i*inner+h*state;
                 float y[state];
-                for (unsigned j=0; j<state; ++j) {
-                    float* m=memory.data()+(h*state+j)*state;
-                    const float delta=(v[j]-d*dot(k,m,state))*b;
-                    for (unsigned t=0; t<state; ++t) m[t]=d*m[t]+delta*k[t];
-                    y[j]=dot(q,m,state);
-                }
+                recurrent_step(memory.data()+h*state*state,q,k,v,d,b,y);
                 rms(y,norm,state);
                 for (unsigned j=0; j<state; ++j) gate[j]=y[j]*sigmoid(gate[j]);
             }
