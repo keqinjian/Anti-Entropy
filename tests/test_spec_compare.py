@@ -49,15 +49,21 @@ def loopback(chunks):
             pass
 
         def do_POST(self):
-            requests.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append((self.path, body))
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")
             self.end_headers()
-            for i, block in enumerate(chunks):
-                trailer = b"0\r\n\r\n" if i == len(chunks)-1 else b""
-                self.wfile.write(f"{len(block):x}\r\n".encode() + block + b"\r\n" + trailer)
-                self.wfile.flush()
+            blocks = chunks(body) if callable(chunks) else chunks
+            for i, block in enumerate(blocks):
+                trailer = b"0\r\n\r\n" if i == len(blocks)-1 else b""
+                try:
+                    self.wfile.write(f"{len(block):x}\r\n".encode() + block + b"\r\n" + trailer)
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    break  # A rejected stream may close before all fixture bytes are sent.
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         worker = Thread(target=server.serve_forever, kwargs=dict(poll_interval=0.01), daemon=True)
@@ -137,6 +143,7 @@ class SpecCompareTest(unittest.TestCase):
         self.assertIsNotNone(row["first_model"])
         self.assertLessEqual(row["first_model"], row["wall"])
         self.assertEqual(row["finish"], "tool_calls")
+        self.assertEqual(row["status"], "tool")
         for field in ("first_visible", "first", "last", "decode_tps"):
             self.assertIsNone(row[field])
         self.assertEqual(row["usage"]["completion_tokens"], 11)
@@ -161,10 +168,79 @@ class SpecCompareTest(unittest.TestCase):
 
     def test_reported_token_count_must_be_a_nonnegative_integer(self):
         for tokens in (-1, 2.5, True, "2", None):
-            with self.subTest(tokens=tokens), self.assertRaisesRegex(RuntimeError, "nonnegative integer"):
-                self.turn([ROLE, content("one"), frame(finish="stop"), frame(usage=dict(completion_tokens=tokens)), DONE])
-        with self.assertRaisesRegex(RuntimeError, "missing.*usage"):
-            self.turn([ROLE, content("one"), frame(finish="stop"), DONE])
+            usage = dict(prompt_tokens=10, completion_tokens=tokens, total_tokens=12)
+            with self.subTest(tokens=tokens):
+                row, history = self.turn([ROLE, content("one"), frame(finish="stop"), frame(usage=usage), DONE])
+                self.assertEqual(row["status"], "failed")
+                self.assertIn("nonnegative integer", row["error"])
+                self.assertEqual(row["usage"], usage)
+                self.assertIsNone(row["decode_tps"])
+                self.assertEqual(history[-1]["role"], "user")
+        row, _ = self.turn([ROLE, content("one"), frame(finish="stop"), DONE])
+        self.assertEqual(row["status"], "failed")
+        self.assertIn("missing usage", row["error"])
+
+    def test_terminal_status_and_partial_evidence(self):
+        prefix = [ROLE, content("one"), content(" two")]
+        stream_error = b'data: {"error":{"message":"fixture error"}}\r\n\r\n'
+        cases = [(complete(4, finish="length"), "truncated", "length"),
+                 (complete(4, finish="content_filter"), "failed", "content_filter"),
+                 (complete(4)[:-1], "failed", "stop"), ([stream_error, DONE], "failed", None)]
+        for suffix, status, finish in cases:
+            with self.subTest(status=status, finish=finish):
+                row, history = self.turn(prefix+suffix)
+                self.assertEqual((row["status"], row["finish"]), (status, finish))
+                self.assertIsNotNone(row["first_model"])
+                self.assertIsNotNone(row["first_visible"])
+                self.assertEqual(row["sha"], hashlib.sha256(b"one two").hexdigest())
+                self.assertEqual(row["nchars"], 7)
+                self.assertIsNone(row["decode_tps"])
+                self.assertEqual(history[-1]["role"], "user")
+
+    def test_usage_conservation_and_conflicting_terminal_evidence(self):
+        good = dict(prompt_tokens=10, completion_tokens=4, total_tokens=14)
+        bad = [dict(good, completion_tokens=129, total_tokens=139),
+               dict(good, completion_tokens=0, total_tokens=10), dict(good, prompt_tokens=True),
+               dict(good, total_tokens=15), dict(good, prompt_tokens_details={"cached_tokens":11}),
+               dict(good, completion_tokens_details={"reasoning_tokens":5}),
+               dict(good, prompt_tokens_details={"cached_tokens":True}),
+               dict(good, completion_tokens_details={"reasoning_tokens":2.5})]
+        prefix = [ROLE, content("one"), content(" two"), frame(finish="stop")]
+        for usage in bad:
+            with self.subTest(usage=usage):
+                row, history = self.turn(prefix+[frame(usage=usage), DONE])
+                self.assertEqual(row["status"], "failed")
+                self.assertEqual(row["usage"], usage)
+                self.assertIsNone(row["decode_tps"])
+                self.assertEqual(history[-1]["role"], "user")
+        row, _ = self.turn(prefix+[frame(usage=good), frame(usage=dict(good, completion_tokens=3, total_tokens=13)), DONE])
+        self.assertEqual(row["status"], "failed")
+        self.assertIn("conflicting usage", row["error"])
+        self.assertEqual(row["usage"], good)
+
+    def test_role_only_and_eos_only_are_not_comparable(self):
+        row, history = self.turn([ROLE, *complete(0)])
+        self.assertEqual(row["status"], "failed")
+        self.assertIsNone(row["first_model"])
+        row, history = self.turn([ROLE, *complete(1)])
+        self.assertEqual(row["status"], "no_visible")
+        self.assertIsNone(row["decode_tps"])
+        self.assertEqual(history[-1]["role"], "user")
+        self.assertEqual(self.turn([ROLE, *complete(1)], limit=1), (None, history))
+
+    def test_unexpected_choice_or_content_cannot_be_compared(self):
+        multiple = b'data: {"choices":[{"index":0,"delta":{"content":"one"}},{"index":1,"delta":{"content":"two"}}]}\r\n\r\n'
+        wrong_index = b'data: {"choices":[{"index":1,"delta":{"content":"one"}}]}\r\n\r\n'
+        invalid_unicode = b'data: {"choices":[{"index":0,"delta":{"content":"\\ud800"}}]}\r\n\r\n'
+        cases = [[multiple], [wrong_index], [content("one"), frame(dict(content=1))],
+                 [content("one"), invalid_unicode], [content("one"), frame(finish="stop"), content(" two")],
+                 [content("one"), frame(finish="length"), frame(finish="stop")]]
+        for middle in cases:
+            with self.subTest(middle=middle):
+                row, history = self.turn([ROLE, *middle, *complete(4)])
+                self.assertEqual(row["status"], "failed")
+                self.assertIsNone(row["decode_tps"])
+                self.assertEqual(history[-1]["role"], "user")
 
     def test_warmup_still_requires_terminator(self):
         self.assertEqual(self.turn([ROLE, content("OK"), *complete(1)], limit=1),
@@ -172,7 +248,7 @@ class SpecCompareTest(unittest.TestCase):
         with self.assertRaisesRegex(EOFError, "missing SSE terminator"):
             self.turn([ROLE, content("OK"), *complete(1)[:-1]], limit=1)
 
-    def run_cli(self, chunks, tasks):
+    def run_cli(self, chunks, tasks, expected_exit=None):
         with (loopback(chunks) as (port, requests), tempfile.TemporaryDirectory() as folder,
               patch.object(spec_compare, "scenarios", return_value=tasks),
               patch.object(spec_compare, "check_benchmark_host"),
@@ -180,17 +256,26 @@ class SpecCompareTest(unittest.TestCase):
               redirect_stdout(StringIO())):
             output = Path(folder) / "result.json"
             with patch("sys.argv", ["spec_compare", "--port", str(port), "--model", "fixture", "--out", str(output)]):
-                spec_compare.main()
+                if expected_exit is None:
+                    spec_compare.main()
+                else:
+                    with self.assertRaises(SystemExit) as exc:
+                        spec_compare.main()
+                    self.assertEqual(exc.exception.code, expected_exit)
             result = json.loads(output.read_text(encoding="utf8"))
         return result, requests
 
     def test_cli_does_not_grade_or_continue_tool_only_turn(self):
-        chunks = [ROLE, frame(dict(tool_calls=[dict(index=0, function=dict(name="example", arguments="{}"))])),
-                  *complete(2, finish="tool_calls")]
+        def chunks(body):
+            if body["max_tokens"] == 1:
+                return [ROLE, *complete(1)]
+            return [ROLE, frame(dict(tool_calls=[dict(index=0, function=dict(name="example", arguments="{}"))])),
+                    *complete(2, finish="tool_calls")]
         result, requests = self.run_cli(chunks, [[("merge", "first"), ("follow", "later")]])
         self.assertEqual(len(requests), 2)  # One warmup, one measured turn; no follow-up.
         self.assertEqual(len(result["records"]), 1)
         self.assertIsNone(result["records"][0]["check"])
+        self.assertEqual(result["summary"]["tool"], 1)
         self.assertIsNone(result["summary"]["decode_tps"])
 
     def test_cli_no_measured_turns_has_no_rate(self):
@@ -199,3 +284,19 @@ class SpecCompareTest(unittest.TestCase):
         self.assertEqual(result["records"], [])
         self.assertIsNone(result["summary"]["decode_tps"])
         self.assertEqual(result["summary"]["wall_s"], 0)
+
+    def test_cli_failure_and_truncation_do_not_send_follow_up(self):
+        for finish, status, code in (("length", "truncated", None), ("content_filter", "failed", 2)):
+            with self.subTest(finish=finish):
+                def chunks(body):
+                    if body["max_tokens"] == 1:
+                        return [ROLE, *complete(1)]
+                    return [ROLE, content("one"), content(" two"), *complete(4, finish=finish)]
+                result, requests = self.run_cli(chunks, [[("merge", "first"), ("follow", "later")]], code)
+                self.assertEqual(len(requests), 2)
+                self.assertEqual(len(result["records"]), 1)
+                self.assertEqual(result["records"][0]["status"], status)
+                self.assertIsNone(result["records"][0]["check"])
+                self.assertEqual(result["summary"][status], 1)
+                self.assertEqual(result["summary"]["skipped"], 1)
+                self.assertIsNone(result["summary"]["decode_tps"])
