@@ -2,7 +2,6 @@
 #include "core/binary_file.hpp"
 #include "core/read_view.hpp"
 #include "deepseek/vector_cache.hpp"
-#include "flash/grids.hpp"
 #include "model/qwen_text.hpp"
 
 #include <array>
@@ -105,15 +104,17 @@ int logical_code(PleFormat format,int row,int block,int column) {
     // are exercised, including the negative extrema.
     if (block==0 && column<4)
         return (row>>(4*column))&15;
-    const int code=row*29+block*17+column*7+11*(column/16);
+    // Vary the two planes independently across rows. A fixed phase
+    // would leave swaps such as IQ4 columns 14 and 17 undetectable.
+    const int plane=column/16;
+    const int code=row*(29+2*plane)+block*17+column*7+11*plane;
     return format==PleFormat::iq4 ? code%16 : code%256-128;
 }
 
 int signed_code(PleFormat format,int code) {
-    // The shared IQ4 codebook is format data, not the implementation's
-    // pack_row or expand routine. The oracle begins with logical codes,
-    // independently of the encoded bytes that are written below.
-    return format==PleFormat::iq4 ? ae::flash::grid::iq4[code] : code;
+    // IQ4_NL alphabet, pinned to the ggml revision credited in flash/grids.hpp.
+    constexpr int iq4[]{-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+    return format==PleFormat::iq4 ? iq4[code] : code;
 }
 
 void put_block(std::ofstream& out,PleFormat format,int row,int block) {

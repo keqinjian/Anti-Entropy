@@ -22,6 +22,32 @@ def quality(**rows):
 
 
 class ComparePreviewQuality(unittest.TestCase):
+    def test_invalid_usage_and_transport_cannot_count_as_completed_pairs(self):
+        baseline = quality(a=task('a'))
+        for changes, status in (
+                (dict(engine=dict(input_tokens=200, cached_tokens=500)), 'invalid_usage'),
+                (dict(engine=dict(output_tokens=4, reasoning_tokens=5)), 'invalid_usage'),
+                (dict(engine=dict(output_tokens=-1)), 'invalid_usage'),
+                (dict(verdict='transport'), 'error')):
+            with self.subTest(changes=changes):
+                result = bench.compare([baseline], [quality(a=task('b', **changes))])
+                self.assertEqual(result['samples'][1]['completion'], status)
+                self.assertFalse(result['pairs'][0]['both_completed'])
+                self.assertEqual(result['candidate']['paired_completed_same_output'], [])
+        missing = quality(a=task('b', engine=dict(input_tokens=200, cached_tokens=None)))
+        self.assertTrue(bench.compare([baseline], [missing])['pairs'][0]['both_completed'])
+
+    def test_anonymous_copy_with_changed_report_metadata_is_not_independent(self):
+        left = quality(a=task('a'))
+        del left['requests']['a']['id']
+        right = dict(deepcopy(left), startup_s=2)
+        result = bench.compare([left], [right])
+        self.assertEqual(result['pairs'], [])
+        self.assertEqual([s['pair_status'] for s in result['samples']], ['duplicate_across_sides'] * 2)
+        self.assertEqual(bench.compare([left, right], [])['baseline']['excluded_duplicates'], 1)
+        right['requests']['a']['total_ms'] += 1
+        self.assertTrue(bench.compare([left], [right])['pairs'][0]['both_completed'])
+
     def test_completed_wrong_answers_are_not_filtered_and_outputs_are_marked(self):
         left = quality(a=task('a0'), b=task('b0'), c=task('c0'))
         right = quality(a=task('a1', actual={'n': False, 'ok': False}, verdict='wrong_answer',

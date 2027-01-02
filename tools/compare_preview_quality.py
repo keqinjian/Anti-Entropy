@@ -103,7 +103,7 @@ def sample(row, kind, name):
     verdict = row.get('verdict' if kind == 'quality' else 'grade')
     verdict = verdict if isinstance(verdict, str) else None
     first = duration(row.get('first_ms'))
-    if row.get('error') or (engine.get('reason') is not None and engine['reason'] != finish):
+    if row.get('error') or verdict == 'transport' or engine.get('reason') not in (None, finish):
         completion = 'error'
     elif finish == 'length':
         completion = 'truncated'
@@ -117,13 +117,17 @@ def sample(row, kind, name):
         completion = 'unusable_output'
     else:
         completion = 'completed'
-    completed = completion == 'completed'
     metrics = dict(total_ms=duration(row.get('total_ms')), first_ms=first,
                    **{k: count(engine.get(k)) for k in COUNTS})
+    invalid_usage = any(engine.get(k) is not None and metrics[k] is None for k in COUNTS)
     # Reasoning is part of output, cached tokens are part of input. Do not add twice.
     for part, total in (('reasoning_tokens', 'output_tokens'), ('cached_tokens', 'input_tokens')):
         if metrics[part] is not None and metrics[total] is not None and metrics[part] > metrics[total]:
             metrics[part] = metrics[total] = None
+            invalid_usage = True
+    if invalid_usage and completion == 'completed':
+        completion = 'invalid_usage'
+    completed = completion == 'completed'
     judged = graded and (not completed or isinstance(verdict, str))
     return dict(completion=completion, finish=finish, graded=graded, output_known=digest(row.get('output_sha256')),
                 metrics=metrics, strict_json=completed and verdict in PARSED if judged else None,
@@ -206,7 +210,12 @@ def compare(baseline, candidate):
                              input_sha256=inp if digest(inp) else None, **sample(raw, kind, name))
                 rows.append(entry)
                 entry['pair_status'] = 'unmatched'
-                attempt_key = (attempt, signature(raw)) if attempt else None
+                # Without an ID, a byte-equivalent record for the same task
+                # cannot establish an independent run just by changing startup_s.
+                row_sig = signature(raw)
+                if not attempt and phase and digest(scenario) and digest(inp):
+                    attempt = (kind, scenario, phase, name, row_sig)
+                attempt_key = (attempt, row_sig) if attempt else None
                 if repeated_report or (attempt_key and attempt_key in seen_attempts):
                     entry['pair_status'] = 'duplicate_sample'
                     # Preserve explicit failed ledger evidence from any copy

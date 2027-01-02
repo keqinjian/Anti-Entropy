@@ -111,13 +111,20 @@ class Studio:
 
     def bind_inventory(self, host, cards, weights, notes, show_all):
         """Refresh and unmask use the same physical matching, including the default profile."""
+        # Only one-to-one matches can inherit a previous budget or a draft handle.
+        matches = {}
+        for old in self.devices:
+            card = device_inventory.locate(old, cards)
+            if card:
+                matches.setdefault(card["gpu"], []).append(old)
+        owners = {gpu: rows[0] for gpu, rows in matches.items() if len(rows) == 1}
         if self.config is None:
             self.config = native.defaults(host, cards, weights)
             self.first_gpu_pending = not cards
         else:
-            grants = device_inventory.remap(self.config["gpus"], self.devices, cards)
+            grants = device_inventory.remap(self.config["gpus"], owners.values(), cards)
             if show_all:
-                if any(not device_inventory.locate(d, cards) for d in self.devices) or grants is None:
+                if len(owners) != len(self.devices) or grants is None:
                     raise Error("gpu_changed", "无法确认原有显卡的物理位置，已保留原筛选。请退出并重新启动工作台。")
                 if not cards:
                     raise Error("no_gpu", "取消筛选后仍无可用显卡，请检查 NVIDIA 驱动和引擎版本。")
@@ -133,17 +140,11 @@ class Studio:
                 self.config = dict(self.config, gpus=grants)
                 notes.append(dict(code="gpu_remapped", level="info", message="设备编号已变化，已按原显卡顺序保留预算。"))
 
-        # Opaque per-session handles let the UI remap unsaved edits without exporting UUIDs.
-        # Use the same old-to-new binding as grants: a known UUID cannot disappear.
-        matches = {}
-        for old in self.devices:
-            card = device_inventory.locate(old, cards)
-            if card:
-                matches.setdefault(card["gpu"], []).append(self.device_ids[old["gpu"]])
+        # Keep opaque handles local to Studio. Never export CUDA identifiers.
         handles = {}
         for card in cards:
-            candidates = matches.get(card["gpu"], [])
-            handles[card["gpu"]] = candidates[0] if len(candidates) == 1 else secrets.token_hex(8)
+            old = owners.get(card["gpu"])
+            handles[card["gpu"]] = self.device_ids[old["gpu"]] if old else secrets.token_hex(8)
         self.device_ids = handles
 
     def display_devices(self):

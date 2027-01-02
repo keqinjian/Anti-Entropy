@@ -64,6 +64,20 @@ class BudgetBreakpointsTest(unittest.TestCase):
         same = scan.scan([LOW, unchanged])
         self.assertEqual(same["transitions"], [])
 
+    def test_placement_only_changes_and_missing_fields(self):
+        capacities = dict(document_slots=4, document_bytes=264833024, decode_extra_slots=99,
+                          cpu_gate_slots=2, projection_cache_bytes=64*MIB)
+        low = point(8192, 8192, 8020, 12, 512, **dict.fromkeys(capacities, 0))
+        high = point(8448, 8320, 8020, 12, 512, **capacities)
+        change, = scan.scan([high, low])["transitions"]
+        self.assertEqual(change["planned_delta_bytes"], 0)
+        self.assertEqual({c["field"]: c["after"] for c in change["changes"]}, capacities)
+        with self.assertRaisesRegex(ValueError, "inconsistent layout fields"):
+            scan.scan([LOW, high])
+        high["plan"]["document_slots"] = True
+        with self.assertRaisesRegex(ValueError, "document_slots"):
+            scan.scan([low, high])
+
     def test_duplicates_and_conflicting_observations(self):
         result = scan.scan([DUPLICATE, LOW, MID, HIGH])
         self.assertEqual(len(result["observations"]), 3)
@@ -71,7 +85,7 @@ class BudgetBreakpointsTest(unittest.TestCase):
         self.assertEqual(result["observations"][-1]["requested_mib"], [8576, 8704])
         conflict = deepcopy(DUPLICATE)
         # Even an unreported plan detail can indicate an incomparable state.
-        conflict["plan"]["projection_cache_bytes"] = 1
+        conflict["plan"]["estimated_prefill_saved_us"] = 1
         with self.assertRaisesRegex(ValueError, "same effective budget"):
             scan.scan([LOW, HIGH, conflict])
 
@@ -110,6 +124,9 @@ class BudgetBreakpointsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "raw plan alone"):
             scan.scan([LOW["plan"], MID["plan"]])
         edits = [
+            lambda r: r.pop("effective_vram_bytes"),
+            lambda r: r.update(effective_vram_bytes=0),
+            lambda r: r.update(effective_ram_bytes=0),
             lambda r: r.update(effective_vram_bytes=9000*MIB),
             lambda r: r.update(effective_vram_bytes=True),
             lambda r: r.update(effective_vram_bytes=10*MIB),

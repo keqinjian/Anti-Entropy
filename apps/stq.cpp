@@ -57,6 +57,7 @@ json run(stq::Session& session,const json& req) {
     const auto& plan=result.plan;
     const auto& schedule=result.schedule;
     return {{"text",text},{"ids",out},{"prompt",c.prompt_tokens},{"reused",c.cached_tokens},{"tokens",out.size()},{"stop",stop},
+            {"history_common_tokens",c.history_common_tokens},{"history_gap_tokens",c.history_gap_tokens()},
             {"ttft_ms",c.first_ms},{"wall_ms",c.first_ms+c.decode_ms},{"decode",out.size()>1?(out.size()-1)*1000/c.decode_ms:0},
             {"columns",result.column_windows},{"windows",plan.batches},{"hits",plan.accepted},{"verify_ms",plan.parallel_ms},
             {"width_counts",schedule.width.counts},{"width_ms",schedule.width.price},{"draft_reused",result.draft_reused},
