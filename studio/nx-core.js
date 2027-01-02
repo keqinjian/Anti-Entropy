@@ -295,6 +295,7 @@ const nx = (() => {
         link.dataset.tone = !s ? (issue ? 'err' : file ? 'muted' : 'busy') : err || s.service.status === 'error' ? 'err' : demo ? 'warn' : 'ok';
         write('nx-link-text', !s ? (file ? '离线浏览' : issue ? '连接中断' : '正在连接') :
             demo ? (file ? '演示数据' : '演练 · 返回本机') : err ? '查看诊断' : '本机已连接');
+        $('nx-link-text').title = $('nx-link-text').textContent;
         $('nx-refresh').hidden = file && !demo;
         if (!s) { write('nx-meta', ''); return; }
         const vram = s.devices.reduce((n, d) => n + (d.vram_bytes || 0), 0);
@@ -346,6 +347,7 @@ const nx = (() => {
             renderUpdate();
             nxApi.refresh(state);
         }
+        if ($('nx-cmdk').open) drawCommands(true);
     }
     function route() {
         const page = location.hash.slice(1);
@@ -576,40 +578,72 @@ const nx = (() => {
         for (const def of Object.values(views)) for (const c of def.commands?.(state) || []) list.push(c);
         return list;
     }
-    function drawCommands() {
+    const commandKey = c => c && JSON.stringify([c.label, c.hint, c.keys]);
+    function matchingCommands() {
         const q = $('nx-cmdk-q').value.trim().toLowerCase();
-        commands = commandList().filter(c => c.hidden ? q.length >= 3 && c.keys.split(' ').some(k => k.startsWith(q))
+        return commandList().filter(c => c.hidden ? q.length >= 3 && c.keys.split(' ').some(k => k.startsWith(q))
             : !q || (c.label + ' ' + (c.keys || '')).toLowerCase().includes(q));
-        cursor = Math.min(cursor, Math.max(0, commands.length - 1));
-        write('nx-cmdk-list', commands.length ? commands.map((c, i) => html`<li role="option" data-cmd="${i}" aria-selected="${i === cursor}" aria-disabled="${!!c.off}">
-            ${c.label}<small>${c.hint || ''}</small></li>`) : html`<li aria-disabled="true">没有匹配的指令</li>`);
-        $('nx-cmdk-list').querySelector('[aria-selected="true"]')?.scrollIntoView({block:'nearest'});
+    }
+    function drawCommands(preserve = false) {
+        const input = $('nx-cmdk-q'), list = $('nx-cmdk-list');
+        const previous = commandKey(commands[cursor]);
+        commands = matchingCommands();
+        if (preserve) cursor = previous ? commands.findIndex(c => commandKey(c) === previous) : -1;
+        else cursor = commands.length ? Math.min(cursor, commands.length - 1) : -1;
+        const before = list.nxRendered;
+        write(list, commands.length ? commands.map((c, i) => html`<li id="nx-cmdk-option-${i}" role="option" data-cmd="${i}" aria-selected="${i === cursor}" aria-disabled="${!!c.off}">
+            ${c.label}<small>${c.hint || ''}</small></li>`) : html`<li role="option" aria-disabled="true">没有匹配的指令</li>`);
+        const selected = list.querySelector('[aria-selected="true"]');
+        if (selected) input.setAttribute('aria-activedescendant', selected.id);
+        else input.removeAttribute('aria-activedescendant');
+        if (!preserve || before !== list.nxRendered) selected?.scrollIntoView({block:'nearest'});
     }
     function openCommands() {
-        const dialog = $('nx-cmdk');
-        $('nx-cmdk-q').value = '';
+        const dialog = $('nx-cmdk'), input = $('nx-cmdk-q');
+        input.value = '';
         cursor = 0;
-        drawCommands();
         if (!dialog.open) dialog.showModal();
-        $('nx-cmdk-q').focus();
+        input.setAttribute('aria-expanded', 'true');
+        drawCommands();
+        input.focus();
     }
     function runCommand(i) {
-        const c = commands[i];
-        if (!c || c.off) return;
+        const key = commandKey(commands[i]);
+        if (!key) return;
+        const c = matchingCommands().find(item => commandKey(item) === key);
+        // The state may have changed while the dialog was open. Never run a
+        // stale command or silently substitute an item at the same index.
+        if (!c || c.off) { drawCommands(true); return; }
         $('nx-cmdk').close();
         c.run();
     }
-    $('nx-cmdk-q').oninput = () => { cursor = 0; drawCommands(); };
+    const resetCommands = () => { cursor = 0; drawCommands(); };
+    $('nx-cmdk-q').oninput = event => { if (!event.isComposing) resetCommands(); };
+    $('nx-cmdk-q').oncompositionend = resetCommands;
     $('nx-cmdk-q').onkeydown = event => {
-        if (event.key === 'ArrowDown') { cursor = (cursor + 1) % Math.max(1, commands.length); drawCommands(); event.preventDefault(); }
-        if (event.key === 'ArrowUp') { cursor = (cursor - 1 + commands.length) % Math.max(1, commands.length); drawCommands(); event.preventDefault(); }
-        if (event.key === 'Enter' && !event.isComposing) { runCommand(cursor); event.preventDefault(); }
+        if (event.isComposing || event.keyCode === 229) return;
+        if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+            if (commands.length) {
+                const forward = event.key === 'ArrowDown';
+                cursor = cursor < 0 ? (forward ? 0 : commands.length - 1) :
+                    (cursor + (forward ? 1 : -1) + commands.length) % commands.length;
+                drawCommands();
+                event.preventDefault();
+            }
+        }
+        if (event.key === 'Enter') { runCommand(cursor); event.preventDefault(); }
     };
     $('nx-cmdk-list').onclick = event => {
         const li = event.target.closest('[data-cmd]');
         if (li) runCommand(Number(li.dataset.cmd));
     };
     $('nx-cmdk').onclick = event => { if (event.target === $('nx-cmdk')) $('nx-cmdk').close(); };
+    $('nx-cmdk').addEventListener('close', () => {
+        if ($('nx-cmdk').open) return;
+        const input = $('nx-cmdk-q');
+        input.setAttribute('aria-expanded', 'false');
+        input.removeAttribute('aria-activedescendant');
+    });
 
     function toggleTerm() {
         const term = $('nx-term'), open = !term.hasAttribute('data-open');

@@ -44,7 +44,8 @@ const nxTuning = (() => {
         write('tn-advanced-status', next);
         const automatic = o.auto || o.armed;
         const table = o.kernels || o.selected;
-        const enabled = !busy && clean && stopped;
+        const stale = nxOpt.inventoryIssue(s);
+        const enabled = !busy && clean && stopped && !stale;
         const task = s.task?.action === 'kernels' ? s.task : null;
         const deep = task?.result?.deep;
         const selection = o.choices ? `已记录 ${fmt.num(o.choices)} 项，标定用时 ${fmt.dec(o.elapsed_ms / 1000, 1)} 秒。` : '已读取本机选择表。';
@@ -55,7 +56,7 @@ const nxTuning = (() => {
                     ${automatic ? '也可在本次 Studio 会话中预约一次实测，结果由你确认。' : table ? '' : '预览支持快速实测的方案后，可预约闲时调优。'}</p>
                 ${automatic ? html`<div class="seg" role="group" aria-label="自动调优方式">
                     ${Object.entries(autoNames).map(([key,label]) => html`<button type="button" data-tn-auto="${key}"
-                        aria-pressed="${mode === key}" ${attr('disabled',busy || (key !== 'runtime' && (!clean || !o.auto || (key === 'reload' && !o.reload))))}>
+                        aria-pressed="${mode === key}" ${attr('disabled',busy || !!stale || (key !== 'runtime' && (!clean || !o.auto || (key === 'reload' && !o.reload))))}>
                         ${label}</button>`)}
                 </div>
                 <p class="note" role="status">${o.armed ? (mode === 'reload' ?
@@ -78,12 +79,12 @@ const nxTuning = (() => {
                 ${deep?.powershell ? html`<div class="row tn-command"><span class="small muted">编译候选需手动同题验证</span>
                     <button class="b sm" type="button" data-copy="${deep.powershell}">复制 PowerShell 命令</button></div>` : ''}
             </div>` : ''}
-            ${o.message || !clean ? html`<p class="note">${!clean ? '请先预览新的部署设置。' : o.message}</p>` : ''}`);
+            ${stale || o.message || !clean ? html`<p class="note">${stale || (!clean ? '请先预览新的部署设置。' : o.message)}</p>` : ''}`);
     }
     function optimize(s, action, mode) {
         const send = () => {
             const now = nx.state;
-            if (!now || nx.busy() || setupKey(now) !== setupKey(s) || now.bunny.revision !== s.bunny.revision ||
+            if (!now || nxOpt.inventoryIssue(now) || nx.busy() || setupKey(now) !== setupKey(s) || now.bunny.revision !== s.bunny.revision ||
                 now.service.incarnation !== s.service.incarnation || (!nxDeploy.clean(now) && mode !== 'runtime'))
                 return nx.notice('部署或服务已变化，请核对后再试。');
             nx.act(action, {mode, config:now.config});
@@ -132,7 +133,7 @@ const nxTuning = (() => {
     // The server supplies the compatible changes. Keep the original only for this card order and preview.
     const setupKey = nxDeploy.setupKey;
     function targetConfig(s, restore) {
-        if (!s || !idle(s) || !nxDeploy.clean(s) || multi(s) || !s.capabilities.server) return null;
+        if (!s || nxOpt.inventoryIssue(s) || !idle(s) || !nxDeploy.clean(s) || multi(s) || !s.capabilities.server) return null;
         if (restore) return handoff?.key === setupKey(s) ? handoff.original : null;
         const patch = s.capabilities.bunny_handoff;
         if (!s.plan || !patch || s.capabilities.bunny || !s.bunny.scope) return null;
@@ -156,6 +157,7 @@ const nxTuning = (() => {
 
     function issue(s, mode = 'full') {
         const c = s.config, caps = s.capabilities, p = s.bunny;
+        if (nxOpt.inventoryIssue(s)) return nxOpt.inventoryIssue(s);
         if (!caps.server) return '本机引擎需要启用 HTTP 服务。';
         if (!s.devices.length) return '未检测到显卡。请在部署页重新探测设备。';
         if (!nxDeploy.clean(s)) return '部署页有新的修改，预览预算后即可开始。';
@@ -255,7 +257,7 @@ const nxTuning = (() => {
         fallback:'未使用标定数据'
     })[t.calibration_source];
     function quickSetup(s) {
-        if (!s.capabilities.quick || nxOpt.isIQ3XXS(s)) return null;
+        if (nxOpt.inventoryIssue(s) || !s.capabilities.quick || nxOpt.isIQ3XXS(s)) return null;
         if (!issue(s, 'quick')) return s.config;
         const next = targetConfig(s, false);
         if (s.plan?.model_id === nxOpt.QWEN && next?.parallel === 1 && next.cores >= 2 &&
@@ -318,7 +320,7 @@ const nxTuning = (() => {
     }
 
     // Rollback remains available when the newly applied plan cannot be previewed.
-    const locked = s => nx.busy() || !idle(s) || !nxDeploy.clean(s) || multi(s) || !s.bunny.scope || !s.capabilities.server;
+    const locked = s => !!nxOpt.inventoryIssue(s) || nx.busy() || !idle(s) || !nxDeploy.clean(s) || multi(s) || !s.bunny.scope || !s.capabilities.server;
     function policyPanel(s) {
         const p = s.bunny, d = p.demand;
         if (s.plan && s.capabilities.layout_trial) {
@@ -361,9 +363,9 @@ const nxTuning = (() => {
         const measured = nxDeploy.measured(s.hardware, s.config);
         const runs = layoutResult?.key === setupKey(s) && layoutResult.runs;
         const maximum = runs && Math.max(...runs.map(r => r.total_ms));
-        const blocked = !idle(s) || !nxDeploy.clean(s) || nx.busy();
-        const hint = !idle(s) ? '先卸载模型或停止服务。' : !nxDeploy.clean(s) ? '请先预览部署页的新设置。' :
-            !measured ? '请先在下方标定所选显卡。' : '依次加载均衡分层、可用的新切点和能独立容纳整模的主卡。每组预热后审查两份相同代码。';
+        const blocked = !!nxOpt.inventoryIssue(s) || !idle(s) || !nxDeploy.clean(s) || nx.busy();
+        const hint = nxOpt.inventoryIssue(s) || (!idle(s) ? '先卸载模型或停止服务。' : !nxDeploy.clean(s) ? '请先预览部署页的新设置。' :
+            !measured ? '请先在下方标定所选显卡。' : '依次加载均衡分层、可用的新切点和能独立容纳整模的主卡。每组预热后审查两份相同代码。');
         return html`<div class="ph"><span class="pi">01</span><h2>分层实测</h2>
                 <div class="tools"><a class="b sm ghost" href="#deploy">调整部署 ${ic('arrow')}</a></div></div>
             <p class="note">${hint}</p>
@@ -389,7 +391,7 @@ const nxTuning = (() => {
         nx.confirm('开始分层实测', '依次对照均衡、标定或手选、可用的社区候选及主卡独立方案。最多启动 4 个临时服务，逐个加载并卸载。期间请暂停其它 GPU 任务。',
             '开始实测', () => {
                 const now = nx.state;
-                if (!now || key !== setupKey(now) || nx.busy() || !idle(now) ||
+                if (!now || nxOpt.inventoryIssue(now) || key !== setupKey(now) || nx.busy() || !idle(now) ||
                     !nxDeploy.clean(now) || !nxDeploy.measured(now.hardware, now.config))
                     return nx.notice('部署或标定状态已变化，请重新确认分层实测。');
                 nx.act('layout_trial', {config:now.config}, t => {
@@ -650,7 +652,10 @@ const nxTuning = (() => {
             if (b.id === 'tn-learning') {
                 const {scope, demand} = s.bunny;
                 nx.confirm(demand.enabled ? '关闭本地学习' : '启用本地学习', demand.enabled ? '清除当前部署的请求摘要，保留历史试验和已应用策略。' :
-                    '从下次启动开始汇总当前部署的请求，用于安排试验顺序。', '确认', () => nx.act('learning', {scope, enabled:!demand.enabled}));
+                    '从下次启动开始汇总当前部署的请求，用于安排试验顺序。', '确认', () => {
+                        if (nxOpt.inventoryIssue(nx.state)) return nx.notice(nxOpt.inventoryIssue(nx.state));
+                        nx.act('learning', {scope, enabled:!demand.enabled});
+                    });
             }
         });
         root.addEventListener('change', event => {
@@ -678,7 +683,11 @@ const nxTuning = (() => {
         nx.confirm(activate ? '应用候选策略' : '撤回当前策略',
             `${profile(p.profile)} → ${profile(target)}。` + (activate ? '可在「当前策略」撤回。' : '') +
             '确认后请停止仍在运行的旧服务，重新预览部署预算，再启动模型。',
-            activate ? '应用' : '撤回', () => nx.act(action, {scope:p.scope, expect:p.revision, ...(activate ? {trial:t.trial} : {})}));
+            activate ? '应用' : '撤回', () => {
+                if (!nx.state || nxOpt.inventoryIssue(nx.state) || setupKey(nx.state) !== setupKey(s))
+                    return nx.notice('部署已变化，请核对后再试。');
+                nx.act(action, {scope:p.scope, expect:p.revision, ...(activate ? {trial:t.trial} : {})});
+            });
     }
 
     function render(s) {

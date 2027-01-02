@@ -12,11 +12,12 @@ const nxLaunch = (() => {
     }
     function step(action, args, message) {
         const inventory = nxDeploy.inventoryKey(nx.state);
+        if (nxOpt.inventoryIssue(nx.state)) throw Error(nxOpt.inventoryIssue(nx.state));
         update(action === 'check_weights' ? 'check' : action, message);
         return new Promise((resolve, reject) => {
             nx.act(action, args, task => {
                 if (task.status !== 'done') reject(Object.assign(Error(task.message || '任务未完成。'), {code:task.code}));
-                else if (nxDeploy.inventoryKey(nx.state) !== inventory) reject(Error(stale));
+                else if (nxOpt.inventoryIssue(nx.state) || nxDeploy.inventoryKey(nx.state) !== inventory) reject(Error(stale));
                 else resolve(task.result);
             }).then(id => { if (!id) reject(Error(stale)); }, reject);
         });
@@ -80,6 +81,7 @@ const nxLaunch = (() => {
         return rows;
     }
     function blocked(s) {
+        if (nxOpt.inventoryIssue(s)) return nxOpt.inventoryIssue(s);
         if (nxFacts.canStart(s)) return '';
         if (!['ok','unloaded','draining'].includes(s.service.status)) return '请等待服务恢复稳定后再切换。';
         if (s.service.active || s.service.queued || s.service.counting || s.service.submitting || s.requests?.length)
@@ -172,7 +174,7 @@ const nxLaunch = (() => {
             await step('stop', {incarnation:svc.incarnation, idle_only:true}, '正在停止原服务…');
             if (!nxFacts.canStart(nx.state) || signature(nx.state) !== before || !nxDeploy.current(nx.state)) throw Error(stale);
         }
-        if (reload) await step('load', {}, '正在重新装载模型…');
+        if (reload) await step('load', {incarnation:svc.incarnation}, '正在重新装载模型…');
         else await step('start', {config:s.config}, '正在启动服务…');
         if (nx.state.service.status !== 'ok') throw Error('启动已返回，请在运行页核对服务状态。');
         update('done', '服务已就绪 · 端口 ' + nx.state.service.port);
@@ -183,6 +185,7 @@ const nxLaunch = (() => {
         const s = nx.state;
         if (!s || nx.busy() || status.busy) return;
         try {
+            if (nxOpt.inventoryIssue(s)) throw Error(nxOpt.inventoryIssue(s));
             if (config) {
                 config = structuredClone(config);
                 if (!config.weights?.trim()) throw Error('请先选择本机模型。');

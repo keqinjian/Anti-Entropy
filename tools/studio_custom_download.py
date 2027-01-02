@@ -129,6 +129,7 @@ def inspect(parent, plan):
         if directory == root or directory.is_relative_to(root):
             checked(directory, True)
     total = present = 0
+    missing_empty = False
     retained = {}
     for entry in plan["files"]:
         name, size = entry["path"], entry["size"]
@@ -144,6 +145,7 @@ def inspect(parent, plan):
             # and its old partial alias. Only the final file needs validation.
             count = have.st_size
         else:
+            missing_empty |= size == 0
             checked(part.parent, True)
             temporary = checked(part)
             if temporary and (temporary.st_nlink != 1 or temporary.st_size > size):
@@ -156,7 +158,7 @@ def inspect(parent, plan):
     if nearest is None or not nearest.is_dir():
         raise ValueError("请选择文件夹。")
     return dict(folder=str(folder), total=total, done=present, required=total-present,
-                free=shutil.disk_usage(nearest).free), retained
+                free=shutil.disk_usage(nearest).free, missing_empty=missing_empty), retained
 
 
 def stamps(folder, plan):

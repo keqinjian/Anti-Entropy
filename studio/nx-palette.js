@@ -22,19 +22,32 @@ const nxTheme = (() => {
     // Key colours in, every variable the stylesheet reads out.
     function derive(k) {
         const dark = lum(k.bg) < lum(k.ink);
-        let hi = k.accent;
-        for (let t = .1; contrast(hi, k.panel) < 3 && t <= .7; t += .1) hi = mix(k.accent, k.ink, t);
+        const bg2 = mix(k.bg, k.ink, .035), panel2 = mix(k.panel, k.ink, .04);
+        const field = dark ? mix(k.panel, k.bg, .6) : mix(k.panel, '#ffffff', .6);
+        const surfaces = [k.bg, bg2, k.panel, panel2, field];
+        const readable = (from, toward, backgrounds = surfaces) => {
+            for (let i = 0; i <= 50; ++i) {
+                const color = mix(from, toward, i / 50);
+                if (backgrounds.every(bg => contrast(color, bg) >= 4.55)) return color;
+            }
+            return toward;
+        };
+        const hi = readable(k.accent, k.ink);
         const railInk = lum(k.rail) < .18 ? mix(k.rail, '#ffffff', .92) : mix(k.rail, '#000000', .88);
+        const whiteAccent = contrast(k.accent, '#ffffff') >= contrast(k.accent, '#000000');
+        const accentInk = whiteAccent ? '#ffffff' : contrast(k.accent, '#111111') >= 4.55 ? '#111111' : '#000000';
         return {
             scheme: dark ? 'dark' : 'light',
             vars: {
-                bg: k.bg, bg2: mix(k.bg, k.ink, .035), panel: k.panel, panel2: mix(k.panel, k.ink, .04),
-                field: dark ? mix(k.panel, k.bg, .6) : mix(k.panel, '#ffffff', .6),
+                bg: k.bg, bg2, panel: k.panel, panel2,
+                field,
                 line: mix(k.panel, k.ink, dark ? .12 : .15), line2: mix(k.panel, k.ink, dark ? .26 : .34),
-                ink: k.ink, ink2: mix(k.ink, k.panel, .32), ink3: mix(k.ink, k.panel, .52),
-                accent: k.accent, 'accent-ink': contrast(k.accent, '#ffffff') >= contrast(k.accent, '#111111') ? '#ffffff' : mix(k.accent, '#000000', .88),
+                ink: k.ink, ink2: readable(mix(k.ink, k.panel, .32), k.ink), ink3: readable(mix(k.ink, k.panel, .52), k.ink),
+                accent: k.accent, 'accent-ink': accentInk, 'accent-hover': mix(k.accent, whiteAccent ? '#000000' : '#ffffff', .1),
                 hi, signal: k.signal, ok: k.ok, warn: k.warn, err: k.err,
-                rail: k.rail, 'rail-ink': railInk, 'rail-ink2': mix(railInk, k.rail, .48),
+                'signal-text': readable(k.signal, k.ink), 'ok-text': readable(k.ok, k.ink),
+                'warn-text': readable(k.warn, k.ink), 'err-text': readable(k.err, k.ink),
+                rail: k.rail, 'rail-ink': railInk, 'rail-ink2': readable(mix(railInk, k.rail, .48), railInk, [k.rail]),
                 term: mix(k.rail, '#000000', .2), 'term-ink': mix(railInk, k.rail, .14),
                 grid: alpha(k.ink, dark ? .035 : .055), hover: alpha(k.ink, dark ? .05 : .045),
             },

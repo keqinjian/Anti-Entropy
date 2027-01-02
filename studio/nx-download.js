@@ -132,14 +132,14 @@ const nxDownload = (() => {
         timer = setTimeout(async () => {
             if (!current()) return;
             try {
-                const key = telemetryKey(nx.state,budget(nx.state));
+                const key = nxOpt.inventoryIssue(nx.state) ? null : telemetryKey(nx.state,budget(nx.state));
                 const info = await nx.download('inspect', parent(), $('dl-source').dataset.value, variant);
                 if (!current()) return;
                 const {free, required, total, folder} = info;
                 enough = fmt.finite(required) && fmt.finite(free) && required <= free;
                 previewRequired = required;
                 retained = Math.max(0, total - required);
-                previewHint = {key,value:info.readiness || info.flash || info.qwen4};
+                if (key && !nxOpt.inventoryIssue(nx.state)) previewHint = {key,value:info.readiness || info.flash || info.qwen4};
                 write('dl-folder', folder);
                 write('dl-room', html`磁盘可用 ${fmt.mem(free)} · 还需下载 ${fmt.mem(required)}
                     ${enough ? '' : html`<b class="err">空间不足，请换目录。</b>`}`);
@@ -311,8 +311,13 @@ const nxDownload = (() => {
         for (const button of document.querySelectorAll('#dl-source button, #dl-variants button')) button.disabled = locked;
         $('dl-parent').disabled = locked;
         if ($('dl-browse')) $('dl-browse').disabled = locked || nx.busy();
-        $('dl-hardware').hidden = running || ready;
-        if (!running && !ready) renderHardware(s);
+        const stale = nxOpt.inventoryIssue(s);
+        $('dl-hardware').hidden = running || ready || !!stale;
+        $('dl-inventory-note').hidden = running || ready || !stale;
+        if (stale) {
+            previewHint = null;
+            write('dl-hint', '');
+        } else if (!running && !ready) renderHardware(s);
         $('dl-origin').hidden = ready;
         $('dl-start').hidden = running || ready;
         $('dl-start').disabled = !enough || pending || customRunning;
@@ -370,6 +375,7 @@ const nxDownload = (() => {
                 <div id="dl-license-note"></div>
             </div>
             <div id="dl-hardware"><div id="dl-hardware-metrics"></div><div id="dl-hint" aria-live="polite"></div></div>
+            <p class="note warn" id="dl-inventory-note" role="status" hidden>上次设备探测已失效，容量建议暂不可用；仍可下载权重。请在部署前重新探测。</p>
             <div id="dl-origin">
                 <div class="row between" style="margin-bottom:6px"><span class="lab">下载源</span>
                     <div class="row">
@@ -618,7 +624,7 @@ const nxDownload = (() => {
                 const enough = fmt.finite(data.required) && fmt.finite(data.free) && data.required <= data.free;
                 write('mdl-preview',html`已选 ${fmt.mem(data.total)} · 还需下载 ${fmt.mem(data.required)} · 磁盘可用 ${fmt.mem(data.free)}
                     ${enough ? '' : html`<b class="err">空间不足或无法核对，请换目录。</b>`}`);
-                $('mdl-start').textContent = data.required === 0 ? '校验已有文件' : data.required < data.total ? '继续下载' : '开始下载';
+                $('mdl-start').textContent = data.required === 0 && !data.missing_empty ? '校验已有文件' : data.required < data.total ? '继续下载' : '开始下载';
                 renderCustom(nx.state);
             } catch (e) {
                 if (!sameDialog(c) || c.previewVersion !== version) return;
@@ -776,7 +782,7 @@ const nxDownload = (() => {
         if (!control || control.hidden || control.disabled) return;
         const focused = document.activeElement === control ? control : null;
         const args = mode === 'start' ? planArgs(c) : {job_id:nx.state.download.custom.job_id};
-        const operation = mode === 'reverify' ? 'verify' : mode === 'start' && c.info.required === 0 ? 'verify_selection' : mode;
+        const operation = mode === 'reverify' ? 'verify' : mode === 'start' && c.info.required === 0 && !c.info.missing_empty ? 'verify_selection' : mode;
         let recheck = false;
         c.pending = true;
         write('mdl-error','');
@@ -812,7 +818,7 @@ const nxDownload = (() => {
                         <input id="mdl-repo" class="mono" spellcheck="false" autocomplete="off" placeholder="模型名或 owner/repo" aria-describedby="mdl-lookup-status">
                         <button type="button" class="b pri" id="mdl-lookup" disabled>查询文件</button>
                     </div>
-                    <p class="note">可搜索两站公开模型，也可直接填任一完整仓库名（owner/repo）。仅查询文件清单，不运行仓库内代码。</p>
+                    <p class="note">可搜索两站公开模型，也可直接填任一完整仓库名（owner/repo）。查询文件清单时可能读取小型配置文件以核对摘要，不执行仓库代码。</p>
                     <p class="small muted" id="mdl-lookup-status" role="status"></p>
                     <div id="mdl-search-results" class="dl-search-results"></div>
                 </div>

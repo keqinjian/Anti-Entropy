@@ -126,7 +126,7 @@ class CustomDownloadTest(unittest.TestCase):
         for name, payload in PAYLOAD.items():
             self.assertEqual((Path(state["folder"]) / name).read_bytes(), payload)
         self.assertEqual(self.server.calls, [("huggingface", name, 0) for name in list(PAYLOAD)[:2]])
-        self.assertNotIn("urls", self.job.record.read_text())
+        self.assertNotIn("urls", self.job.record.read_text(encoding="utf-8"))
         self.assertEqual(custom.CustomDownload(self.job.root).snapshot()["status"], "ready")
         # Deleting a zero-length file should not leave a stale ready badge.
         (Path(state["folder"]) / "empty").unlink()
@@ -355,14 +355,14 @@ class CustomDownloadTest(unittest.TestCase):
             state = self.join()
         self.assertEqual(state["status"], "ready", state)
         # Emulate a saved directory becoming unavailable, without changing files.
-        record = json.loads(self.job.record.read_text())
+        record = json.loads(self.job.record.read_text(encoding="utf-8"))
         missing = self.root / "unavailable"
         try:
             missing.symlink_to(missing, target_is_directory=True)
         except OSError:
             self.skipTest("directory symbolic links unavailable")
         record["parent"] = str(missing)
-        self.job.record.write_text(json.dumps(record))
+        self.job.record.write_text(json.dumps(record), encoding="utf-8")
         restored = custom.CustomDownload(self.job.root)
         self.assertEqual(restored.snapshot()["status"], "error")
         self.assertFalse(restored.snapshot()["retained_known"])
@@ -370,6 +370,12 @@ class CustomDownloadTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             restored.control(dict(mode="resume", job_id=restored.snapshot()["job_id"]))
         self.assertEqual(restored.snapshot()["status"], "error")
+
+    def test_missing_empty_file_requires_creation(self):
+        selection = self.select(paths=["empty"])
+        info = self.job.control(dict(selection, mode="inspect"))
+        self.assertEqual(info["required"], 0)
+        self.assertTrue(info["missing_empty"])
 
     def test_verify_selection_is_local_only_and_preserves_previous_job(self):
         selection = self.select(paths=["config.json"])
