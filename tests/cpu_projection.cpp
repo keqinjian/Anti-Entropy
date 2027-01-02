@@ -99,7 +99,68 @@ struct Fixture {
     std::span<const float> row(std::size_t j) const {return {decoded.data()+j*cols,cols};}
 };
 
+// A one-hot panel isolates every packed weight from reduction/cancellation.
+// Construct the bitplanes and expected values from chosen symbols/scales,
+// not by invoking the decoder used by the reference projection.
+void packed_planes() {
+    const auto check_block=[](std::string_view encoding,const std::vector<Byte>& packed,
+                              const std::vector<float>& expected) {
+        const auto cols=expected.size();
+        std::vector<float> x(cols*cols),out(cols,sentinel);
+        for (std::size_t i=0;i<cols;++i) x[i*cols+i]=1.f;
+        project({encoding,cols,1,packed},cols,x,out);
+        for (std::size_t i=0;i<cols;++i)
+            check(same(out[i],reference(expected,x.data()+i*cols)),"low-bit plane/scale mismatch");
+    };
+    for (bool five:{false,true}) {
+        std::vector<Byte> p(five?176:144);
+        p[1]=0x38; p[3]=0x3c; // half scales: gain=0.5, min=1.
+        constexpr int gains[]={0,1,63,32,15,16,47,62};
+        constexpr int mins[]={63,0,1,32,47,16,15,62};
+        for (unsigned g=0;g<4;++g) {
+            p[4+g]=Byte(gains[g]|((gains[g+4]>>4)<<6));
+            p[8+g]=Byte(mins[g]|((mins[g+4]>>4)<<6));
+            p[12+g]=Byte((gains[g+4]&15)|((mins[g+4]&15)<<4));
+        }
+        std::vector<float> expected(256);
+        auto* low=p.data()+16+(five?32:0);
+        for (unsigned g=0;g<8;++g) for (unsigned i=0;i<32;++i) {
+            const unsigned code=(i+3*g)%(five?32:16);
+            low[(g/2)*32+i]|=Byte((code&15)<<(4*(g&1)));
+            if (five) p[16+i]|=Byte((code>>4)<<g);
+            expected[32*g+i]=(.5f*gains[g])*code-float(mins[g]);
+        }
+        check_block(five?"Q5_K":"Q4_K",p,expected);
+    }
+    for (bool xs:{false,true}) {
+        std::vector<Byte> p(xs?136:18);
+        p[1]=0xb8; // negative half scale -0.5.
+        constexpr int scales[]={-32,-31,-1,0,1,15,16,31};
+        std::vector<float> expected(xs?256:32);
+        const unsigned groups=xs?8:1;
+        auto* codes=p.data()+(xs?8:2);
+        unsigned high=0;
+        for (unsigned g=0;g<groups;++g) {
+            if (xs) {
+                const auto s=unsigned(scales[g]+32);
+                p[4+g/2]|=Byte((s&15)<<(4*(g&1)));
+                high|=(s>>4)<<(2*g);
+            }
+            const float gain=xs?-.5f*scales[g]:-.5f;
+            for (unsigned i=0;i<16;++i) {
+                const auto lo=(i+g)%16,hi=15-lo;
+                codes[g*16+i]=Byte(lo|(hi<<4));
+                expected[g*32+i]=ae::flash::grid::iq4[lo]*gain;
+                expected[g*32+i+16]=ae::flash::grid::iq4[hi]*gain;
+            }
+        }
+        if (xs) {p[2]=Byte(high);p[3]=Byte(high>>8);}
+        check_block(xs?"IQ4_XS":"IQ4_NL",p,expected);
+    }
+}
+
 void projections() {
+    packed_planes();
     std::mt19937 rng(2027);
     ae::Workers workers(4);
     for(auto encoding:{"F32","F16","BF16","Q6_K","Q8_0","IQ3_S","IQ3_XXS","Q4_K","Q5_K","IQ4_XS","IQ4_NL"}) {

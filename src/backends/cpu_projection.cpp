@@ -21,7 +21,10 @@ static std::optional<Format> find_format(std::string_view name) noexcept {
         else if (name=="Q8_0") kind=Kind::Q8;
         else if (name=="IQ3_S") kind=Kind::IQ3_S;
         else if (name=="IQ3_XXS") kind=Kind::IQ3_XXS;
-        else if (name=="Q4_K"||name=="Q5_K"||name=="IQ4_XS"||name=="IQ4_NL") kind=Kind::Other;
+        else if (name=="Q4_K") kind=Kind::Q4;
+        else if (name=="Q5_K") kind=Kind::Q5;
+        else if (name=="IQ4_XS") kind=Kind::IQ4_XS;
+        else if (name=="IQ4_NL") kind=Kind::IQ4_NL;
         else return std::nullopt;
         // A new decoder in the shared table does not implicitly become a
         // supported projection. Preserve the bounded block-scratch contract.

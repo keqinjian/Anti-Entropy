@@ -23,7 +23,9 @@ constexpr bool geometry(std::string_view name,unsigned width,unsigned bytes) {
     return false;
 }
 static_assert(geometry("Q6_K",256,210) && geometry("Q8_0",32,34) &&
-              geometry("IQ3_S",256,110) && geometry("IQ3_XXS",256,98));
+              geometry("IQ3_S",256,110) && geometry("IQ3_XXS",256,98) &&
+              geometry("Q4_K",256,144) && geometry("Q5_K",256,176) &&
+              geometry("IQ4_XS",256,136) && geometry("IQ4_NL",32,18));
 constexpr bool signed_magnitudes(const auto& grid) {
     for (const auto& row:grid)
         for (auto v:row) if (!v || v>127) return false;
@@ -58,6 +60,16 @@ struct Dots {
         add<1>(_mm256_loadu_ps(w+8),pos+8);
         add<2>(_mm256_loadu_ps(w+16),pos+16);
         add<3>(_mm256_loadu_ps(w+24),pos+24);
+    }
+    void affine32(__m256i q,float gain,float offset,std::size_t pos) {
+        const auto lo=_mm256_castsi256_si128(q), hi=_mm256_extracti128_si256(q,1);
+        const auto d=_mm256_set1_ps(gain), m=_mm256_set1_ps(offset);
+        // Preserve the scalar reconstruction: rounded gain*code, then
+        // subtraction of the offset, before the strict lane FMA.
+        add<0>(_mm256_sub_ps(_mm256_mul_ps(d,floats(lo)),m),pos);
+        add<1>(_mm256_sub_ps(_mm256_mul_ps(d,floats(_mm_srli_si128(lo,8))),m),pos+8);
+        add<2>(_mm256_sub_ps(_mm256_mul_ps(d,floats(hi)),m),pos+16);
+        add<3>(_mm256_sub_ps(_mm256_mul_ps(d,floats(_mm_srli_si128(hi,8))),m),pos+24);
     }
     void signed32(__m256i q,float d0,float d1,std::size_t pos) {
         const auto lo=_mm256_castsi256_si128(q), hi=_mm256_extracti128_si256(q,1);
@@ -143,6 +155,61 @@ void iq3(const Byte* p,std::size_t pos,auto& dots) {
     }
 }
 
+// K affine blocks share one low-nibble plane between adjacent groups;
+// Q5 also supplies the fifth bit from 32 packed per-channel bitfields.
+// Keep the original scale/min reconstruction and lane order.
+template<bool Five>
+void affine(const Byte* p,std::size_t pos,auto& dots) {
+    const float d=scale(p),m=scale(p+2);
+    const auto* scales=p+4;
+    const auto* low=p+16+(Five?32:0);
+    __m256i high{};
+    if constexpr (Five) high=bytes32(p+16);
+    for (unsigned g=0;g<8;++g) {
+        auto q=bytes32(low+(g/2)*32);
+        if (g&1) q=_mm256_srli_epi16(q,4);
+        q=_mm256_and_si256(q,_mm256_set1_epi8(15));
+        if constexpr (Five) {
+            const auto bit=_mm256_and_si256(high,_mm256_set1_epi8(1));
+            q=_mm256_or_si256(q,_mm256_slli_epi16(bit,4));
+            // Neighbor-byte bits enter bit seven only; we consume bit
+            // zero before each of the eight shifts, so they never reach it.
+            high=_mm256_srli_epi16(high,1);
+        }
+        const float gain=d*(g<4 ? scales[g]&63 : (scales[g+4]&15)+16*(scales[g-4]>>6));
+        const float offset=m*(g<4 ? scales[g+4]&63 : (scales[g+4]>>4)+16*(scales[g]>>6));
+        dots.affine32(q,gain,offset,pos+32*g);
+    }
+}
+
+static_assert(std::size(flash::grid::iq4)==16);
+static_assert([] {
+    for (auto x:flash::grid::iq4) if (x<-128 || x>127) return false;
+    return true;
+}());
+constexpr auto iq4_codebook=[] {
+    std::array<std::int8_t,16> table{};
+    for (unsigned i=0;i<table.size();++i) table[i]=std::int8_t(flash::grid::iq4[i]);
+    return table;
+}();
+void nonlinear(const Byte* p,float gain,std::size_t pos,auto& dots) {
+    const auto table=std::bit_cast<__m128i>(iq4_codebook);
+    const auto q=bytes16(p),mask=_mm_set1_epi8(15);
+    const auto lo=_mm_shuffle_epi8(table,_mm_and_si128(q,mask));
+    const auto hi=_mm_shuffle_epi8(table,_mm_and_si128(_mm_srli_epi16(q,4),mask));
+    dots.signed32(_mm256_inserti128_si256(_mm256_castsi128_si256(lo),hi,1),gain,gain,pos);
+}
+template<bool Xs>
+void iq4(const Byte* p,std::size_t pos,auto& dots) {
+    const float d=scale(p);
+    if constexpr (Xs) {
+        const unsigned high=read16(p+2);
+        for (unsigned i=0;i<8;++i) {
+            const int s=nibble(p+4,i)+16*int((high>>(2*i))&3)-32;
+            nonlinear(p+8+16*i,d*s,pos+32*i,dots);
+        }
+    } else nonlinear(p+2,d,pos,dots);
+}
 __m256 bf16(const Byte* p) {
     return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(bytes16(p)),16));
 }
@@ -199,19 +266,20 @@ void tile(const View& v,std::size_t first,std::size_t last,std::size_t row,float
         if constexpr (K==Kind::F32||K==Kind::F16||K==Kind::BF16) {
             constexpr unsigned stride=K==Kind::F32 ? 128 : 64;
             for (std::size_t k=0;k<v.cols;k+=32,p+=stride) dense<K>(p,k,dots);
-        } else if constexpr (K==Kind::Other) {
-            alignas(32) float decoded[256];
-            for (std::size_t k=0;k<v.cols;k+=v.format.width,p+=v.format.bytes) {
-                v.format.codec->decode(p,decoded);
-                for (std::size_t b=0;b<v.format.width;b+=32) dots.decoded(decoded+b,k+b);
-            }
         } else {
-            constexpr unsigned width=K==Kind::Q8 ? 32 : 256;
-            constexpr unsigned bytes=K==Kind::Q8 ? 34 : K==Kind::Q6 ? 210 : K==Kind::IQ3_S ? 110 : 98;
+            constexpr unsigned width=K==Kind::Q8||K==Kind::IQ4_NL ? 32 : 256;
+            constexpr unsigned bytes=K==Kind::Q8 ? 34 : K==Kind::Q6 ? 210 :
+                K==Kind::IQ3_S ? 110 : K==Kind::IQ3_XXS ? 98 :
+                K==Kind::Q4 ? 144 : K==Kind::Q5 ? 176 : K==Kind::IQ4_XS ? 136 : 18;
             for (std::size_t k=0;k<v.cols;k+=width,p+=bytes) {
                 if constexpr (K==Kind::Q6) q6(p,k,dots);
                 else if constexpr (K==Kind::Q8) q8(p,k,dots);
-                else iq3<K==Kind::IQ3_XXS>(p,k,dots);
+                else if constexpr (K==Kind::Q4||K==Kind::Q5) affine<K==Kind::Q5>(p,k,dots);
+                else if constexpr (K==Kind::IQ4_XS||K==Kind::IQ4_NL) iq4<K==Kind::IQ4_XS>(p,k,dots);
+                else {
+                    static_assert(K==Kind::IQ3_S||K==Kind::IQ3_XXS);
+                    iq3<K==Kind::IQ3_XXS>(p,k,dots);
+                }
             }
         }
         for (unsigned r=0;r<Rows;++r) v.output[(row+r)*v.output_stride+j]=reduce(dots.sums[r]);
@@ -271,6 +339,10 @@ void project(const View& v,std::size_t first,std::size_t last) {
 
 void avx2(const View& v,std::size_t first,std::size_t last) {
     switch(v.format.kind) {
+        case Kind::Q4: return project<Kind::Q4>(v,first,last);
+        case Kind::Q5: return project<Kind::Q5>(v,first,last);
+        case Kind::IQ4_XS: return project<Kind::IQ4_XS>(v,first,last);
+        case Kind::IQ4_NL: return project<Kind::IQ4_NL>(v,first,last);
         case Kind::Q6: return project<Kind::Q6>(v,first,last);
         case Kind::Q8: return project<Kind::Q8>(v,first,last);
         case Kind::IQ3_S: return project<Kind::IQ3_S>(v,first,last);
@@ -278,7 +350,6 @@ void avx2(const View& v,std::size_t first,std::size_t last) {
         case Kind::F32: return project<Kind::F32>(v,first,last);
         case Kind::F16: return project<Kind::F16>(v,first,last);
         case Kind::BF16: return project<Kind::BF16>(v,first,last);
-        case Kind::Other: return project<Kind::Other>(v,first,last);
     }
 }
 } // namespace ae::cpu::projection_detail
