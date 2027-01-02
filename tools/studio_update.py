@@ -1,5 +1,6 @@
 """Explicit, side-by-side updates for the portable Windows release."""
 import argparse
+import ast
 import hashlib
 import json
 import ntpath
@@ -30,6 +31,7 @@ API = f"https://api.github.com/repos/{REPO}/releases?per_page=100"
 RELEASES = f"https://github.com/{REPO}/releases"
 SUMS = "SHA256SUMS.txt"
 MIB = 1024 * 1024
+STARTUP_LIMIT = MIB
 # Stable files on the Install.cmd -> install.ps1 -> start-studio.ps1 ->
 # studio_server.py startup path. This is a completeness check, not an
 # integrity check for every asset or an execution/driver test.
@@ -95,25 +97,53 @@ def _release():
     return tag[1:], name, asset
 
 
+def _import_names(node):
+    if isinstance(node, ast.Import):
+        return tuple(entry.name for entry in node.names)
+    if isinstance(node, ast.ImportFrom):
+        return (node.module,) if node.module else tuple(entry.name for entry in node.names)
+    return ()
+
+
+def _startup_modules(source):
+    """Local modules declared by the portable Studio launcher, not a recursive import graph."""
+    tree = ast.parse(source)
+    # Studio imports at module scope, with equivalent package and script
+    # branches. Do not require optional imports from arbitrary function bodies.
+    imports = list(tree.body)
+    for node in tree.body:
+        if isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == "__package__":
+            imports.extend(node.body + node.orelse)
+    modules = {name for node in imports for name in _import_names(node)
+               if name in ("doctor", "device_inventory") or name.startswith("studio_")}
+    # The ordinary Windows shortcut imports this lazily in main()/serve().
+    # Check it only when the targeted release actually uses it.
+    if any("studio_window" in _import_names(node) for node in ast.walk(tree)):
+        modules.add("studio_window")
+    if "studio_plan" in modules:
+        modules.update(SPLIT_STUDIO_MODULES)
+    if "studio_custom_download" in modules:
+        modules.update(DOWNLOAD_STUDIO_MODULES)
+    return modules
+
+
 def _valid(folder, version):
     try:
         if not all((folder / name).is_file() and (folder / name).stat().st_size > 0
                    for name in REQUIRED):
             return False
-        # Inspect a known import declaration only; never import or execute
+        # Parse only the small, known startup source; never import or execute
         # code from the replacement directory during update verification.
-        startup = (folder / "tools/studio_server.py").read_text(encoding="utf-8")
-        modules = ()
-        if re.search(r"^[ \t]*from \.?studio_plan import\b", startup, re.M):
-            modules += SPLIT_STUDIO_MODULES
-        if re.search(r"^[ \t]*import studio_custom_download\b", startup, re.M):
-            modules += DOWNLOAD_STUDIO_MODULES
-        for module in modules:
+        with (folder / "tools/studio_server.py").open("rb") as stream:
+            startup = stream.read(STARTUP_LIMIT + 1)
+        if len(startup) > STARTUP_LIMIT:
+            return False
+        for module in _startup_modules(startup):
             path = folder / "tools" / f"{module}.py"
             if not path.is_file() or not path.stat().st_size:
                 return False
         source = (folder / "tools/observation.py").read_text(encoding="utf-8")
-    except (OSError, UnicodeError):
+    except (OSError, ValueError, SyntaxError, RecursionError):
         return False
     match = re.search(r"""^ENGINE\s*=\s*["']([^"']+)["']""", source, re.M)
     return match is not None and match[1] == version
