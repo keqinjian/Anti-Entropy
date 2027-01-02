@@ -1,5 +1,6 @@
 #include "backends/cpu_qsa_index.hpp"
 #include "backends/cpu_features.hpp"
+#include "backends/cpu_qsa_index_parallel.hpp"
 #include "backends/cpu_attention.hpp"
 
 #include <bit>
@@ -355,6 +356,144 @@ void accelerated_ranking() {
     std::cout<<"AVX2/FMA exact selection and heap scores: 30 context/seed cases, tie and overflow checks passed\n";
 }
 
+// Parallel heap order is scratch only. Compare the selected IDs and the
+// exact score bits associated with each retained logical group.
+bool same_score_set(Ranking a,Ranking b) {
+    if (a.count!=b.count || !std::equal(a.ids.begin(),a.ids.begin()+a.count,b.ids.begin())) return false;
+    auto by_id=[](QsaHostCandidate x,QsaHostCandidate y){ return x.id<y.id; };
+    std::sort(a.heap.begin(),a.heap.begin()+a.count,by_id);
+    std::sort(b.heap.begin(),b.heap.begin()+b.count,by_id);
+    return same_ranking(a,b);
+}
+void parallel_select(RankingFixture& f,Ranking& result,QsaIndexBlockDot dot,ae::Workers& workers,
+                     ae::Crew crew,std::span<QsaHostCandidate> extra) {
+    result.count=qsa_index_select_parallel(f.pools,f.context-1,f.raw_q,f.gamma,result.ids,result.heap,
+                                            {dot,std::span(f.packed).subspan(1)},workers,crew,extra).size();
+}
+void parallel_ranking() {
+    const auto dot=qsa_index_block_dot();
+    if (!dot) return;
+    ae::Workers workers(8);
+    std::vector<QsaHostCandidate> storage(qsa_index_parallel_extra(8)+2,{-1.f,-1});
+    auto extra=std::span(storage).subspan(1,storage.size()-2);
+    check(qsa_index_parallel_extra(1)==0 && qsa_index_parallel_extra(2)==512 &&
+          qsa_index_parallel_extra(4)==3*512 && qsa_index_parallel_extra(8)==7*512,
+          "per-worker heap price");
+    rejects([&]{qsa_index_parallel_extra(0);});
+    for (unsigned seed:{73u,1922u})
+        for (std::size_t count:{2048u,2051u,2052u,2055u,2060u,2064u,8192u,65536u,262143u,262144u}) {
+            RankingFixture f(count,seed);
+            Ranking scalar,result;
+            f.select(scalar);
+            // Offset crew has a different leader; all partitions must still
+            // receive a unique private heap and keep the global IDs.
+            for (auto crew:{ae::Crew{0,1},{0,2},{1,5},{0,8}}) {
+                result.ids.fill(-1);
+                const auto n=crew.end-crew.begin;
+                std::fill(extra.begin(),extra.end(),QsaHostCandidate{-1.f,-1});
+                const auto used=qsa_index_parallel_extra(n);
+                parallel_select(f,result,dot,workers,crew,extra.first(used));
+                check(same_score_set(scalar,result),"parallel top-K differs from scalar score set");
+                check(storage.front().id==-1 && storage.back().id==-1 &&
+                      std::all_of(extra.begin()+used,extra.end(),[](auto c){return c.id==-1;}),
+                      "parallel heap overran caller guard or granted extent");
+                if (count<2052) check(result.ids.front()==-1,"parallel dense path wrote selected IDs");
+            }
+        }
+    // With fewer than 512 rows per worker, the local lists are not full
+    // heaps. Ties over those short lists must select the earliest global IDs.
+    RankingFixture f(2055,11);
+    f.raw_q.fill(0.f);
+    std::fill(f.pools.begin(),f.pools.begin()+513*W,1.f);
+    Ranking scalar,result;
+    f.select(scalar);
+    parallel_select(f,result,dot,workers,{0,8},extra);
+    check(same_score_set(scalar,result),"parallel exact ties changed selected IDs");
+    for (int i=0;i<int(qsa_index_selected);++i) check(result.ids[i]==i,"parallel tie winner is not earliest");
+
+    // All 512 global winners can come from one worker's range; retaining
+    // only K/worker locally would silently drop most of this valid set.
+    RankingFixture concentrated(8192,8);
+    concentrated.raw_q.fill(0.f); concentrated.raw_q[80]=1.f;
+    std::fill(concentrated.pools.begin(),concentrated.pools.begin()+2048*W,0.f);
+    for (std::size_t g=1536;g<2048;++g) concentrated.pools[g*W+80]=1.f;
+    Ranking concentrated_scalar,concentrated_parallel;
+    concentrated.select(concentrated_scalar);
+    parallel_select(concentrated,concentrated_parallel,dot,workers,{0,4},extra);
+    check(same_score_set(concentrated_scalar,concentrated_parallel),"concentrated local top-K lost winners");
+    for (int i=0;i<512;++i) check(concentrated_parallel.ids[i]==1536+i,"concentrated winners dispersed");
+    // At long history, an entire global tied top-K fits in the leader's
+    // full local heap. Later local queues cannot displace earlier IDs.
+    concentrated.raw_q.fill(0.f);
+    concentrated.select(concentrated_scalar);
+    parallel_select(concentrated,concentrated_parallel,dot,workers,{0,4},extra);
+    check(same_score_set(concentrated_scalar,concentrated_parallel),"full local tie heaps differ");
+    for (int i=0;i<512;++i) check(concentrated_parallel.ids[i]==i,"full local ties lost earliest IDs");
+
+    rejects([&]{parallel_select(f,result,dot,workers,{0,2},extra.first(511));});
+    rejects([&]{parallel_select(f,result,dot,workers,{3,3},extra);});
+    rejects([&]{parallel_select(f,result,dot,workers,{0,9},extra);});
+    parallel_select(f,result,nullptr,workers,{0,8},{});
+    check(same_ranking(scalar,result),"unsupported-ISA parallel fallback changed scalar heap");
+
+    // A bad score in a helper's (not leader's) final range must propagate
+    // after joining the crew. No caller IDs published; crew is reusable.
+    f.pools[512*W+80]=std::numeric_limits<float>::quiet_NaN();
+    result.ids.fill(-1);
+    bool failed=false;
+    try { parallel_select(f,result,dot,workers,{0,8},extra); }
+    catch (const std::runtime_error&) { failed=true; }
+    check(failed && std::all_of(result.ids.begin(),result.ids.end(),[](int id){return id==-1;}),
+          "parallel helper error published IDs");
+    f.pools[512*W+80]=1.f;
+    parallel_select(f,result,dot,workers,{0,8},extra);
+    check(same_score_set(scalar,result),"parallel crew not reusable after helper error");
+    std::cout<<"QSA parallel local heaps: 80 context/seed/crew cases, ties and joined failure passed\n";
+}
+
+void benchmark_parallel(unsigned max_workers) {
+    const auto dot=qsa_index_block_dot();
+    if (!dot) { std::cout<<"AVX2/FMA candidate unavailable\n"; return; }
+    if (max_workers!=1 && max_workers!=2 && max_workers!=4 && max_workers!=8)
+        throw std::invalid_argument("parallel benchmark worker budget must be 1,2,4 or 8");
+    ae::Workers workers(max_workers);
+    std::vector<QsaHostCandidate> extra(qsa_index_parallel_extra(max_workers));
+    std::vector<unsigned> budgets;
+    for (unsigned n=1;n<=max_workers;n*=2) budgets.push_back(n);
+    using Clock=std::chrono::steady_clock;
+    auto median=[](std::vector<double> samples) {
+        std::sort(samples.begin(),samples.end());return samples[samples.size()/2];
+    };
+    std::cout<<"context,groups,seed,workers,serial_ms,parallel_ms,paired_ratio,paired_min,extra_heap_bytes\n";
+    for (unsigned seed:{1922u,44221u,72057u})
+        for (std::size_t count:{2052u,2055u,8192u,16384u,65536u,131072u,262143u,262144u}) {
+            RankingFixture f(count,seed);
+            Ranking scalar,serial,result;
+            f.select(scalar);f.select(serial,dot);
+            check(same_ranking(scalar,serial),"serial benchmark mismatch");
+            for (unsigned n:budgets) {
+                parallel_select(f,result,dot,workers,{0,n},std::span(extra).first(qsa_index_parallel_extra(n)));
+                check(same_score_set(scalar,result),"parallel benchmark mismatch");
+                std::vector<double> base,fast,ratios;
+                auto timed=[&](bool parallel) {
+                    auto start=Clock::now();
+                    if (parallel) parallel_select(f,result,dot,workers,{0,n},std::span(extra).first(qsa_index_parallel_extra(n)));
+                    else f.select(serial,dot);
+                    return std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+                };
+                for (unsigned i=0;i<11;++i) {
+                    double a,b;
+                    if (i%2) { b=timed(true);a=timed(false); }
+                    else { a=timed(false);b=timed(true); }
+                    check(same_score_set(serial,result),"timed parallel score set mismatch");
+                    base.push_back(a);fast.push_back(b);ratios.push_back(a/b);
+                }
+                std::cout<<count<<','<<count/4<<','<<seed<<','<<n<<','<<median(base)<<','<<median(fast)<<','
+                         <<median(ratios)<<','<<*std::min_element(ratios.begin(),ratios.end())<<','
+                         <<qsa_index_parallel_extra(n)*sizeof(QsaHostCandidate)<<'\n';
+            }
+        }
+}
 // Optional paired microbenchmark. Compile this test translation unit with
 // hardware FMA (for example -mfma -ffp-contract=off on a capable x86 host)
 // for a fair scalar baseline; the default portable build is also useful,
@@ -395,11 +534,17 @@ void benchmark() {
 int main(int argc,char** argv) {
     try {
         if (argc==2 && std::string_view(argv[1])=="--benchmark") { benchmark(); return 0; }
-        if (argc!=1) throw std::invalid_argument("usage: ae_cpu_qsa_index_test [--benchmark]");
+        if (argc==3 && std::string_view(argv[1])=="--benchmark-parallel") {
+            std::string_view n=argv[2];
+            if (n!="1" && n!="2" && n!="4" && n!="8") throw std::invalid_argument("invalid worker budget");
+            benchmark_parallel(unsigned(n[0]-'0')); return 0;
+        }
+        if (argc!=1) throw std::invalid_argument("usage: ae_cpu_qsa_index_test [--benchmark | --benchmark-parallel 1|2|4|8]");
         numerical_and_state();
         ties_and_positive_heads();
         selector_attention_boundary();
         accelerated_ranking();
+        parallel_ranking();
         std::cout << "Host QSA index numeric, layout, causal and selection checks passed\n";
         return 0;
     } catch (const std::exception& e) {
