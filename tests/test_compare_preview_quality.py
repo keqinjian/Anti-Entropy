@@ -49,6 +49,40 @@ class ComparePreviewQuality(unittest.TestCase):
         same, = result['candidate']['paired_completed_same_output']
         self.assertEqual(same['samples'], 1)
 
+    def test_failed_suite_ledger_is_retained_but_not_completed_pair_evidence(self):
+        left = quality(a=task('a'))
+        right = quality(a=task('b'))
+        right['summary'] = dict(drained=True, balanced=True)
+        for failed in ('drained', 'balanced'):
+            with self.subTest(failed=failed):
+                left['summary'] = dict(drained=True, balanced=True)
+                left['summary'][failed] = False
+                result = bench.compare([left], [right])
+                self.assertEqual([r['ledger'] for r in result['reports']], ['failed', 'verified'])
+                self.assertEqual(result['baseline']['all_samples'][0]['completion'], {'completed': 1})
+                self.assertEqual(result['pairs'][0]['output'], 'same')
+                self.assertFalse(result['pairs'][0]['both_completed'])
+                self.assertEqual(result['baseline']['paired_completed'], [])
+                self.assertEqual(result['candidate']['paired_completed_same_output'], [])
+        del left['summary']
+        result = bench.compare([left], [right])
+        self.assertEqual(result['reports'][0]['ledger'], 'unknown')
+        self.assertTrue(result['pairs'][0]['both_completed'])
+
+    def test_duplicate_request_cannot_hide_failed_suite_ledger_by_file_order(self):
+        clean = quality(a=task('a'))
+        clean['summary'] = dict(drained=True, balanced=True)
+        failed = deepcopy(clean)
+        failed['summary']['balanced'] = False
+        right = quality(a=task('b'))
+        for left in ([clean, failed], [failed, clean]):
+            result = bench.compare(left, [right])
+            self.assertEqual(result['baseline']['excluded_duplicates'], 1)
+            self.assertEqual(result['samples'][0]['ledger'], 'failed')
+            self.assertFalse(result['pairs'][0]['both_completed'])
+            self.assertEqual(result['baseline']['paired_completed'], [])
+            self.assertEqual(result['candidate']['paired_completed_same_output'], [])
+
     def test_exact_scenario_and_input_identity(self):
         a = quality(a=task('a'), b=task('b'), c=task('c'))
         b = quality(a=task('d', input_sha256=bench.signature('changed history')),

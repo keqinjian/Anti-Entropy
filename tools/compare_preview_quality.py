@@ -162,7 +162,7 @@ def compare(baseline, candidate):
     groups = defaultdict(lambda: [[], []])
     attempts, report_copies = defaultdict(list), defaultdict(list)
     for side, files in enumerate((baseline, candidate)):
-        seen_reports, seen_attempts = set(), set()
+        seen_reports, seen_attempts = set(), {}
         for index, report in enumerate(files, 1):
             info = dict(side=side, report=index, status='accepted')
             reports.append(info)
@@ -173,6 +173,10 @@ def compare(baseline, candidate):
             kind = 'quality' if quality else 'speed'
             scenario = report.get('scenario_sha256' if quality else 'scenario')
             records = report.get('requests' if quality else 'records')
+            summary = object_or_empty(report.get('summary'))
+            checks = [summary.get(k) for k in ('drained', 'balanced')] if quality else []
+            ledger = ('failed' if any(v is False for v in checks) else
+                      'verified' if checks and all(v is True for v in checks) else 'unknown')
             index_in_load = count(report.get('round', 1))
             phase = 'new' if quality or index_in_load == 1 else 'resident' if index_in_load else None
             if report.get('load_phase', phase) != phase:
@@ -188,8 +192,8 @@ def compare(baseline, candidate):
             repeated_report = report_sig in seen_reports
             seen_reports.add(report_sig)
             info.update(kind=kind, phase=phase, samples=len(records), scenario=scenario if digest(scenario) else None,
-                        startup_s=duration(report.get('startup_s')),
-                        suite_elapsed_s=duration(object_or_empty(report.get('summary')).get('elapsed_s')) if quality else None)
+                        ledger=ledger, startup_s=duration(report.get('startup_s')),
+                        suite_elapsed_s=duration(summary.get('elapsed_s')) if quality else None)
             if repeated_report:
                 info['status'] = 'duplicate_report'
             for name, raw in records.items():
@@ -197,7 +201,7 @@ def compare(baseline, candidate):
                 attempt = row.get('id')
                 attempt = attempt if isinstance(attempt, str) and attempt else None
                 inp = row.get('input_sha256')
-                entry = dict(side=side, report=index, kind=kind, phase=phase, problem=name,
+                entry = dict(side=side, report=index, kind=kind, phase=phase, problem=name, ledger=ledger,
                              scenario=scenario if digest(scenario) else None,
                              input_sha256=inp if digest(inp) else None, **sample(raw, kind, name))
                 rows.append(entry)
@@ -205,10 +209,14 @@ def compare(baseline, candidate):
                 attempt_key = (attempt, signature(raw)) if attempt else None
                 if repeated_report or (attempt_key and attempt_key in seen_attempts):
                     entry['pair_status'] = 'duplicate_sample'
+                    # Preserve explicit failed ledger evidence from any copy
+                    # of the same request, regardless of input-file order.
+                    if ledger == 'failed' and attempt_key in seen_attempts:
+                        seen_attempts[attempt_key]['ledger'] = 'failed'
                     continue
                 report_copies[report_sig].append(entry)
                 if attempt_key:
-                    seen_attempts.add(attempt_key)
+                    seen_attempts[attempt_key] = entry
                     attempts[attempt].append((entry, attempt_key[1]))
                 if phase is None or not digest(scenario) or not digest(inp) or not isinstance(raw, dict):
                     entry['pair_status'] = 'invalid_identity'
@@ -243,7 +251,10 @@ def compare(baseline, candidate):
             a, x = left[0]
             b, y = right[0]
             output = 'same' if digest(x) and x == y else 'changed' if digest(x) and digest(y) else 'unknown'
-            both = a['completion'] == b['completion'] == 'completed'
+            # quality_gate writes failed whole-run reconciliation reports before
+            # exiting nonzero, even if every recorded request looked normal.
+            both = (a['completion'] == b['completion'] == 'completed'
+                    and all(s['ledger'] != 'failed' for s in (a, b)))
             a['pair_status'] = b['pair_status'] = 'paired'
             pairs.append(dict(problem=a['problem'], baseline_report=a['report'], candidate_report=b['report'],
                               kind=a['kind'], phase=a['phase'], scenario=a['scenario'], input_sha256=a['input_sha256'],
