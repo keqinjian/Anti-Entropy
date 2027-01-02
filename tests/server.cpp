@@ -1293,7 +1293,27 @@ void multi_choice_handoff() {
     loopback.stop();
 }
 
+// The external SDK test uses exactly the same deterministic generation fixture
+// as the C++ loopback tests. Stdin lifetime belongs to the launching test; EOF
+// stops and joins the server. This mode never loads model files.
+void serve_sdk_fixture() {
+    ae::server::Options options;
+    options.port = 0;
+    options.parallel = 2;
+    options.key = "loopback-test";
+    options.count_input = [](const auto&) { return 3u; };
+    Loopback loopback(options, generate);
+    std::cout << "SDK_FIXTURE_PORT=" << loopback.ready.get_future().get() << std::endl;
+    std::string ignored;
+    std::getline(std::cin, ignored);
+    loopback.stop();
+}
+
 int main(int argc, char** argv) try {
+    if (argc == 2 && std::string_view(argv[1]) == "--sdk-fixture") {
+        serve_sdk_fixture();
+        return 0;
+    }
     observations();
     draft_cost();
     bunny_recipes();
