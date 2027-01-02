@@ -51,7 +51,15 @@ def _decompose(a, b):
     # Exact identity even when widths and per-width latencies both change.
     rounds = (b.n - a.n) * a.mean
     mix = a.price(b.count) - b.n * a.mean
+    # DraftCost is keyed by *issued* width, not verifier width. A bucket
+    # containing only skipped extensions provides no per-batch timing.
+    # The mean-price fallback remains an estimate, not a measured cost for
+    # the newly encountered widths; disclose how much of the mix uses it.
+    uncovered = sorted(d for d, n in b.count.items() if n and not a.count[d])
+    uncovered_batches = sum(b.count[d] for d in uncovered)
     return dict(steps=a.steps, skipped=b.skipped, draft_batches=a.n, candidate_batches=b.n,
+                uncovered_draft_depths=uncovered, uncovered_draft_batches=uncovered_batches,
+                uncovered_draft_batch_share=uncovered_batches/b.n,
                 verified_batches=a.verified, candidate_verified_batches=b.verified,
                 decode_ms=a.ms, candidate_ms=b.ms, gain=a.ms/b.ms - 1,
                 round_ms=rounds, mix_ms=mix, residual_ms=b.ms - a.ms - rounds - mix)
