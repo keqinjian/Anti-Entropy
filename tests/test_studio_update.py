@@ -34,15 +34,26 @@ class UpdateTest(unittest.TestCase):
         self.base = f"{update.RELEASES}/download/v{self.latest}/"
         self.package()
 
-    def package(self, extra=None, missing=None):
+    def package(self, extra=None, missing=None, *, split=False, empty=None):
         data = io.BytesIO()
+        files = {path: b"new" for path in (
+            "Install.cmd", "bin/ae.exe", "tools/install.ps1", "tools/start-studio.ps1",
+            "tools/studio_server.py", "tools/studio_runtime.py", "studio/index.html",
+            "tools/cuda-pause.ps1", "tools/cuda_pause.py", "tools/studio_update.py",
+        )}
+        # Historical Studio imported the combined runtime directly, before
+        # studio_plan and studio_config existed.
+        files["tools/studio_server.py"] = b"import studio_runtime as native\n"
+        if split:
+            # Use the reviewed checkout's real Python sources, never
+            # execute the synthetic replacement package.
+            for source in Path(update.__file__).parent.glob("*.py"):
+                files[f"tools/{source.name}"] = source.read_bytes()
+        files["tools/observation.py"] = f'ENGINE = "{self.latest}"\n'.encode()
         with zipfile.ZipFile(data, "w", zipfile.ZIP_DEFLATED) as bundle:
-            for path in ("Install.cmd", "bin/ae.exe", "tools/install.ps1", "tools/start-studio.ps1",
-                         "tools/studio_server.py", "tools/studio_runtime.py", "studio/index.html",
-                         "tools/cuda-pause.ps1", "tools/cuda_pause.py", "tools/studio_update.py"):
+            for path, content in files.items():
                 if path != missing:
-                    bundle.writestr("Anti-Entropy/" + path, b"new")
-            bundle.writestr("Anti-Entropy/tools/observation.py", f'ENGINE = "{self.latest}"\n')
+                    bundle.writestr("Anti-Entropy/" + path, b"" if path == empty else content)
             if extra:
                 bundle.writestr(extra, "invalid")
         self.zip = data.getvalue()
@@ -169,6 +180,30 @@ class UpdateTest(unittest.TestCase):
             update.install()
         self.assertFalse(self.target.exists())
         self.assertEqual(list(self.old.parent.iterdir()), [self.old])
+
+    def test_split_layout_incomplete_zip_is_not_published(self):
+        for module in ("studio_plan", "studio_config", "device_inventory"):
+            path = f"tools/{module}.py"
+            for omission in (dict(missing=path), dict(empty=path)):
+                with self.subTest(module=module, omission=omission):
+                    self.package(split=True, **omission)
+                    with self.assertRaisesRegex(ValueError, "缺少启动文件"):
+                        update.install()
+                    self.assertFalse(self.target.exists())
+                    self.assertEqual(list(self.old.parent.iterdir()), [self.old])
+        self.package(split=True)
+        self.assertTrue(update.install()["fresh"])
+
+    def test_split_layout_incomplete_prepared_directory_is_not_reused(self):
+        self.package(split=True)
+        update.install()
+        path = self.target / "tools/studio_config.py"
+        path.unlink()
+        for command in (update.check, update.install):
+            with self.assertRaisesRegex(ValueError, "同名目录"):
+                command()
+        self.assertFalse(path.exists())
+        self.assertEqual((self.old / ".local/model.gguf").read_bytes(), b"old")
 
     def test_interactive_install_selects_launcher_but_check_does_not(self):
         (self.old / ".local/PAUSE-CUDA").touch()
