@@ -1,14 +1,65 @@
 #include "core/resources.hpp"
 #include "core/cpu_topology.hpp"
+#include "core/cpu_affinity.hpp"
 #include <sstream>
 #include <future>
+#include <limits>
 #include <sched.h>
 #include <stdexcept>
 
-static cpu_set_t affinity() {
-    cpu_set_t mask;
-    if (sched_getaffinity(0,sizeof(mask),&mask)) throw std::runtime_error("CPU affinity unavailable");
-    return mask;
+static std::vector<int> affinity() {
+    return ae::detail::read_cpu_mask().ids();
+}
+
+static void affinity_fixtures() {
+    using namespace ae::detail;
+    const std::vector<int> sparse{7,CPU_SETSIZE,3*CPU_SETSIZE+1};
+    unsigned calls=0;
+    const auto observed=read_cpu_mask([&](std::size_t bytes,cpu_set_t* set) {
+        ++calls;
+        if (bytes<CPU_ALLOC_SIZE(sparse.back()+1)) return EINVAL;
+        for (int cpu:sparse) CPU_SET_S(cpu,bytes,set);
+        return 0;
+    });
+    if (calls!=3 || observed.ids()!=sparse)
+        throw std::runtime_error("large sparse affinity not recovered");
+    const auto selected=selected_cpu_mask(std::span(sparse).subspan(1));
+    if (selected.ids()!=std::vector<int>(sparse.begin()+1,sparse.end()))
+        throw std::runtime_error("large sparse affinity grant widened or lost high IDs");
+    const auto rejects=[](auto operation,std::string_view message) {
+        try { operation(); }
+        catch (const std::runtime_error& error) {
+            if (std::string_view(error.what()).find(message)!=std::string_view::npos) return;
+            throw;
+        }
+        throw std::runtime_error("invalid affinity accepted");
+    };
+    calls=0;
+    rejects([&]{ read_cpu_mask([&](std::size_t,cpu_set_t*) { ++calls; return EPERM; }); },
+            "CPU affinity unavailable");
+    if (calls!=1) throw std::runtime_error("unrelated affinity error retried");
+
+    std::size_t largest=0;
+    unsigned attempts=0;
+    rejects([&]{
+        read_cpu_mask([&](std::size_t bytes,cpu_set_t*) {
+            if (bytes<=largest || bytes>max_affinity_bytes)
+                throw std::runtime_error("probe growth exceeded its bound");
+            largest=bytes;
+            ++attempts;
+            return EINVAL;
+        });
+    },"128 KiB probe limit");
+    if (largest!=max_affinity_bytes || attempts<2)
+        throw std::runtime_error("probe stopped before its explicit safety limit");
+
+    const int edge[]={static_cast<int>(max_affinity_slots)-1};
+    if (selected_cpu_mask(edge).ids()!=std::vector<int>{edge[0]})
+        throw std::runtime_error("last representable affinity ID lost");
+    for (int cpu:{-1,static_cast<int>(max_affinity_slots),std::numeric_limits<int>::max()}) {
+        const int invalid[]={cpu};
+        rejects([&]{ selected_cpu_mask(invalid); },"ID outside");
+    }
 }
 
 static void topology_fixtures() {
@@ -55,22 +106,22 @@ static void topology_fixtures() {
 
 int main() {
     topology_fixtures();
+    affinity_fixtures();
     // This executable runs in its own process and never starts CUDA.
     const auto before=affinity();
     const auto host=ae::probe({});
     if (!host.cores) throw std::runtime_error("invalid host capacity");
     auto current=affinity();
-    if (!CPU_EQUAL(&before,&current)) throw std::runtime_error("ordinary probe changed CPU affinity");
+    if (before!=current) throw std::runtime_error("ordinary probe changed CPU affinity");
     const auto oversized=ae::probe_limited({},host.cores+1);
     current=affinity();
-    if (oversized.cores!=host.cores || !CPU_EQUAL(&before,&current))
+    if (oversized.cores!=host.cores || before!=current)
         throw std::runtime_error("infeasible budget changed host capacity or affinity");
     const auto scoped=ae::probe_limited({},1);
     current=affinity();
-    cpu_set_t intersection;
-    CPU_AND(&intersection,&current,&before);
-    if (scoped.cores!=host.cores || CPU_COUNT(&current)!=1 || !CPU_EQUAL(&current,&intersection))
+    if (scoped.cores!=host.cores || current.size()!=1 ||
+        std::find(before.begin(),before.end(),current.front())==before.end())
         throw std::runtime_error("core budget did not preserve capacity and narrow affinity");
     const auto worker=std::async(std::launch::async,affinity).get();
-    if (!CPU_EQUAL(&current,&worker)) throw std::runtime_error("new worker did not inherit the core budget");
+    if (current!=worker) throw std::runtime_error("new worker did not inherit the core budget");
 }
