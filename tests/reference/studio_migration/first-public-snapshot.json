@@ -1,0 +1,132 @@
+{
+  "deployments": {
+    "Bonsai legacy": {
+      "config": {
+        "bonsai_lookup": 31,
+        "bonsai_mtp": "auto",
+        "context": 4096,
+        "cores": 2,
+        "goal": "balanced",
+        "gpus": [
+          {
+            "gpu": 0,
+            "vram_mib": 6144
+          }
+        ],
+        "max_tokens": 128,
+        "parallel": 1,
+        "pinned_mib": 64,
+        "port": 0,
+        "ram_mib": 4096,
+        "reserve_mib": 192,
+        "weights": "${WEIGHTS}"
+      },
+      "devices": [
+        {
+          "name": "synthetic GPU A",
+          "pci": "01:00.0",
+          "vram_mib": 6144
+        }
+      ],
+      "model_id": "ternary-bonsai-2.5-27b",
+      "weights_key": "${WEIGHTS_KEY}"
+    },
+    "Flash legacy": {
+      "boost_key": "synthetic-local-measurement",
+      "config": {
+        "codec_policy": "phase",
+        "context": 4096,
+        "cores": 2,
+        "goal": "balanced",
+        "gpus": [
+          {
+            "gpu": 1,
+            "vram_mib": 6144
+          },
+          {
+            "gpu": 0,
+            "vram_mib": 9216
+          }
+        ],
+        "inference": {
+          "ahead": true,
+          "checkpoint_mib": 640,
+          "draft_dir": "${DRAFT_DIR}",
+          "graph": true,
+          "matmul": "flash-iq",
+          "model_id": "qwen3.8-flash-next-q8g",
+          "rt_chain": true
+        },
+        "kv_format": "adaptive",
+        "max_tokens": 128,
+        "parallel": 1,
+        "pinned_mib": 64,
+        "port": 0,
+        "ram_mib": 4096,
+        "reserve_mib": 192,
+        "weights": "${WEIGHTS}"
+      },
+      "devices": [
+        {
+          "name": "synthetic GPU B",
+          "pci": "02:00.0",
+          "vram_mib": 6144
+        },
+        {
+          "name": "synthetic GPU A",
+          "pci": "01:00.0",
+          "vram_mib": 9216
+        }
+      ],
+      "model_id": "qwen3.8-flash-next-q8g",
+      "weights_key": "${WEIGHTS_KEY}"
+    }
+  },
+  "portable": {
+    "Bonsai legacy": {
+      "bonsai_lookup": 31,
+      "bonsai_mtp": "auto",
+      "codec_policy": "baseline",
+      "context": 4096,
+      "cores": 2,
+      "format": "ae.studio.intent.v1",
+      "goal": "balanced",
+      "kv_format": "f32",
+      "kv_pool_tokens": 0,
+      "max_tokens": 128,
+      "model_id": "ternary-bonsai-2.5-27b",
+      "parallel": 1,
+      "pinned_mib": 64,
+      "ram_mib": 4096,
+      "reserve_mib": 192,
+      "vram_mib": [
+        6144
+      ]
+    },
+    "Flash legacy": {
+      "codec_policy": "phase",
+      "context": 4096,
+      "cores": 2,
+      "format": "ae.studio.intent.v1",
+      "goal": "balanced",
+      "inference": {
+        "checkpoint_mib": 640,
+        "graph": true,
+        "matmul": "flash-iq",
+        "model_id": "qwen3.8-flash-next-q8g"
+      },
+      "kv_format": "adaptive",
+      "kv_pool_tokens": 0,
+      "max_tokens": 128,
+      "model_id": "qwen3.8-flash-next-q8g",
+      "parallel": 1,
+      "pinned_mib": 64,
+      "ram_mib": 4096,
+      "reserve_mib": 192,
+      "vram_mib": [
+        6144,
+        9216
+      ]
+    }
+  }
+}
