@@ -26,6 +26,17 @@ struct QsaHostCandidate {
     float score;
     int id;
 };
+#ifdef AE_QWEN_OBSERVE
+struct QsaHostCutoff {
+    QsaHostCandidate kept{0,-1},rejected{0,-1};
+};
+// Optional research-only storage for the actual scalar operands and score bank.
+// The two writable spans must be mutually disjoint and disjoint from all
+// selector input, output and scratch spans (unchecked caller precondition).
+struct QsaHostReplay {
+    std::span<float> query,scores;
+};
+#endif
 
 // Explicit opt-in dot kernel. The query uses channel-major [128,4]
 // layout; keys are 1..4 consecutive complete group rows, and dots writes
@@ -206,18 +217,43 @@ inline void qsa_index_append(QsaHostIndex state,std::size_t start,
 inline std::span<const int> qsa_index_select(std::span<const float> pools,
     std::size_t position,std::span<const float> raw_q,std::span<const float> qnorm,
     std::span<int> selected,std::span<QsaHostCandidate> scratch,
-    QsaIndexAcceleration accel={}) {
+    QsaIndexAcceleration accel={}
+#ifdef AE_QWEN_OBSERVE
+    ,QsaHostCutoff* cutoff=nullptr,QsaHostReplay* replay=nullptr
+#endif
+    ) {
     constexpr auto width=qsa_index_width,heads=qsa_index_heads,keep=qsa_index_selected;
     const auto groups=detail::qsa_index_visible_groups(pools,position,raw_q,qnorm);
+#ifdef AE_QWEN_OBSERVE
+    if (cutoff) *cutoff={};
+    if (replay && (groups<=keep || accel.dot || replay->query.size()!=heads*width ||
+                   replay->scores.size()!=groups))
+        throw std::invalid_argument("invalid QSA scalar replay capture");
+#endif
     if (groups<=keep) return {};
     detail::qsa_index_require_scratch(selected,scratch);
 
     auto* heap=scratch.data();
+    auto insert=[&](std::size_t id,float score) {
+#ifdef AE_QWEN_OBSERVE
+        if (replay) replay->scores[id]=score;
+        if (cutoff && id>=keep) {
+            const QsaHostCandidate candidate{score,int(id)};
+            const auto excluded=detail::qsa_index_better(candidate,heap[0])?heap[0]:candidate;
+            if (cutoff->rejected.id<0 || detail::qsa_index_better(excluded,cutoff->rejected))
+                cutoff->rejected=excluded;
+        }
+#endif
+        detail::qsa_index_insert(heap,id,score);
+    };
     if (!accel.dot) {
         std::array<float,heads*width> q;
         std::copy(raw_q.begin(),raw_q.end(),q.begin());
         for (std::size_t h=0;h<heads;++h)
             detail::qsa_index_normalize(q.data()+h*width,qnorm,position);
+#ifdef AE_QWEN_OBSERVE
+        if (replay) std::copy(q.begin(),q.end(),replay->query.begin());
+#endif
         for (std::size_t g=0;g<groups;++g) {
             const auto* key=pools.data()+g*width;
             float score=0;
@@ -227,7 +263,7 @@ inline std::span<const int> qsa_index_select(std::span<const float> pools,
                     dot=std::fma(q[h*width+d],key[d],dot);
                 score=detail::qsa_index_add_score(score,dot);
             }
-            detail::qsa_index_insert(heap,g,score);
+            insert(g,score);
         }
     } else {
         if (accel.packed_query.size()<qsa_index_packed_floats)
@@ -238,9 +274,12 @@ inline std::span<const int> qsa_index_select(std::span<const float> pools,
         // same logical group order as the scalar path. The last block may
         // have 1..3 groups and cannot read a future row.
         detail::qsa_index_scan(pools,0,groups,q,accel.dot,[&](std::size_t id,float score) {
-            detail::qsa_index_insert(heap,id,score);
+            insert(id,score);
         });
     }
+#ifdef AE_QWEN_OBSERVE
+    if (cutoff) cutoff->kept=heap[0];
+#endif
     return detail::qsa_index_selected_ids(selected,heap);
 }
 

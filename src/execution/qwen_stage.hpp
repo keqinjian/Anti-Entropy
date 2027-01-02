@@ -355,6 +355,9 @@ class Stage {
             copy_rows(view.low,w.low,w.order,l.attn.down.rows,n,s);
             copy_rows(view.x,w.x,w.order,width,n,s);
         } else mixer(l.attn,w,s,n,0,update,OperatorProbe::active!=nullptr);
+#ifdef AE_QWEN_OBSERVE
+        if (auto* trace=QwenDiagnosticProbe::active) trace->mixed(i,n,false,w,s);
+#endif
         if (taps_) taps_->capture(i,w.x,n,s);
         if (OperatorProbe::active && group.empty() && prompts.empty())
             OperatorProbe::active->project(i,start,n,l,w,state_,s);
@@ -504,6 +507,9 @@ class Stage {
                             half_weights ? w.x : nullptr,policy_.tiled_attention);
         }
         clock_.mark(s);
+#ifdef AE_QWEN_OBSERVE
+        if (auto* trace=QwenDiagnosticProbe::active) trace->attended(i,start,n,w,state_,s);
+#endif
         if (OperatorProbe::active && !half_weights && group.empty() && prompts.empty())
             OperatorProbe::active->attended(i,start,n,l,w,s);
         if (half_weights) {
@@ -543,11 +549,17 @@ class Stage {
         auto& w=w_;
         auto s=stream_.handle;
         mixer(l.ffn,w,s,n,0,w.deferred_projection(l.ffn,n));
+#ifdef AE_QWEN_OBSERVE
+        if (auto* trace=QwenDiagnosticProbe::active) trace->mixed(layer,n,true,w,s);
+#endif
         const bool joined=fork && join_router_scores(l,n);
         if (fork) fork->enqueue(l,w,n,s,joined);
         if (joined) joint_router(l.router.data,l.shared_router.data,w.x,w.scores,w.shared_score,n,s);
         else l.router(w.x,w.scores,s,n);
         route(w.scores,w.top,s,n);
+#ifdef AE_QWEN_OBSERVE
+        if (auto* trace=QwenDiagnosticProbe::active) trace->routes(layer,n,w,s);
+#endif
 
         // None of the normalization or routing above reads expert weights.
         // Let the copy engine finish the panel while those kernels run.
@@ -693,10 +705,20 @@ class Stage {
                const JointTape* trial=nullptr,const float* update=nullptr,bool defer=false,const int* tokens=nullptr) {
         clock_.mark(stream_);
         if (i==1) embedding(model_.ple,start,n,group,prompts,trial);
+#ifdef AE_QWEN_OBSERVE
+        if (auto* trace=QwenDiagnosticProbe::active) {
+            if (start<0 || !group.empty() || !prompts.empty() || trial || fork || update || defer || n>16)
+                throw std::logic_error("Qwen layer observation requires eager single-lane tiles <=16");
+            trace->layer_enter(i,start,n,w_,stream_);
+        }
+#endif
         clock_.mark(stream_);
         attention(model_.layers[i],i,start,n,group,prompts,trial,update,i==0 ? first_rows(tokens,n) : 0);
         if (cache_ && cache_->sweeping()) cache_->enter(i);
         experts(model_.layers[i],i,n,fork,false,defer);
+#ifdef AE_QWEN_OBSERVE
+        if (auto* trace=QwenDiagnosticProbe::active) trace->layer_end(i,n,w_,stream_);
+#endif
         if (cache_ && cache_->sweeping()) cache_->leave(i);
     }
     // Only a materialized residual may survive a yield or a device handoff.

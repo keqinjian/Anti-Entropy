@@ -17,4 +17,17 @@ struct OperatorProbe {
     virtual void router(int layer,int n,const Workspace&,cuda::ExpertPath&,cudaStream_t) {}
     virtual void experts(int layer,int n,const Layer&,const Workspace&,cudaStream_t) {}
 };
+#ifdef AE_QWEN_OBSERVE
+// Read-only eager trace. Unlike OperatorProbe::active, this never changes
+// path eligibility. No captured graph, grouped lane, helper or long tile.
+struct QwenDiagnosticProbe {
+    inline static thread_local QwenDiagnosticProbe* active=nullptr;
+    virtual ~QwenDiagnosticProbe()=default;
+    virtual void layer_enter(int layer,int start,int n,const Workspace&,cudaStream_t)=0;
+    virtual void mixed(int layer,int n,bool ffn,const Workspace&,cudaStream_t)=0;
+    virtual void attended(int layer,int start,int n,const Workspace&,const Context&,cudaStream_t)=0;
+    virtual void routes(int layer,int n,const Workspace&,cudaStream_t)=0;
+    virtual void layer_end(int layer,int n,const Workspace&,cudaStream_t)=0;
+};
+#endif
 }
