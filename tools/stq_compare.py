@@ -1,17 +1,23 @@
-"""Replay the spec_compare workloads against a resident ae_stq JSONL process."""
+"""Replay the spec_compare workloads against a resident ae_stq JSONL process.
+
+Replay diagnostics describe finish, format and content independently; legacy
+checks and timing (including truncated rows) retain their original meaning.
+"""
 import argparse
 import hashlib
 import json
+import math
+import re
 from itertools import zip_longest
 from pathlib import Path
 import subprocess
 
 if __package__:
     from . import local_service
-    from .spec_compare import assess, scenarios
+    from .spec_compare import EXPECTED, assess, scenarios
 else:
     import local_service
-    from spec_compare import assess, scenarios
+    from spec_compare import EXPECTED, assess, scenarios
 
 
 def run(proc, **request):
@@ -26,6 +32,55 @@ def run(proc, **request):
     return row
 
 
+def finish_status(row, limit):
+    """Native stop excludes EOS from both ids and tokens."""
+    n, ids, stop = row.get("tokens"), row.get("ids"), row.get("stop")
+    if type(n) is not int or not 0 <= n <= limit or not isinstance(ids, list) or len(ids) != n:
+        return "unknown"
+    if stop is True and n < limit:
+        return "stop"
+    if stop is False and n == limit:
+        return "length"
+    return "unknown"
+
+
+def strict_json_check(name, text):
+    def unique_object(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate key")
+        return result
+
+    def finite_number(value):
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError("nonfinite number")
+        return number
+
+    try:
+        actual = json.loads(text, object_pairs_hook=unique_object, parse_float=finite_number, parse_constant=finite_number)
+    except (ValueError, RecursionError):
+        return None
+    return "exact" if json.dumps(actual, sort_keys=True) == json.dumps(EXPECTED[name], sort_keys=True) else "wrong_values"
+
+
+def answer_checks(name, text, check):
+    """Keep the historical grade; separately diagnose format and assessable content."""
+    if name in EXPECTED:
+        if (content := strict_json_check(name, text)) is not None:
+            return "bare_json", content, False
+        # Only one complete, standalone fence, not a fragment or extra prose.
+        fenced = re.fullmatch(r"```(?:json)?[ \t]*\r?\n(.*?)(?<=\n)```", text.strip(), re.S)
+        if fenced and not any(line.lstrip().startswith("```") for line in fenced[1].splitlines()):
+            content = strict_json_check(name, fenced[1])
+            return ("fenced_json" if content is not None else "invalid_json"), content, True
+        return "invalid_json", None, False
+    if name in ("merge", "squares"):
+        form, content = ("invalid_python", None) if check == "invalid_python" else ("python_syntax", check)
+        return form, content, None
+    return None, check, None
+
+
 def replay(proc, suite, args):
     tasks = scenarios(suite)
     rows = []
@@ -33,15 +88,21 @@ def replay(proc, suite, args):
         history = []
         for name, prompt in task:
             history.append(dict(role="user", content=prompt))
-            row = run(proc, messages=history, max_tokens=1024, draft=args.draft, reuse=args.reuse,
+            limit = 1024
+            row = run(proc, messages=history, max_tokens=limit, draft=args.draft, reuse=args.reuse,
                       verify_rows=args.verify_rows, draft_backoff=args.draft_backoff, confidence=args.confidence,
                       variable=args.variable)
             text = row.pop("text")
             history.append(dict(role="assistant", content=text))
+            finish = finish_status(row, limit)
             row.pop("ids")
-            row.update(name=name, check=assess(name, text), sha=hashlib.sha256(text.encode()).hexdigest())
+            check = assess(name, text)
+            form, content, fenced = answer_checks(name, text, check)
+            row.update(name=name, check=check, sha=hashlib.sha256(text.encode()).hexdigest(),
+                       max_tokens=limit, finish=finish, format_check=form, content_check=content, json_fenced=fenced)
             rows.append(row)
-            print(name, round(row["ttft_ms"]), "ms", round(row["decode"], 1), "tok/s", row["check"], flush=True)
+            print(name, round(row["ttft_ms"]), "ms", round(row["decode"], 1), "tok/s", row["finish"], row["check"],
+                  row["format_check"], row["content_check"], flush=True)
     elapsed = sum(r["wall_ms"]-r["ttft_ms"] for r in rows)
     tokens = sum(max(0, r["tokens"]-1) for r in rows)
     summary = dict(decode_tps=1000*tokens/elapsed if elapsed else None, wall_s=sum(r["wall_ms"] for r in rows)/1000)
@@ -76,6 +137,7 @@ def prefix_check(proc, limit, sampled=False):
             if name == "merge":
                 run(proc, max_tokens=16, **request)  # Capture each graph before timing it.
             row = run(proc, max_tokens=limit, **request)
+            finish = finish_status(row, limit)
             ids = row.pop("ids")
             row.pop("text")
             if not width:
@@ -83,7 +145,8 @@ def prefix_check(proc, limit, sampled=False):
             mismatch = next((i for i, (a, b) in enumerate(zip_longest(reference, ids)) if a != b), None)
             windows = row["windows"] + row["columns"]
             elapsed = row["target_ms"] / windows if windows else None
-            row.update(name=name, width=width, first_divergence=mismatch, target_ms_per_window=elapsed,
+            row.update(name=name, width=width, finish=finish, max_tokens=limit,
+                       first_divergence=mismatch, target_ms_per_window=elapsed,
                        schedule_check=schedule_check(row, width),
                        ids_sha256=hashlib.sha256(json.dumps(ids).encode()).hexdigest())
             rows.append(row)
@@ -129,6 +192,8 @@ def main():
     args.out.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf8")
     if args.prefix_check:
         failures = []
+        if any(r["finish"] == "unknown" for r in result["records"]):
+            failures.append("invalid termination evidence")
         if any(r["first_divergence"] is not None for r in result["records"]):
             failures.append("verification diverged")
         if any(r["schedule_check"] == "unexpected" for r in result["records"]):
