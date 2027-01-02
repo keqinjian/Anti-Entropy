@@ -30,7 +30,7 @@ void load(const Container& model, const std::string& key, std::array<T, N>& out)
 }
 
 // GPT-2 represents non-printable bytes by consecutive codepoints above U+00FF.
-std::string raw_bytes(std::string_view token) {
+void raw_bytes(std::string& token) {
     static constexpr auto inverse = [] {
         std::array<int, 324> map{};
         map.fill(-1);
@@ -41,17 +41,21 @@ std::string raw_bytes(std::string_view token) {
         }
         return map;
     }();
-    std::string result;
-    result.reserve(token.size());
     int len = static_cast<int>(token.size());
-    for (int pos = 0; pos < len;) {
+    // Printable ASCII is already in the byte alphabet and needs no rewrite.
+    int pos = 0;
+    while (pos < len && static_cast<unsigned>(token[pos] - 33) <= 126 - 33) ++pos;
+    if (pos == len) return;
+    // Each decoded codepoint emits one byte, so writes never overtake reads.
+    std::size_t written = pos;
+    while (pos < len) {
         UChar32 c;
         U8_NEXT(token.data(), pos, len, c);
         if (static_cast<unsigned>(c) >= inverse.size() || inverse[c] < 0)
             throw std::runtime_error("invalid byte alphabet in Qwen4 vocabulary");
-        result += static_cast<char>(inverse[c]);
+        token[written++] = static_cast<char>(inverse[c]);
     }
-    return result;
+    token.resize(written);
 }
 
 std::uint64_t pair_key(int left, int right) {
@@ -211,7 +215,7 @@ Tokenizer::Tokenizer(std::string_view pre, std::vector<std::string> pieces,
         if (types[i] != "1") continue;
         text_[i] = true;
         auto& piece = pieces_[i];
-        piece = raw_bytes(piece);
+        raw_bytes(piece);
         words_.emplace(piece, i);
         if (piece.size() == 1) bytes_[static_cast<unsigned char>(piece[0])] = i;
     }

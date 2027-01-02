@@ -25,6 +25,69 @@ static void rejects(auto operation, std::string_view reason = {}) {
     throw std::runtime_error("expected malformed input to fail");
 }
 
+// GPT-2's byte alphabet in byte order, built independently from its three
+// printable ranges and the remaining byte values.
+static void tokenizer_bytes() {
+    std::array<unsigned,256> symbols{};
+    for (unsigned i=0;i<symbols.size();++i) symbols[i]=i;
+    unsigned cp=256;
+    for (auto [first,last] : {std::pair{0u,32u}, {127u,160u}, {173u,173u}})
+        for (unsigned i=first;i<=last;++i) symbols[i]=cp++;
+    auto encode=[&](std::string_view raw){
+        std::string text;
+        for (unsigned char byte:raw) {
+            auto c=symbols[byte];
+            if (c<128) text+=char(c);
+            else {
+                text+=char(0xc0|(c>>6));
+                text+=char(0x80|(c&63));
+            }
+        }
+        return text;
+    };
+    // Fixed Qwen image IDs are required even for a synthetic text vocabulary.
+    std::vector<std::string> pieces(248057), types(pieces.size(),"3");
+    std::string all;
+    for (unsigned i=0;i<256;++i) {
+        all+=char(i);
+        pieces[i]=encode(std::string_view(all).substr(i,1));
+        types[i]="1";
+    }
+    const std::vector<std::string> extra{
+        "ab", "abc", "ASCII_only_0123456789", all,
+        std::string("prefix")+char(0)+"suffix",
+        std::string("prefix")+std::string(256,char(255))+"suffix",
+        "\xE4\xBD\xA0\xE5\xA5\xBD", "\xE4\xBD\xA0\xE5\xA5\xBD" "a", "", "\xC3\xA9"
+    };
+    for (std::size_t i=0;i<extra.size();++i) {
+        pieces[256+i]=encode(extra[i]); types[256+i]="1";
+    }
+    const std::array specials{"<|endoftext|>","<|im_start|>","<|im_end|>",
+                              "<think>","</think>","<tool_call>","</tool_call>"};
+    for (unsigned i=0;i<specials.size();++i) pieces[248044+i]=specials[i];
+    pieces[248053]="<|vision_start|>"; pieces[248054]="<|vision_end|>";
+    pieces[248056]="<|image_pad|>";
+    const std::vector<std::string> merges{"a b","ab c", encode("\xE4\xBD\xA0\xE5\xA5\xBD")+" a",
+                                          encode("\xC3")+" "+encode("\xA9")};
+    for (auto pre:{"qwen4","qwen35"}) {
+        const ae::qwen::Tokenizer tok(pre,pieces,types,merges);
+        for (unsigned i=0;i<256;++i)
+            check(tok.text_bytes(i)==std::string_view(all).substr(i,1));
+        for (std::size_t i=0;i<extra.size();++i) check(tok.text_bytes(256+i)==extra[i]);
+        check(tok.decode(248044)==specials[0] && tok.text_bytes(248044).empty());
+        check(tok.encode("abcz")==std::vector<int>{257,'z'});
+        check(tok.encode("\xE4\xBD\xA0\xE5\xA5\xBD" "a")==std::vector<int>{263});
+        check(tok.encode("\xC3\xA9" "z")==std::vector<int>{265,'z'});
+    }
+    // Invalid alphabet entries still fail, regardless of printable prefix.
+    for (const auto& invalid:std::array<std::string,4>{"prefix ","prefix\xC3",
+                                                       "prefix\xC2\xAD","prefix\xE4\xBD\xA0"}) {
+        pieces[256]=invalid;
+        rejects([&]{ae::qwen::Tokenizer tok("qwen4",pieces,types,{});},
+                "invalid byte alphabet");
+    }
+}
+
 // One scalar per shard, with the same zero-based split numbering as Qwen4.
 static void write_shard(const fs::path& path, unsigned slot, std::uint64_t dim = 1) {
     std::ofstream out(path, std::ios::binary);
@@ -277,6 +340,7 @@ int main(int argc, char** argv)
 #endif
 try {
     fixtures();
+    tokenizer_bytes();
     if (argc != 1) {
         check(argc == 4 || argc == 5);
         const auto model = ae::read_model(std::array{fs::path(argv[2]),fs::path(argv[1])});
